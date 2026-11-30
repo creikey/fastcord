@@ -616,11 +616,11 @@ gif_select :: (it: Gif_Item, insert: bool) {
 		ui.editor_insert(*chat_state(pk.channel).editor, it.url);
 	} else if encrypting(dc.channel_get(store(), pk.channel)) {
 		// As a file the sender fetched, so the receiver contacts no GIF host; and no GIF select is reported.
-		encrypted_gif(dc.channel_get(store(), pk.channel), it.gif_src, it.src, it.width, it.height);
+		encrypted_gif(dc.channel_get(store(), pk.channel), it.gif_src, it.src, it.width, it.height, reply_options(dc.channel_get(store(), pk.channel)).reply_to);
 		picker_close();
 		return;
 	} else if app.client != null && it.url != "" {
-		dc.send_message(app.client, pk.channel, it.url);
+		dc.send_message(app.client, pk.channel, it.url, reply_options(dc.channel_get(store(), pk.channel)));
 		chat_state(pk.channel).scroll_target = 0;
 	}
 	if expr_client() != null dc.gif_select(expr_client(), it.id, gv.result_query);

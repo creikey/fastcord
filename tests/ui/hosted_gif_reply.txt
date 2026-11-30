@@ -1,0 +1,24 @@
+# A GIF picked while replying goes as a reply to that message, as the official client's does, and the reply
+# bar closes. Hosted has no GIF button without a Discord login, so the emoji picker stands in and `pick`
+# chooses the GIF.
+wait 5
+serve_join
+settle 3
+click 36 157
+settle 3
+click 700 683
+type reply to me
+key enter
+settle 2
+rclick_text "reply to me"
+settle 1
+click_text "Reply"
+settle 1
+expect_visible "Replying to"
+key e cmd
+settle 1
+pick gif https://klipy.com/gifs/wave
+settle 2
+expect_not_visible "Replying to"
+shot build/ui-hosted_gif_reply.png
+expect_served

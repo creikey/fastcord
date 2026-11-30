@@ -419,11 +419,12 @@ sticker_select :: (item: Pk_Sticker, keep_open: bool) {
 	frec_use(*frecency.sticker, tprint("%", item.id));
 	ch := dc.channel_get(store(), pk.channel);
 	if encrypting(ch) {
-		encrypted_sticker(ch, item.id, item.format_type, item.name);
+		encrypted_sticker(ch, item.id, item.format_type, item.name, reply_options(ch).reply_to);
 	} else if app.client != null {
-		ids := NewArray(1, dc.Snowflake,, temp);
-		ids[0] = item.id;
-		dc.send_message(app.client, pk.channel, "", .{sticker_ids = ids});
+		opts := reply_options(ch);
+		opts.sticker_ids = NewArray(1, dc.Snowflake,, temp);
+		opts.sticker_ids[0] = item.id;
+		dc.send_message(app.client, pk.channel, "", opts);
 		chat_state(pk.channel).scroll_target = 0;
 	}
 	picker_close();

@@ -467,7 +467,7 @@ reply_preview :: (m: *dc.Message) {
 		nb.semantic_size[ui.Axis.X] = ui.text_size();
 		spacer(.X, 4);
 		content := first_line(shown_text(ref.id, ref.channel_id, ref.content));
-		if content == "" && files content = L("Click to see attachment");
+		if (content == "" && files) || media_link_only(ref) content = L("Click to see attachment");
 		// Last frame's row width; the avatar, name and spacers are fixed, so the rest is the content's.
 		avail := r.rect.x1 - r.rect.x0 - 16 - 4 - ui.layout_text(F(.Medium), 14, shown, -1).width - 4;
 		if r.rect.x1 > r.rect.x0 content = ellipsize(content, .Normal, 14, max(avail, 0));
@@ -557,6 +557,14 @@ composer_send :: (ch: *dc.Channel, text: string) -> bool {
 	attachments_sent(ch.id, ifx atts then nonce else 0);
 	track_sent_emoji(body); // EMOJI_TRACK_USAGE
 	return true;
+}
+
+// A picker's send (a GIF, a sticker) answers the pending reply too, as the client's do, and closes its bar.
+reply_options :: (ch: *dc.Channel) -> dc.Send_Options {
+	opts: dc.Send_Options;
+	if ma.replying != 0 && ch opts.reply_to, opts.reply_guild_id, opts.mention_replied = ma.replying, ch.guild_id, ma.reply_mention;
+	ma.replying = 0;
+	return opts;
 }
 
 // Context menu (right click / "More"): quick reactions, add reaction, edit, reply, copy text, copy link, delete.

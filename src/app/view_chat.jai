@@ -2377,6 +2377,15 @@ md_cached :: (text: string) -> []Md_Block {
 	return entry.blocks;
 }
 
+// A message that is only a link to its one image or GIFV embed shows the media and hides the link's text,
+// as the official client does with a GIF picker send or a pasted image link.
+media_link_only :: (m: *dc.Message) -> bool {
+	if m.embeds.count != 1 || m.forwarded || (m.flags & 4) || !chat_pref(12) return false;
+	e := *m.embeds[0];
+	if e.kind != "gifv" && !(e.kind == "image" && e.title == "") return false;
+	return e.url != "" && trim(m.content) == e.url;
+}
+
 #scope_file
 
 md_copy :: (blocks: []Md_Block) -> []Md_Block {
@@ -2403,7 +2412,7 @@ md_free :: (e: *Md_Cached) {
 // terms: search words to highlight (search result cards).
 // Compact puts the author's name at the start of the first block when that is plain text.
 compact_name_inline :: (m: *dc.Message) -> bool {
-	if m.content == "" || m.forwarded || begins_with(packet_text(m.content), fc_text.PREFIX) || is_bottle(m.content) return false;
+	if m.content == "" || media_link_only(m) || m.forwarded || begins_with(packet_text(m.content), fc_text.PREFIX) || is_bottle(m.content) return false;
 	blocks := md_cached(m.content);
 	return blocks.count > 0 && blocks[0].kind == .Paragraph && !(blocks.count == 1 && is_emoji_only(blocks[0].tokens));
 }
@@ -2427,7 +2436,7 @@ compact_avatar :: (m: *dc.Message, animate: bool) -> *ui.Box {
 }
 
 message_body :: (m: *dc.Message, terms: []string = .[], decrypted := false, name_inline := false) {
-	if m.content == "" return;
+	if m.content == "" || media_link_only(m) return;
 	if !decrypted {
 		handled, plaintext := bottle_body(m);
 		if !handled handled, plaintext = encrypted_body(m);

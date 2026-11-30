@@ -70,7 +70,7 @@ Encrypted_State :: struct {
 	gifs: [..]Gif_Fetch; // GIFs being fetched to go as encrypted files
 }
 
-Gif_Fetch :: struct { channel: dc.Snowflake; url: string; width, height: int; mime: string; }
+Gif_Fetch :: struct { channel: dc.Snowflake; url: string; width, height: int; mime: string; reply: dc.Snowflake; }
 
 // The latest encrypted reaction of one person with one emoji on a message: the newest delivery wins.
 E2E_Reaction :: struct { user: dc.Snowflake; emoji: string; at: dc.Snowflake; on: bool; }
@@ -104,7 +104,7 @@ encrypted_frame :: () {
 			f := e2e.File.{width = g.width, height = g.height, name = tprint("tenor.%", slice(g.mime, 6, g.mime.count - 6)), mime = g.mime};
 			ct := e2e.seal_file(b.data, *f);
 			draft := dc.upload_draft(app.client, g.channel, ENCRYPTED_NAME, "application/octet-stream", ct, "gif_picker");
-			encrypted_post(dm, "", false, files = .[f], atts = .[.{handle = draft, filename = ENCRYPTED_NAME}], cts = .[ct]);
+			encrypted_post(dm, "", false, g.reply, files = .[f], atts = .[.{handle = draft, filename = ENCRYPTED_NAME}], cts = .[ct]);
 			array_free(ct);
 		} else {
 			toast_show(L("Couldn't get that GIF."), false);
@@ -615,18 +615,18 @@ encrypted_send :: (dm: *dc.Channel, text: string, silent: bool, reply: dc.Snowfl
 }
 
 // encrypted_sticker sends a sticker in an encrypted DM: its ID, format and name inside the packet.
-encrypted_sticker :: (dm: *dc.Channel, id: dc.Snowflake, format_type: int, name: string) {
-	encrypted_post(dm, "", false, stickers = .[tprint("% % %", id, format_type, name)]);
+encrypted_sticker :: (dm: *dc.Channel, id: dc.Snowflake, format_type: int, name: string, reply: dc.Snowflake = 0) {
+	encrypted_post(dm, "", false, reply, stickers = .[tprint("% % %", id, format_type, name)]);
 }
 
 // encrypted_gif fetches a GIF (only the sender contacts its host) to send it as an encrypted file: its
 // GIF rendition, else its video one.
-encrypted_gif :: (dm: *dc.Channel, gif: string, video: string, width: int, height: int) {
+encrypted_gif :: (dm: *dc.Channel, gif: string, video: string, width: int, height: int, reply: dc.Snowflake = 0) {
 	if !encrypted_channel(dm.id).has_session { encrypted_post(dm, "", false); return; } // says why
 	url := ifx gif then gif else video;
 	if !url { toast_show(L("Couldn't get that GIF."), false); return; }
 	mime := ifx gif then "image/gif" else ifx ends_with(video, ".mp4") then "video/mp4" else "video/webm";
-	array_add(*ee.gifs, .{dm.id, copy_string(url), width, height, mime});
+	array_add(*ee.gifs, .{dm.id, copy_string(url), width, height, mime, reply});
 	blob_get(url);
 }
 

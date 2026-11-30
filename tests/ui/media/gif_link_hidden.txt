@@ -1,0 +1,11 @@
+# A message that is only a link to its GIFV embed (the Klipy one in media.jsonl) shows the GIF and not the
+# link's text, as the official client does; the GIF still plays and right-clicking it still copies the link.
+wait 20
+expect_visible "dingus-battle"
+expect_not_visible "https://klipy.com/gifs/goat-banjo"
+shot build/ui-media_gif_link_hidden.png
+rclick 600 520
+wait 2
+click_text "Copy Link"
+wait 2
+expect_clipboard "https://klipy.com/gifs/goat-banjo"
