@@ -1,0 +1,14 @@
+# A camera whose sender says it's turned (RTP video orientation, 90 degrees here) shows upright: the
+# pattern's colour bars run across the tile, not down it. Hovering shows the tile's rotate button.
+wait 5
+click_text "General"
+wait 5
+remote_camera 1000000000020971521 90
+settle 3
+shot build/ui-call_camera_rotated.png
+# The rotate button gives it a further quarter turn: the bars run down the tile again.
+move 980 350
+settle 1
+click 1112 298
+settle 2
+shot build/ui-call_camera_rotated_button.png

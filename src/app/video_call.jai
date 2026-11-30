@@ -25,6 +25,8 @@ Remote_Video :: struct {
 	want_key: bool; // atomic: decoding failed, ask the sender for a keyframe
 	pending: media.Video_Frame; // newest decoded frame not yet shown (under vid.mu)
 	img: media.Video_Image;     // UI thread
+	rotation: int;              // the sender's video orientation, degrees clockwise (under vid.mu)
+	turn: int;                  // UI thread: the tile's rotate button, degrees clockwise on top of rotation
 	shown_ms: s64;              // UI thread: when img last changed
 	fps_frames: int;            // UI thread: frames shown since fps_since, and the last whole second's rate
 	fps_since: s64;
@@ -236,7 +238,20 @@ camera_image :: (uid: dc.Snowflake) -> media.Video_Image {
 	if !vs || !vs.self_video return .{};
 	locks.guard(*vid.mu);
 	found, rv := table_find(*vid.cams, cast(u64) uid);
-	return ifx found then rv.img else .{};
+	return ifx found then upright(rv) else .{};
+}
+
+upright :: (rv: *Remote_Video) -> media.Video_Image {
+	img := rv.img;
+	img.rotation = (rv.rotation + rv.turn) % 360;
+	return img;
+}
+
+// video_turn: the tile's rotate button turns a user's camera or stream a further quarter clockwise.
+video_turn :: (uid: dc.Snowflake, stream: bool) {
+	locks.guard(*vid.mu);
+	found, rv := table_find(ifx stream then *vid.streams else *vid.cams, cast(u64) uid);
+	if found rv.turn = (rv.turn + 90) % 360;
 }
 
 stream_image :: (uid: dc.Snowflake) -> media.Video_Image {
@@ -244,7 +259,7 @@ stream_image :: (uid: dc.Snowflake) -> media.Video_Image {
 	if !watch_of(uid) return .{};
 	locks.guard(*vid.mu);
 	found, rv := table_find(*vid.streams, cast(u64) uid);
-	return ifx found then rv.img else .{};
+	return ifx found then upright(rv) else .{};
 }
 
 // video_frame: every frame. Connects Go Live streams once their servers are
@@ -333,7 +348,28 @@ video_frame :: () {
 	}
 }
 
+// video_fake_camera: the `remote_camera` script command. uid's camera shows the test pattern as received,
+// turned as the sender's video orientation says.
+video_fake_camera :: (uid: u64, rotation: int) {
+	rv := remote_video(*vid.cams, uid);
+	{
+		locks.guard(*vid.mu);
+		rv.rotation = rotation;
+	}
+	array_add(*fake_cams, video.pattern_start((user: *void, frame: *void, width: int, height: int) {
+		rv := cast(*Remote_Video) user;
+		locks.guard(*vid.mu);
+		media.video_frame_release(*rv.pending);
+		rv.pending = media.video_frame_from_pixbuf(frame);
+		platform.request_frame();
+	}, rv, 640, 360, 10));
+}
+
+fake_cams: [..]*video.Capture;
+
 video_shutdown :: () {
+	for fake_cams video.capture_stop(it);
+	array_reset(*fake_cams);
 	video_stop_all();
 	sender_stop(*vid.preview);
 	for vid.cams remote_free(it);
@@ -585,7 +621,7 @@ show_pending :: (pending: *media.Video_Frame, img: *media.Video_Image, shown_ms:
 }
 
 // on_remote_frame: voice.Options.video, on a connection's UDP thread.
-on_remote_frame :: (data: *void, uid: u64, codec: voice.Video_Codec, au: []u8, keyframe: bool) {
+on_remote_frame :: (data: *void, uid: u64, codec: voice.Video_Codec, au: []u8, keyframe: bool, rotation: int) {
 	if codec == .None return;
 	stream := (cast(*bool) data).*;
 	rv := remote_video(ifx stream then *vid.streams else *vid.cams, uid);
@@ -602,7 +638,7 @@ on_remote_frame :: (data: *void, uid: u64, codec: voice.Video_Codec, au: []u8, k
 		ok := rv.sw && rv.codec == codec && media.sw_decode(rv.sw, au, *frames);
 		locks.unlock(*rv.mu);
 		if !ok { atomic_store(*rv.want_key, true); return; }
-		show_latest(rv, frames);
+		show_latest(rv, frames, rotation);
 		return;
 	}
 	h265 := codec == .H265;
@@ -641,16 +677,17 @@ on_remote_frame :: (data: *void, uid: u64, codec: voice.Video_Codec, au: []u8, k
 		if avcc.count atomic_store(*rv.want_key, true);
 		return;
 	}
-	show_latest(rv, frames);
+	show_latest(rv, frames, rotation);
 }
 
 // show_latest keeps the newest decoded frame for the UI thread and drops the rest.
-show_latest :: (rv: *Remote_Video, frames: []media.Video_Frame) {
+show_latest :: (rv: *Remote_Video, frames: []media.Video_Frame, rotation: int) {
 	if !frames.count return;
 	for 0..frames.count - 2 media.video_frame_release(*frames[it]);
 	locks.lock(*vid.mu);
 	media.video_frame_release(*rv.pending);
 	rv.pending = frames[frames.count - 1];
+	rv.rotation = rotation;
 	locks.unlock(*vid.mu);
 	platform.request_frame();
 }

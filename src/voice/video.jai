@@ -386,6 +386,7 @@ Video_Rx :: struct {
     au: [..]u8;             // the last frame out: Annex B, VP8's frame, or AV1's OBUs with size fields
     av1_obu: [..]u8;        // AV1: an OBU element split across packets, so far
     frames: u64;
+    rotation: int;          // the last video-orientation element's, degrees clockwise
 }
 
 Rx_Frame :: struct {

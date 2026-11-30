@@ -67,7 +67,7 @@ Options :: struct {
     // voice recording (always true for us).
     listen: (data: *void, user_id: u64, pcm: []float32, channels: int, recordable: bool);
     // a received video frame (Annex B, decrypted), on the UDP thread; the data is valid during the call
-    video: (data: *void, user_id: u64, codec: Video_Codec, au: []u8, keyframe: bool);
+    video: (data: *void, user_id: u64, codec: Video_Codec, au: []u8, keyframe: bool, rotation: int); // rotation: degrees clockwise to show it upright
     callback_data: *void;
     no_hevc_decode: bool;     // offer H.265 as not decodable: this machine has no decoder for it
     hevc_encode: bool;        // Windows: offer to send H.265 (a GPU encoder exists)
@@ -1247,8 +1247,9 @@ udp_thread_proc :: (t: *Thread) -> s64 {
         if h.payload_off > end continue;
         payload := array_view(plain, h.payload_off, end - h.payload_off);
         vcodec := video_codec_from_pt(h.pt);
+        rotation := ifx h.pt != OPUS_PT then ext_video_rotation(array_view(plain, 0, m), h) else -1;
         if vcodec != .None {
-            on_video_packet(c, h, vcodec, payload, n, now);
+            on_video_packet(c, h, vcodec, payload, n, now, rotation);
             continue;
         }
         // a retransmission (RFC 4588): the original sequence number, then the packet's payload
@@ -1263,7 +1264,7 @@ udp_thread_proc :: (t: *Thread) -> s64 {
             h.ssrc = media_ssrc;
             if found {
                 h.seq = get_u16(payload, 0);
-                on_video_packet(c, h, vcodec, array_view(payload, 2), n, now);
+                on_video_packet(c, h, vcodec, array_view(payload, 2), n, now, rotation);
                 continue;
             }
         }
@@ -1974,7 +1975,7 @@ drop_video_rx :: (c: *Conn, uid: u64) {
     for off table_remove(*c.video_off, it);
 }
 
-on_video_packet :: (c: *Conn, h: Rtp_Header, codec: Video_Codec, payload: []u8, n: s64, now: s64) {
+on_video_packet :: (c: *Conn, h: Rtp_Header, codec: Video_Codec, payload: []u8, n: s64, now: s64, rotation: int) {
     frames: [..][]u8;
     frames.allocator = temp;
     pli: bool;
@@ -1988,6 +1989,7 @@ on_video_packet :: (c: *Conn, h: Rtp_Header, codec: Video_Codec, payload: []u8, 
         if !rx return;  // a stream op 12 hasn't announced
         r := rx.*;
         uid = r.user_id;
+        if rotation >= 0 r.rotation = rotation;
         rx_insert(r, codec, h.seq, h.ts, h.marker, payload);
         while true {
             frame, ok := rx_next_frame(r);
@@ -2042,6 +2044,7 @@ video_frame_out :: (c: *Conn, ssrc: u32, uid: u64, codec: Video_Codec, whole: []
     frame := array_view(plain, 0, fl);
     if codec == .AV1 frame = av1_with_last_size(frame);  // the decoder's OBUs all have one
     key := is_keyframe(codec, frame);
+    rotation: int;
     {
         locks.guard(*c.mu);
         rx := table_find_pointer(*c.video_rx, ssrc);
@@ -2049,9 +2052,10 @@ video_frame_out :: (c: *Conn, ssrc: u32, uid: u64, codec: Video_Codec, whole: []
         if rx.*.need_key && !key return;
         rx.*.need_key = false;
         rx.*.frames += 1;
+        rotation = rx.*.rotation;
         c.stats.video_frames_received += 1;
     }
-    if c.opts.video c.opts.video(c.opts.callback_data, uid, codec, frame, key);
+    if c.opts.video c.opts.video(c.opts.callback_data, uid, codec, frame, key, rotation);
 }
 
 send_pli :: (c: *Conn, media_ssrc: u32) {

@@ -418,20 +418,24 @@ tile_video_draw :: (b: *ui.Box, user: *void) {
 	d := cast(*Tile_Draw) user;
 	r := cast,force(gfx.Rect) b.rect;
 	bw, bh := r.x1 - r.x0, r.y1 - r.y0;
-	iw, ih := cast(float32) d.img.size[0], cast(float32) d.img.size[1];
+	sw, sh := cast(float32) d.img.size[0], cast(float32) d.img.size[1];
+	uw, uh := media.upright_size(d.img);
+	iw, ih := cast(float32) uw, cast(float32) uh;
 	if iw <= 0 || ih <= 0 || bw <= 0 || bh <= 0 return;
 	white := gfx.Color.{1, 1, 1, b.opacity};
 	if d.cover {
-		src := gfx.Rect.{0, 0, iw, ih};
-		if iw / ih > bw / bh { cw := ih * bw / bh; src.x0 = (iw - cw) / 2; src.x1 = src.x0 + cw; }
-		else { ch := iw * bh / bw; src.y0 = (ih - ch) / 2; src.y1 = src.y0 + ch; }
-		gfx.push_rect(.{dst = r, src = src, tex = d.img.y, tex2 = d.img.cbcr, yuv = d.img.yuv, colors = .[white, white, white, white], radii = b.style.radius});
+		// The crop is centred, so a quarter turn only swaps which of the stored frame's sides it trims.
+		cw, ch := iw, ih;
+		if iw / ih > bw / bh cw = ih * bw / bh; else ch = iw * bh / bw;
+		if d.img.rotation == 90 || d.img.rotation == 270 cw, ch = ch, cw;
+		src := gfx.Rect.{(sw - cw) / 2, (sh - ch) / 2, (sw + cw) / 2, (sh + ch) / 2};
+		gfx.push_rect(.{dst = r, src = src, tex = d.img.y, tex2 = d.img.cbcr, yuv = d.img.yuv, colors = .[white, white, white, white], radii = b.style.radius, rotation = xx d.img.rotation});
 		return;
 	}
 	sc := min(bw / iw, bh / ih);
 	w, h := iw * sc, ih * sc;
 	x0, y0 := r.x0 + (bw - w) / 2, r.y0 + (bh - h) / 2;
-	gfx.video(.{x0, y0, x0 + w, y0 + h}, d.img.y, d.img.cbcr, d.img.yuv, 0, white);
+	gfx.video(.{x0, y0, x0 + w, y0 + h}, d.img.y, d.img.cbcr, d.img.yuv, 0, white, d.img.rotation);
 }
 
 // stream_preview_url: the last preview of uid's Go Live stream, keyed from their voice state, so a call
@@ -602,6 +606,21 @@ call_tile :: (t: Call_Tile, x: float32, y: float32, w: float32, h: float32) {
 			spacer(.X, 10);
 			label(L("Stop Watching"), .Semibold, 13, .{1, 1, 1, 1}, 16);
 			spacer(.X, 10);
+		}
+		if img.y && t.user != s.me && (sig.hovering || ui.mouse_over(b)) {
+			// for a sender whose orientation is missing or wrong: a further quarter turn per click
+			rb := row("rotate", .Clickable | .Draw_Background | .Floating_X | .Floating_Y | .Hot_Animation);
+			rb.semantic_size = .[ui.px(28), ui.px(28)];
+			rb.fixed_pos = .{ifx t.stream && watching then w - 164 else w - 36, 8};
+			rb.style.bg = .{0, 0, 0, 0.6};
+			rb.style.bg_hot = .{0, 0, 0, 0.8};
+			rb.style.radius = all4(6);
+			rsig := ui.signal(rb);
+			if rsig.clicked video_turn(t.user, t.stream);
+			if rsig.hovering tooltip_below(L("Rotate"), rb.rect);
+			ui.parent(rb); defer ui.pop_parent();
+			spacer(.X, 6);
+			icon("i", "rotate", 16, .{1, 1, 1, 1});
 		}
 		if sig.hovering || t.stream || img.y {
 			// name pill, bottom left

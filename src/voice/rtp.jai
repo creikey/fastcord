@@ -16,6 +16,9 @@ SAMPLES_PER_FRAME :: 960;  // 20 ms @ 48 kHz
 // One-byte header extension (RFC 8285) on audio packets:
 //   id 1: urn:ietf:params:rtp-hdrext:ssrc-audio-level (1 byte: V | level)
 EXT_ID_AUDIO_LEVEL :: 1;
+// On video, id 13: urn:3gpp:video-orientation (1 byte: 0000 C F R1 R0), the turn the receiver gives the frame,
+// R * 90 degrees clockwise. Senders put it on keyframes' last packet and after a change, so it's sticky.
+EXT_ID_VIDEO_ORIENTATION :: 13;
 
 Mode :: enum u8 {
     None;
@@ -161,19 +164,39 @@ parse_rtp_header :: (b: []u8) -> Rtp_Header, bool {
 
 // ext_audio_level returns the ssrc-audio-level element from a decrypted packet.
 ext_audio_level :: (pkt: []u8, h: Rtp_Header) -> level: u8, voice: bool, ok: bool {
-    if !h.has_ext || h.payload_off > pkt.count return 0, false, false;
+    e, ok := ext_element(pkt, h, EXT_ID_AUDIO_LEVEL);
+    if !ok return 0, false, false;
+    return e[0] & 0x7f, (e[0] & 0x80) != 0, true;
+}
+
+// ext_video_rotation: degrees clockwise the frame turns to show upright (0, 90, 180, 270), or -1 without the element.
+ext_video_rotation :: (pkt: []u8, h: Rtp_Header) -> int {
+    e, ok := ext_element(pkt, h, EXT_ID_VIDEO_ORIENTATION);
+    if !ok return -1;
+    return cast(int) (e[0] & 3) * 90;
+}
+
+// ext_element returns an RFC 8285 element's data (one- or two-byte headers) from a decrypted packet.
+ext_element :: (pkt: []u8, h: Rtp_Header, want: u8) -> []u8, bool {
+    if !h.has_ext || h.payload_off > pkt.count return .[], false;
+    profile := get_u16(pkt, h.aad_len - 4);
+    two := (profile & 0xfff0) == 0x1000;
+    if profile != 0xBEDE && !two return .[], false;
     body := array_view(pkt, h.aad_len, h.payload_off - h.aad_len);
     i := 0;
     while i < body.count {
         b := body[i];
         if b == 0 { i += 1; continue; }
-        id := b >> 4;
-        l := (b & 0x0f) + 1;
-        if id == 15 || i + 1 + l > body.count break;
-        if id == EXT_ID_AUDIO_LEVEL return body[i + 1] & 0x7f, (body[i + 1] & 0x80) != 0, true;
-        i += 1 + l;
+        id, l, head := b >> 4, cast(int) (b & 0x0f) + 1, 1;
+        if two {
+            if i + 2 > body.count break;
+            id, l, head = b, body[i + 1], 2;
+        } else if id == 15 break;
+        if i + head + l > body.count break;
+        if id == want && l return array_view(body, i + head, l), true;
+        i += head + l;
     }
-    return 0, false, false;
+    return .[], false;
 }
 
 // ---------------------------------------------------------------------------

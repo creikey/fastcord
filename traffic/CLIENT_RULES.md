@@ -284,6 +284,7 @@ DAVE active.
 | RTC_CONNECTED fetches the soundboard: `GET /soundboard-default-sounds` (until loaded) and op 31 with the guild ids, sent just before the QoS heartbeat (fixtures join_voice_channel, voice_with_b, dm_call). fastcord: once a session | code + captured (order) | `_handleRTCConnectionState=e=>{let{state:t}=e;t===j.S7L.RTC_CONNECTED&&` | `actions.jai` `voice_rtc_changed` |
 | Sidebar voice occupant: name `--interactive-text-active` while speaking, else `--channels-default`; mic-slash when muted, headphones-slash when deafened (both when deafened, as deafen implies mute), red when server-imposed; the name is cut with "…" so the icons always fit | guess | `voiceUser` | `views.jai` `channel_row` |
 | Call view: black, 16:9 tiles with 8 px gaps in the grid that makes them largest, last row centered; avatar on the banner / accent / dominant color, green 2 px border while speaking; streams first with a LIVE badge and "Watch Stream"; click focuses a tile | inferred (screenshot) | — | `view_call.jai` |
+| Received video carries RTP header extension id 13 = `urn:3gpp:video-orientation` (the WebRTC SDP's `a=extmap:13`); its low 2 bits turn the frame that many quarter turns clockwise, kept until the next one (senders put it on keyframes and after a change). The hover Rotate button on a tile adds quarter turns on top (fastcord's own) | guess | `urn:3gpp:video-orientation` | `rtp.jai` `ext_video_rotation`, `conn.jai` `on_video_packet`, `video_call.jai` `upright` |
 
 ## HTTP, retries, rate limits
 

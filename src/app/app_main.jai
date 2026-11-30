@@ -796,6 +796,14 @@ script_command :: (path: string, f: []string, t: *float64, depth := 0) {
 		// voice_member <user id> <channel id>: that user is in that voice channel, on the selected connection
 		uid := dc.parse_snowflake(f[1]);
 		table_set(*store().voice_states, uid, .{user_id = uid, channel_id = dc.parse_snowflake(f[2])});
+	case "remote_camera";
+		// remote_camera <user id> <rotation>: a user in a call turns their camera on, showing the test pattern
+		// with that video orientation (degrees clockwise)
+		uid := dc.parse_snowflake(f[1]);
+		vs := table_find_pointer(*store().voice_states, uid);
+		if !vs script_fail(path, "remote_camera: % is in no call", uid);
+		vs.self_video = true;
+		video_fake_camera(cast(u64) uid, cast(int) num(f[2]));
 	case "expect_sounds";
 		// expect_sounds [names...]: exactly these sounds played since the last expect_sounds (or the start)
 		same := sounds_heard.count == f.count - 1;

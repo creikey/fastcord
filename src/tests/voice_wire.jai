@@ -15,6 +15,21 @@ main :: () {
     buf: [64]u8;
     n, aad := voice.build_audio_rtp(buf, 65535, 4294967295, 123456, 40, true, u8.[1, 2, 3]);
     print("% % %\n", n, aad, array_view(buf, 0, n));
+    {
+        h, hok := voice.parse_rtp_header(array_view(buf, 0, n));
+        level, on, lok := voice.ext_audio_level(array_view(buf, 0, n), h);
+        assert(hok && lok && level == 40 && on && voice.ext_video_rotation(array_view(buf, 0, n), h) == -1, "audio level");
+        // Video orientation in a one-byte block after padding and another element, then in a two-byte block.
+        one := u8.[0x90, 102, 0, 1, 0, 0, 0, 0, 0, 0, 0, 9, 0xBE, 0xDE, 0, 2, 0x51, 0, 0, 0, 0xD0, 0x0B, 0, 0, 0xAA];
+        h, hok = voice.parse_rtp_header(one);
+        assert(hok && voice.ext_video_rotation(one, h) == 270, "one-byte video orientation");
+        two := u8.[0x90, 102, 0, 1, 0, 0, 0, 0, 0, 0, 0, 9, 0x10, 0x00, 0, 1, 13, 1, 0x01, 0, 0xAA];
+        h, hok = voice.parse_rtp_header(two);
+        assert(hok && voice.ext_video_rotation(two, h) == 90, "two-byte video orientation");
+        bad := u8.[0x90, 102, 0, 1, 0, 0, 0, 0, 0, 0, 0, 9, 0xBE, 0xDE, 0, 1, 0xD5, 0, 0, 0];
+        h, hok = voice.parse_rtp_header(bad);
+        assert(hok && voice.ext_video_rotation(bad, h) == -1, "element past the block");
+    }
     blocks := voice.Report_Block.[.{ssrc = 9, fraction_lost = 3, cum_lost = -5, ext_max_seq = 70000, jitter = 12, lsr = 77, dlsr = 88}];
     rn := voice.build_report(buf, 5, true, 0x0102030405060708, 99, 10, 2000, blocks);
     print("% %\n", rn, array_view(buf, 0, rn));
