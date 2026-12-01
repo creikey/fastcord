@@ -20,7 +20,8 @@ chat_font_px := 16;
 chat_px :: (px: float32) -> float32 { return ifx chat_font_px == 16 then px else floor(px * cast(float32) chat_font_px / 16 + 0.5); }
 
 // Appearance > Message Display: Compact (text_and_images.message_display_compact, 6.17, a BoolValue, off
-// while unset): no avatars, each group's first line is "time name text", the time in the gutter.
+// while unset): every message's first line is "time avatar name text", the time in the gutter (after a
+// 5-minute pause, else on hover).
 message_compact :: () -> bool {
 	if compact_frame != app.frame {
 		v, set := dc.settings_value(store(), 6, 17, 1);
@@ -1374,7 +1375,9 @@ message_list :: (channel_id: dc.Snowflake, cs: *Chat_State) {
 				hide := hidden_kind(m);
 				row: *ui.Box;
 				if hide == "" {
-					row = message_row(m, grouped, new_day, show_new);
+					// Compact's gutter time: only after a 5-minute pause (else on hover)
+					show_time := prev == null || new_day || dc.snowflake_time_ms(m.id) - dc.snowflake_time_ms(prev.id) >= 5 * 60_000;
+					row = message_row(m, grouped, new_day, show_new, show_time);
 				} else if new_day || show_new || prev == null || hidden_kind(prev) != hide {
 					row = hidden_row(msgs, i, hide, new_day, show_new, cs.unread_after);
 				}
@@ -1603,7 +1606,7 @@ mentions_me :: (m: *dc.Message) -> bool {
 }
 
 // One message: either a group start (avatar, name, time) or a continuation.
-message_row :: (m: *dc.Message, grouped: bool, new_day: bool, show_new: bool) -> *ui.Box {
+message_row :: (m: *dc.Message, in_group: bool, new_day: bool, show_new: bool, show_time: bool) -> *ui.Box {
 	s := store();
 	r0 := ui.box("msg");
 	r0.semantic_size = .[ui.pct(1), ui.children()];
@@ -1612,9 +1615,11 @@ message_row :: (m: *dc.Message, grouped: bool, new_day: bool, show_new: bool) ->
 	{ ui.parent(r0); defer ui.pop_parent();
 		if new_day || show_new {
 			divider_row(m.id, new_day, show_new);
-		} else if !grouped {
+		} else if !in_group {
 			spacer(.Y, group_gap() - 2);
 		}
+		// Compact keeps the group's spacing but gives every message its time, avatar and name, like the client
+		grouped := in_group && !message_compact();
 		// the list item proper: hover/highlight cover it, not the group gap above (a margin in the client)
 		li := ui.box("li", .Draw_Background);
 		li.semantic_size = .[ui.pct(1), ui.children()];
@@ -1696,12 +1701,12 @@ message_row :: (m: *dc.Message, grouped: bool, new_day: bool, show_new: bool) ->
 					if asig.clicked open_profile(m.author_id, av.rect, .Message_Author, m.id, m.webhook_name);
 					if asig.right_clicked && !m.webhook_name open_user_menu(m.author_id, app.ui.mouse);
 				}
-			} else if (hovered && !cozy_bare()) || (compact && !grouped) || e2e_mark(m) != .None {
+			} else if (hovered && !cozy_bare()) || (compact && show_time) || e2e_mark(m) != .None {
 				gutter.layout_axis = .X;
 				gutter.cross_align = .Center;
 				{ ui.parent(gutter); defer ui.pop_parent();
 					filler(.X);
-					if (hovered && !cozy_bare()) || (compact && !grouped) { // bare Cozy has no room: the header's time has it
+					if (hovered && !cozy_bare()) || (compact && show_time) { // bare Cozy has no room: the header's time has it
 						gt := label(format_timestamp(m.id, true), .Medium, chat_px(11), T("--text-muted"), chat_px(MSG_LINE_H));
 						if ui.mouse_over(gt) tooltip_below(full_timestamp(dc.snowflake_time_ms(m.id)), gt.rect);
 						spacer(.X, 8);

@@ -1,5 +1,5 @@
 # Appearance > Message Display > Compact (synced, text_and_images.message_display_compact) and Chat Font
-# Scaling (settings.json): "time avatar name text" on each group's first line, the time in the gutter,
+# Scaling (settings.json): "time avatar name text" on every message's first line, the time in the gutter (after a 5-minute pause, else on hover),
 # and the chat text at 20px after dragging the slider to its 20px mark.
 wait 5
 click 338 683
