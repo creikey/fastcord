@@ -1,0 +1,23 @@
+# A right-click outside an open context menu closes it and opens the menu of what was clicked,
+# instead of only closing it: user menu -> message menu -> user menu -> channel menu, and the
+# same menu again on the same message.
+wait 30
+rclick 476 129
+wait 10
+expect_visible "Copy Username"
+rclick 700 151
+wait 10
+expect_visible "Copy Message Link"
+expect_not_visible "Copy Username"
+rclick 700 151
+wait 10
+expect_visible "Copy Message Link"
+rclick 476 129
+wait 10
+expect_visible "Copy Username"
+expect_not_visible "Copy Message Link"
+rclick 165 199
+wait 10
+expect_visible "Mute Channel"
+expect_not_visible "Copy Username"
+shot

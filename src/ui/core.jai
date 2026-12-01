@@ -54,6 +54,7 @@ Box_Flag :: enum_flags u32 {
 	Keyboard_Clickable;
 	Pinned; // floating box that stays put while its parent scrolls (scrollbars)
 	Click_On_Release; // clicked on mouse-up over it, not on press: drag sources, resize handles, destructive actions
+	Pass_Right; // a menu's outside: a right-click presses it (closing the menu), then lands on what is under it next frame
 }
 Box_Flags :: Box_Flag;
 
@@ -333,6 +334,8 @@ State :: struct {
 	press_pos: Vec2; // the frame's last press
 	press_pos_before: Vec2; // press_pos as the frame began, so a release measures from its own press
 	swallow_up: bool; // a press already clicked; its release goes to nothing else
+	pass_right: Input_Event; // a right-click that closed a Pass_Right menu, replayed next frame
+	pass_right_pending: bool;
 	events: [..]Input_Event;
 	hot: Key; // the topmost hovered clickable box, decided at end of previous frame
 	active: Key; // box that received mouse down
@@ -405,6 +408,9 @@ begin :: (window: Vec2, dt: float32, time: float64, events: []Input_Event, pixel
 	s.autoscroll_seen = false;
 	s.press_pos_before = s.press_pos;
 	s.active_at = 0;
+	through := s.pass_right_pending;
+	if through array_add(*s.events, s.pass_right);
+	s.pass_right_pending = false;
 	for e: events {
 		array_add(*s.events, e);
 		// Any click or Escape ends autoscroll, and does nothing else.
@@ -433,11 +439,12 @@ begin :: (window: Vec2, dt: float32, time: float64, events: []Input_Event, pixel
 		}
 	}
 	// The hot box is whatever was topmost under the mouse in last frame's
-	// layout; last frame's boxes (and their arena) are still alive here.
+	// layout; last frame's boxes (and their arena) are still alive here. A replayed right-click
+	// looks through the outside of the menu it just closed.
 	{
 		prof.zone("ui.hit_test");
-		s.hot = hit_test_prev(s.mouse);
-		s.overlay_under_mouse = overlay_at(s.mouse);
+		s.hot = hit_test_prev(s.mouse, through);
+		s.overlay_under_mouse = overlay_at(s.mouse, through);
 	}
 
 	s.stats = .{};
@@ -631,8 +638,8 @@ visible_rect :: (b: *Box) -> Rect {
 hit_box :: (p: Vec2) -> Key { return hit_test_prev(p); }
 
 // Does any box of last frame's overlay layer (popups, modals) contain p?
-overlay_at :: (p: Vec2) -> bool {
-	for context.ui.order if (it.flags & .Overlay) && contains(it.rect, p) return true;
+overlay_at :: (p: Vec2, through := false) -> bool {
+	for context.ui.order if (it.flags & .Overlay) && !(through && (it.flags & .Pass_Right)) && contains(it.rect, p) return true;
 	return false;
 }
 
@@ -676,6 +683,10 @@ signal :: (b: *Box) -> Signal {
 							}
 							if e.click_count == 2 sig.double_clicked = true;
 							if b.flags & .Focusable s.focus = b.key;
+						} else if e.button == .Right && (b.flags & .Pass_Right) {
+							sig.pressed = true;
+							s.pass_right, s.pass_right_pending = e.*, true;
+							s.animating = true;
 						} else if e.button == .Right {
 							sig.right_clicked = true;
 						}
@@ -1089,11 +1100,13 @@ prune :: () {
 }
 
 // Hit test against the previous frame's boxes; overlays win, later boxes win.
-hit_test_prev :: (p: Vec2) -> Key {
+// through: skip Pass_Right boxes (a menu's outside).
+hit_test_prev :: (p: Vec2, through := false) -> Key {
 	best: Key;
 	best_overlay := false;
 	for b: context.ui.order { // order still holds last frame's boxes at this point
 		if b.key == 0 || !(b.flags & .Clickable) || (b.flags & .Disabled) continue;
+		if through && (b.flags & .Pass_Right) continue;
 		ov := in_overlay(b);
 		if best_overlay && !ov continue;
 		if contains(visible_rect(b), p) {

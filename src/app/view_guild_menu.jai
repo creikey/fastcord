@@ -297,9 +297,10 @@ menu_sep :: (id: string) {
 	spacer(.Y, 4);
 }
 
-// Transparent full-window box under a popout: a press outside closes it.
+// Transparent full-window box under a popout: a press outside closes it, and a right-click then
+// goes on to what is under it (opening that thing's menu).
 outside_pressed :: (id: string) -> bool {
-	scrim := ui.box(id, .Clickable | .Floating_X | .Floating_Y | .Overlay);
+	scrim := ui.box(id, .Clickable | .Floating_X | .Floating_Y | .Overlay | .Pass_Right);
 	scrim.semantic_size = .[ui.px(app.ui.window.x), ui.px(app.ui.window.y)];
 	return ui.signal(scrim).pressed;
 }

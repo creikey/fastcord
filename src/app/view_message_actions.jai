@@ -582,7 +582,7 @@ message_menu :: () {
 	}
 	s := store();
 	own := m.author_id == s.me;
-	scrim := ui.box("menu_scrim", .Clickable | .Floating_X | .Floating_Y | .Overlay);
+	scrim := ui.box("menu_scrim", .Clickable | .Floating_X | .Floating_Y | .Overlay | .Pass_Right);
 	scrim.semantic_size = .[ui.px(app.ui.window.x), ui.px(app.ui.window.y)];
 	if ui.signal(scrim).pressed {
 		ma.menu_msg = 0;

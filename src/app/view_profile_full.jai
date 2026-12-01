@@ -695,7 +695,7 @@ user_context_menu :: () {
 	p := pf.menu_pos;
 	p.x = min(p.x, app.ui.window.x - W - 8);
 	p.y = min(p.y, app.ui.window.y - H - 8);
-	scrim := ui.box("umenu_scrim###umenu_scrim", .Clickable | .Floating_X | .Floating_Y | .Overlay);
+	scrim := ui.box("umenu_scrim###umenu_scrim", .Clickable | .Floating_X | .Floating_Y | .Overlay | .Pass_Right);
 	scrim.semantic_size = .[ui.px(app.ui.window.x), ui.px(app.ui.window.y)];
 	if ui.signal(scrim).pressed {
 		pf.menu_user = 0;
