@@ -1,11 +1,11 @@
 // Emoji autocomplete above the composer, like the client's EMOJIS_AND_STICKERS
 // autocomplete: ":do" (a word starting with ':' and 2+ more characters before
-// the caret) lists matching emoji (EmojiStore.searchWithoutFetchingLatest, up to
-// 10, usable ones only); Up/Down move, Tab/Enter/click insert "<emoji> ",
+// the caret) lists every usable matching emoji (EmojiStore.searchWithoutFetchingLatest)
+// in a list 10 rows tall that scrolls; Up/Down move, Tab/Enter/click insert "<emoji> ",
 // Escape hides it until the query changes. Typing the closing ':' of a known
 // ":name:" converts it in place. See traffic/CLIENT_RULES.md "Composer emoji".
 
-AC_MAX :: 10; // queryEmojiResults maxCount
+AC_ROWS :: 10; // rows shown before the list scrolls
 AC_ROW_H :: 32;
 AC_HEADER_H :: 32;
 AC_PAD :: 8;
@@ -17,6 +17,7 @@ Emoji_Autocomplete :: struct {
 	query: string; // owned: last query shown, to reset the selection when it changes
 	dismissed: string; // owned: query Escape hid
 	sel: int;
+	reset_scroll: bool; // the query changed: back to the top
 	visible: bool; // shown last frame (channel_autocomplete_open fires on show)
 	last_mouse: ui.Vec2; // hover selects only when the mouse moves (not under a still mouse while arrowing)
 }
@@ -52,24 +53,26 @@ emoji_autocomplete :: (ch: *dc.Channel, ed: *ui.Editor, focused: bool) {
 		eac.query = copy_string(q);
 		eac.channel = ch.id;
 		eac.sel = 0;
+		eac.reset_scroll = true;
 	}
 	if eac.dismissed == q return;
 	all := emoji_search(q, ch.guild_id, emoji_reach(ch.id), false);
 	n := 0;
 	while n < all.count && !all[n].locked n += 1;
 	locked := all.count - n;
-	items := array_view(all, 0, min(n, AC_MAX));
+	items := array_view(all, 0, n);
 	if !items return;
 	shown = true;
 	if !eac.visible && app.client != null dc.autocomplete_emoji_open(app.client, ch.id, items.count, locked);
 	eac.visible = true;
 	eac.sel = clamp(eac.sel, 0, items.count - 1);
 	pick := -1;
+	key_moved := false;
 	for * e: app.ui.events {
 		if e.consumed || e.kind != .Key_Down || e.mods != 0 continue;
 		if e.key == {
-		case .Up;     eac.sel = (eac.sel + items.count - 1) % items.count;
-		case .Down;   eac.sel = (eac.sel + 1) % items.count;
+		case .Up;     eac.sel = (eac.sel + items.count - 1) % items.count; key_moved = true;
+		case .Down;   eac.sel = (eac.sel + 1) % items.count; key_moved = true;
 		case .Tab;    pick = eac.sel;
 		case .Enter;  pick = eac.sel;
 		case .Escape;
@@ -80,7 +83,8 @@ emoji_autocomplete :: (ch: *dc.Channel, ed: *ui.Editor, focused: bool) {
 		e.consumed = true;
 	}
 
-	h := cast(float32) (AC_HEADER_H + AC_ROW_H * items.count + AC_PAD);
+	list_h := cast(float32) (AC_ROW_H * min(items.count, AC_ROWS));
+	h := AC_HEADER_H + list_h + AC_PAD;
 	pop := ui.box("emoji_ac", .Floating_X | .Floating_Y | .Overlay | .Draw_Background | .Draw_Border | .Draw_Shadow | .Clickable);
 	pop.semantic_size = .[ui.pct(1), ui.px(h)];
 	pop.fixed_pos = .{0, -h - AC_GAP};
@@ -103,7 +107,22 @@ emoji_autocomplete :: (ch: *dc.Channel, ed: *ui.Editor, focused: bool) {
 			spacer(.X, 4);
 			label(tprint(":%", q), .Semibold, 12, T("--text-strong"), 16);
 		}
-		for item, i: items {
+		list := ui.box("list", .Scroll_Y | .Clip);
+		list.semantic_size = .[ui.pct(1), ui.px(list_h)];
+		list.layout_axis = .Y;
+		list.scrollbar = .Thin;
+		if eac.reset_scroll list.view_off, list.view_off_target = .{}, .{};
+		eac.reset_scroll = false;
+		if key_moved { // keep the selected row in view
+			y0 := cast(float32) (eac.sel * AC_ROW_H);
+			if y0 < list.view_off_target.y list.view_off_target.y = y0;
+			else if y0 + AC_ROW_H > list.view_off_target.y + list_h list.view_off_target.y = y0 + AC_ROW_H - list_h;
+		}
+		ui.signal(list);
+		ui.parent(list); defer ui.pop_parent();
+		w := ui.list_window(list, AC_ROW_H, items.count);
+		for item, j: array_view(items, w.first, w.last - w.first) {
+			i := w.first + j;
 			r := row(tprint("r%", i), .Clickable);
 			r.semantic_size = .[ui.pct(1), ui.px(AC_ROW_H)];
 			sig := ui.signal(r);
@@ -136,6 +155,7 @@ emoji_autocomplete :: (ch: *dc.Channel, ed: *ui.Editor, focused: bool) {
 				spacer(.X, AC_PAD);
 			}
 		}
+		ui.list_window_end(w);
 	}
 	if pick < 0 return;
 	item := items[pick];

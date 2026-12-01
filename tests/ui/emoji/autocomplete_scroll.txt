@@ -1,0 +1,15 @@
+# Emoji autocomplete lists every match, not only ten: ":sm" fills the list and it scrolls.
+# Up wraps to the last match and scrolls it into view; Down wraps back to the top.
+wait 5
+click 700 683
+type :sm
+wait 5
+shot build/ui-emoji-autocomplete-scroll-top.png
+key up
+settle 1
+wait 5
+shot build/ui-emoji-autocomplete-scroll-end.png
+key down
+settle 1
+wait 5
+shot build/ui-emoji-autocomplete-scroll-wrap.png
