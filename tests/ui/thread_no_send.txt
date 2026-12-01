@@ -1,0 +1,10 @@
+# In a channel where you can't send messages but can create threads (Send Messages denied to
+# @everyone, Create Public Threads kept), the message menu has Create Thread and no Reply.
+resize 1600 900
+wait 10
+expect_visible "You do not have permission to send messages in this channel."
+rclick 700 211
+wait 5
+expect_visible "Create Thread"
+expect_not_visible "Reply"
+shot build/ui-thread_no_send.png

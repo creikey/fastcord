@@ -36,10 +36,10 @@ threads_browser_toggle :: (channel_id: dc.Snowflake, anchor: ui.Rect) {
 	}
 }
 
-// Public threads need CREATE_PUBLIC_THREADS and SEND_MESSAGES in the parent.
+// Public threads need CREATE_PUBLIC_THREADS in the parent; Send Messages isn't needed (a read-only channel can still take threads).
 can_create_thread :: (channel_id: dc.Snowflake) -> bool {
 	perms := dc.channel_permissions(store(), channel_id);
-	return (perms & dc.PERM_CREATE_PUBLIC_THREADS) != 0 && (perms & dc.PERM_SEND_MESSAGES) != 0;
+	return (perms & dc.PERM_CREATE_PUBLIC_THREADS) != 0;
 }
 
 // The composer "+" menu's Create Thread: the browser's create form, under the header's Threads icon.

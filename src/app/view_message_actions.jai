@@ -80,7 +80,8 @@ message_toolbar :: (m: *dc.Message) {
 	names: [..]string;
 	names.allocator = temp;
 	if reacts array_add(*names, "reaction");
-	array_add(*names, ifx own then "pencil" else "arrow-angle-left-up");
+	if own array_add(*names, "pencil");
+	else if can_reply(m) array_add(*names, "arrow-angle-left-up");
 	if can_forward(m) array_add(*names, "arrow-angle-right-up");
 	if can_thread_from(m) array_add(*names, "thread");
 	array_add(*names, "more-horizontal");
@@ -195,6 +196,12 @@ quick_reactions :: () -> []dc.Emoji {
 	for frec_top(frecency.reaction, 3) add(*out, it);
 	for emoji_db.default_reaction add(*out, it);
 	return out;
+}
+
+// The composer can send in the message's channel (Send Messages, or Send Messages in Threads in a thread).
+can_reply :: (m: *dc.Message) -> bool {
+	ch := dc.channel_get(store(), m.channel_id);
+	return ch && composer_blocked(ch) == "";
 }
 
 start_reply :: (m: *dc.Message) {
@@ -609,12 +616,15 @@ message_menu :: () {
 	if m.reactions array_add(*items, .{label = "View Reactions", icon = "reaction", sep = !reacts && (sel || ma.menu_link != "")}); // i18n
 	// a card outside the chat (search, pins) has no inline editor or composer to reply from
 	in_chat := m != ma.loose;
-	if in_chat && can_edit(m) array_add(*items, .{label = "Edit Message", icon = "pencil", sep = true}); // i18n
-	if in_chat array_add(*items, .{label = "Reply", icon = "arrow-angle-left-up", sep = !own}); // i18n
-	if can_forward(m) array_add(*items, .{label = "Forward", icon = "arrow-angle-right-up", sep = !in_chat}); // i18n
+	// the Edit .. Publish group: its first item draws the divider
+	n := items.count;
+	if in_chat && can_edit(m) array_add(*items, .{label = "Edit Message", icon = "pencil"}); // i18n
+	if in_chat && can_reply(m) array_add(*items, .{label = "Reply", icon = "arrow-angle-left-up"}); // i18n
+	if can_forward(m) array_add(*items, .{label = "Forward", icon = "arrow-angle-right-up"}); // i18n
 	if bottle_text(m) array_add(*items, .{label = "Put in a Bottle", icon = "lock"}); // i18n
 	if in_chat && can_thread_from(m) array_add(*items, .{label = "Create Thread", icon = "thread"}); // i18n
 	if can_publish(m) array_add(*items, .{label = "Publish", icon = "announcements"}); // i18n
+	if items.count > n items[n].sep = true;
 	if m.poll && m.author_id == s.me && !m.poll.finalized array_add(*items, .{label = "End Poll Now", icon = "clock"}); // i18n
 	// official group order: Copy Text, Pin / Unpin Message, Apps, Mark Unread, Copy Message Link
 	array_add(*items, .{label = "Copy Text", icon = "copy", sep = true}); // i18n
