@@ -385,6 +385,7 @@ main :: () {
 	if app.stats && app.focused_editor != null print("[input] \"%\"\n", ui.editor_text(app.focused_editor), to_standard_error = true);
 	settings_save(wait = true);
 	app_exit();
+	platform.shutdown(); // the tray icon (if quit_now didn't already) and the window
 }
 
 // app_exit leaves voice and closes the gateway (code 1000) before the process ends; a dropped

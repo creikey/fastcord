@@ -448,8 +448,7 @@ SetConsoleCtrlHandler :: (handler: (ctrl: u32) -> s32 #c_call, add: s32) -> s32 
 quit_on_signals :: () {
     SetConsoleCtrlHandler((ctrl: u32) -> s32 #c_call {
         c := s.ctx; push_context,defer_pop c;
-        s.quit = true;
-        push_event(.{kind = .Quit, time = time_now()});
+        quit_now();
         request_frame();
         // Close, log off and shutdown end the process when this returns: give the exit work time.
         if ctrl >= 2 win.Sleep(10_000);
@@ -1023,8 +1022,7 @@ pump :: () {
     m: win.MSG;
     while win.PeekMessageW(*m, null, 0, 0, win.PM_REMOVE) {
         if m.message == win.WM_QUIT {
-            s.quit = true;
-            push_event(.{kind = .Quit, time = time_now()});
+            quit_now();
             continue;
         }
         win.TranslateMessage(*m);
@@ -1077,10 +1075,16 @@ tray_menu :: () {
     if cmd == TRAY_OPEN window_show();
     if cmd == TRAY_MUTE push_event(.{kind = .Tray_Mute, time = time_now()});
     if cmd == TRAY_DEAF push_event(.{kind = .Tray_Deafen, time = time_now()});
-    if cmd == TRAY_QUIT {
-        s.quit = true;
-        push_event(.{kind = .Quit, time = time_now()});
-    }
+    if cmd == TRAY_QUIT quit_now();
+}
+
+// The tray icon goes at once, not after the exit work (leaving voice, closing the gateway), which can take
+// seconds. Windows never removes the icon of a process that ended: it stays until the mouse passes over it.
+quit_now :: () {
+    if w.tray tray_notify(NIM_DELETE);
+    w.tray = false;
+    s.quit = true;
+    push_event(.{kind = .Quit, time = time_now()});
 }
 
 // base with a dot (red: unread mentions) in its bottom-right corner, as the official tray icon shows them;
@@ -1443,7 +1447,7 @@ update_ime_window :: () {
 
 wndproc :: (hwnd: win.HWND, msg: u32, wp: win.WPARAM, lp: win.LPARAM) -> win.LRESULT #c_call {
     c := s.ctx; push_context,defer_pop c;
-    if w.taskbar_created && msg == w.taskbar_created {
+    if w.taskbar_created && msg == w.taskbar_created && !s.quit {
         w.tray = tray_notify(NIM_ADD); // Explorer restarted and lost every tray icon.
         return 0;
     }
@@ -1477,8 +1481,7 @@ wndproc :: (hwnd: win.HWND, msg: u32, wp: win.WPARAM, lp: win.LPARAM) -> win.LRE
                 win.ShowWindow(hwnd, win.SW_HIDE);
                 return 0;
             }
-            s.quit = true;
-            push_event(.{kind = .Quit, time = time_now()});
+            quit_now();
             return 0;
         case win.WM_SIZE;
             update_size();
