@@ -151,7 +151,7 @@ chat_view :: (channel_id: dc.Snowflake) {
 	// at local midnight "3:04 PM" becomes "Yesterday at 3:04 PM" and the day dividers move on
 	request_wake(platform.time_now() + cast(float64) (86400 - local_ms(wall_ms()) / 1000 % 86400) + 1);
 	rs := table_find_pointer(*s.read_states, channel_id);
-	last_read := ifx rs then rs.last_message_id else 0;
+	last_read := dc.last_read_id(s, ch);
 	held := rs != null && rs.manual; // Mark Unread: the "NEW" line moves there and nothing is acked
 	if !cs.opened || held {
 		cs.opened = true;

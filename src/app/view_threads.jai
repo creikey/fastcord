@@ -122,6 +122,8 @@ forum_view :: (ch: *dc.Channel) {
 		st.requested_archived, st.loading = true, true;
 		dc.fetch_archived_forum_threads(app.client, ch.id, 0);
 	}
+	// Viewing a forum reads it up to its newest post (its last_message_id), while focused and not idle.
+	if app.client && app.focused && !app.client.idle_sent && dc.channel_unread(s, ch.id) dc.ack_message(app.client, ch.id, ch.last_message_id);
 	all := dc.forum_threads(s, ch.id);
 	tags := dc.forum_tags(store(), ch.id);
 	// the search, tag filter and sort, as shown

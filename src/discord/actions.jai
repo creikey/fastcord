@@ -1266,7 +1266,7 @@ voice_join :: (c: *Client, guild_id: Snowflake, channel_id: Snowflake, self_mute
 	// Joining acks the channel's text chat unless it holds mentions.
 	ch := channel_get(*c.store, channel_id);
 	rs := table_find_pointer(*c.store.read_states, channel_id);
-	if ch && ch.last_message_id > (ifx rs then rs.last_message_id else 0) && !(rs && rs.mention_count > 0) {
+	if channel_unread(*c.store, channel_id) && !(rs && rs.mention_count > 0) {
 		ack_message(c, channel_id, ch.last_message_id, location = ACK_VOICE_CHANNEL_SELECT);
 	}
 	l := message_list(*c.store, channel_id);

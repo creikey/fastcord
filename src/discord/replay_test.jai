@@ -1660,7 +1660,7 @@ voice_select_ack :: (t: *T) {
 	ch := channel_get(*c.store, R_VOICE);
 	if !expect(t, ch != null, "voice channel") return;
 	rs := find_or_add(*c.store.read_states, R_VOICE);
-	ch.last_message_id = rs.last_message_id + (1 << 22);
+	ch.last_message_id = max(rs.last_message_id, guild_get(*c.store, R_GUILD).joined_id) + (1 << 22);
 	rs.mention_count = 1;
 	voice_join(c, R_GUILD, R_VOICE);
 	found := false;
@@ -1671,6 +1671,22 @@ voice_select_ack :: (t: *T) {
 	voice_join(c, R_GUILD, R_VOICE);
 	for c.pending_acks if it.channel_id == R_VOICE && it.location.object == ACK_VOICE_CHANNEL_SELECT.object found = true;
 	expect(t, found, "joining acks the voice chat");
+}
+
+// A channel with no read state is read up to when we joined its server: older messages don't make it unread.
+unread_without_read_state :: (t: *T) {
+	run: Replay_Run;
+	if !replay_begin(*run, t, "join_voice_channel", R_GUILD, R_TEXT) { return; }
+	defer replay_end(*run);
+	s := *run.c.store;
+	ch, g := channel_get(s, R_VOICE), guild_get(s, R_GUILD);
+	if !expect(t, ch != null && g != null, "voice channel and server") return;
+	expect(t, g.joined_id != 0, "joined_at parsed");
+	table_remove(*s.read_states, R_VOICE);
+	ch.last_message_id = g.joined_id - (1 << 22);
+	expect(t, !channel_unread(s, R_VOICE), "a message from before we joined is read");
+	ch.last_message_id = g.joined_id + (1 << 22);
+	expect(t, channel_unread(s, R_VOICE), "a message since we joined is unread");
 }
 
 // Who reacted (reaction pill hover): one GET of the first 100 reactors, of the pill's type.

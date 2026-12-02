@@ -187,6 +187,7 @@ Guild :: struct {
 	unavailable: bool;
 	lazy: bool;
 	joined_at: string;
+	joined_id: Snowflake; // joined_at as a snowflake: where a channel with no read state counts as read up to
 }
 
 Member :: struct {

@@ -435,7 +435,10 @@ parse_guild_into :: (s: *Store, m: etf.Map) -> Snowflake {
 	if vhas(m, "premium_tier") g.premium_tier = fint(m, "premium_tier");
 	if vhas(props, "premium_tier") g.premium_tier = fint(props, "premium_tier");
 	if vhas(m, "lazy") g.lazy = fbool(m, "lazy");
-	if vhas(m, "joined_at") set_str(s, *g.joined_at, fstr(m, "joined_at"));
+	if vhas(m, "joined_at") {
+		set_str(s, *g.joined_at, fstr(m, "joined_at"));
+		g.joined_id = snowflake_from_ms(iso_to_ms(g.joined_at));
+	}
 	if vhas(m, "roles") {
 		for * g.roles free_role(s, it);
 		g.roles.count = 0;
@@ -1738,9 +1741,16 @@ drop_jumped_stretch :: (s: *Store, l: *Message_List) {
 
 channel_unread :: (s: *Store, channel_id: Snowflake) -> bool {
 	c := table_find_pointer(*s.channels, channel_id);
-	if !c return false;
-	rs := table_find_pointer(*s.read_states, channel_id);
-	return c.last_message_id > (ifx rs then rs.last_message_id else 0);
+	return c && c.last_message_id > last_read_id(s, c);
+}
+
+// The newest message read in a channel. With no read state (Discord sends none for a channel never
+// acked), ReadState guesses one from when we joined its server, so what came before counts as read.
+last_read_id :: (s: *Store, c: *Channel) -> Snowflake {
+	rs := table_find_pointer(*s.read_states, c.id);
+	if rs && rs.last_message_id return rs.last_message_id;
+	g := ifx c.guild_id then table_find_pointer(*s.guilds, c.guild_id) else null;
+	return ifx g then g.joined_id else 0;
 }
 
 // guild_channels_sorted returns channel ids in sidebar order: uncategorized
