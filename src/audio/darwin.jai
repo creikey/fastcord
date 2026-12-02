@@ -237,7 +237,7 @@ stereo_f32 :: (ch: u32) -> AudioStreamBasicDescription {
 // The device callbacks run on CoreAudio's threads with the context saved by init. They do not use
 // temp (which belongs to the thread that called init).
 render_cb :: (ref: *void, flags: *u32, ts: *void, bus: u32, frames: u32, data: *AudioBufferList) -> OSStatus #c_call {
-	push_context st.ctx {
+	c := st.ctx; push_context c {
 		buf := data.mBuffers[0];
 		mix(.{min(cast(int) frames * CHANNELS, cast(int) buf.mDataByteSize / 4), buf.mData});
 	}
@@ -245,7 +245,7 @@ render_cb :: (ref: *void, flags: *u32, ts: *void, bus: u32, frames: u32, data: *
 }
 
 input_cb :: (ref: *void, flags: *u32, ts: *void, bus: u32, frames: u32, data: *AudioBufferList) -> OSStatus #c_call {
-	push_context st.ctx {
+	c := st.ctx; push_context c {
 		n := min(cast(int) frames, mac.in_buf.count);
 		abl := AudioBufferList.{mNumberBuffers = 1};
 		abl.mBuffers[0] = .{mNumberChannels = 1, mDataByteSize = cast(u32) (n * 4), mData = mac.in_buf.data};
@@ -391,7 +391,7 @@ close_input_unit :: () {
 
 default_device_changed :: (obj: AudioObjectID, n: u32, addrs: *AudioObjectPropertyAddress, user: *void) -> OSStatus #c_call {
 	// DefaultOutput re-routes itself; only the latency estimate changes.
-	push_context st.ctx { update_latency(); }
+	c := st.ctx; push_context c { update_latency(); }
 	return 0;
 }
 

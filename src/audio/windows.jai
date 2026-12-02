@@ -277,7 +277,7 @@ notify_vtbl := Notify_Vtbl.{
 notify_client := *notify_vtbl;
 
 device_came :: (id: *u16) #c_call {
-	push_context notify_ctx {
+	c := notify_ctx; push_context c {
 		atomic_store(*dl.stale, true);
 		uid := wide_to_utf8(id,, temp);
 		for s: (*Stream).[*wa.out, *wa.inp] if selected_uid(s == *wa.inp) == uid atomic_store(*s.reopen, true);
