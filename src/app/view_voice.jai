@@ -35,6 +35,12 @@ hosted_voice :: (cl: *dc.Client) -> voice.Hosted {
 voice_client_gone :: (c: *dc.Client) {
 	if vc.rejoin.client == c vc.rejoin = .{};
 	if !c || c != vc.client return;
+	voice_ended_here();
+}
+
+// voice_ended_here: the call is over on this device, with no op 4 from here (a leave sends its own first).
+voice_ended_here :: () {
+	vc.restore_camera, vc.restore_screen = false, false;
 	app.voice_channel = 0;
 	voice_drop();
 	vc.client = null;
@@ -124,11 +130,8 @@ voice_rejoin :: () {
 }
 
 voice_leave_channel :: () {
-	vc.restore_camera, vc.restore_screen = false, false;
 	if call_client() != null && app.voice_channel != 0 { dc.voice_leave(call_client()); }
-	app.voice_channel = 0;
-	voice_drop();
-	vc.client = null;
+	voice_ended_here();
 }
 
 voice_shutdown :: () {
@@ -159,16 +162,14 @@ voice_frame :: () {
 	// (VoiceStateStore), and the connection moves to the new session's VOICE_SERVER_UPDATE.
 	s := *cl.store;
 	rejoin := vc.synced && vc.readies != s.readies;
-	// Our account joined a call on another device: Discord moved the call there. Hang up here
-	// without op 4 (a null channel would end the other device's call too).
-	if vc.synced && vc.voice_elsewhere != s.voice_elsewhere {
-		app.voice_channel = 0;
-		voice_drop();
+	// Our account joined a call on another device: Discord moved the call there, and dc dropped ours from
+	// what READY and RESUMED send again (voice_after_dispatch). It ends here too, without op 4.
+	if cl.voice_taken {
+		voice_ended_here();
 		return;
 	}
 	vc.synced = true;
 	vc.readies = s.readies;
-	vc.voice_elsewhere = s.voice_elsewhere;
 	// The server moved us (a moderator): the call follows; removed us (kicked, channel deleted, call
 	// ended): it ends here without an op 4.
 	if rejoin vc.seen_channel = 0;
@@ -177,7 +178,7 @@ voice_frame :: () {
 		if followed && app.voice_channel sound_moved(followed); // sounds.jai
 		app.voice_channel = followed;
 		if !followed {
-			voice_drop();
+			voice_ended_here();
 			return;
 		}
 	}
@@ -659,9 +660,8 @@ Voice_App :: struct {
 	headless: bool; // no audio devices (screenshots / CI never open the mic)
 	auto_join: dc.Snowflake; // FASTCORD_JOIN_VOICE=<channel id>
 	auto_checked: bool;
-	synced: bool; // readies and voice_elsewhere below hold the store's values for this call
+	synced: bool; // readies below holds the store's value for this call
 	readies: u64; // store().readies when we last sent op 4 for the call
-	voice_elsewhere: u64; // store().voice_elsewhere when the call started
 	seen_channel: dc.Snowflake; // our voice state's channel last frame (0: none, or not yet confirmed)
 	backoff := dc.Backoff.{min_ms = 1000, max_ms = 10000, jitter = true, current = 1000}; // RTCConnection._backoff
 	retry_at: s64; // no new connection before this (dc.now_ms)

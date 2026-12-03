@@ -11,6 +11,7 @@ Store :: struct {
 	readies: u64; // READY count: a new one is a new gateway session (voice must rejoin)
 	voice_elsewhere: u64; // joins by our account from other sessions (another device took the call)
 	session_id: string;
+	retired_sessions: [4]string; // our gateway sessions before this one, newest first: not another device's
 	me: Snowflake;
 	users: Table(Snowflake, User);
 	guilds: Table(Snowflake, Guild);
@@ -882,7 +883,7 @@ apply_voice_state :: (s: *Store, m: etf.Map, guild_hint: Snowflake = 0) {
 	// a late leave for an older session (ours before a gateway reconnect) doesn't end the newer one
 	sid := fstr(m, "session_id");
 	// our account joined a call on another device: Discord keeps one call per user, so ours ended
-	if uid == s.me && cid && sid && sid != s.session_id && !(old && sid == old.session_id) s.voice_elsewhere += 1;
+	if uid == s.me && cid && sid && sid != s.session_id && !(old && sid == old.session_id) && !array_find(s.retired_sessions, sid) s.voice_elsewhere += 1;
 	if cid == 0 && old && sid && old.session_id && sid != old.session_id return;
 	// nor does the leave from one server's channel, arriving after the join of another server's
 	if cid == 0 && old && gid != old.guild_id return;
@@ -1083,7 +1084,19 @@ apply_merged_members :: (s: *Store, d: etf.Map, guilds: []V) {
 apply_ready :: (s: *Store, d: etf.Map) {
 	if s.readies store_reset_session(s); // a new session: its READY is the whole state, not a delta
 	s.readies += 1;
-	set_str(s, *s.session_id, fstr(d, "session_id"));
+	// A snapshot isn't a join: our account in a call on another session there hasn't taken ours, which
+	// READY's op 4 asked for again. Nor has the session we had before this one, while Discord still lists it.
+	elsewhere := s.voice_elsewhere;
+	defer s.voice_elsewhere = elsewhere;
+	sid := fstr(d, "session_id");
+	if s.session_id && s.session_id != sid {
+		r := *s.retired_sessions;
+		free_str(r.*[r.count - 1], s.allocator);
+		for < r.count - 1..1 r.*[it] = r.*[it - 1];
+		r.*[0] = s.session_id;
+		s.session_id = "";
+	}
+	set_str(s, *s.session_id, sid);
 	set_str(s, *s.resume_gateway_url, fstr(d, "resume_gateway_url"));
 	set_str(s, *s.analytics_token, fstr(d, "analytics_token"));
 	set_str(s, *s.auth_session_hash, fstr(d, "auth_session_id_hash"));
@@ -1112,6 +1125,8 @@ apply_ready :: (s: *Store, d: etf.Map) {
 }
 
 apply_ready_supplemental :: (s: *Store, d: etf.Map) {
+	elsewhere := s.voice_elsewhere; // READY's other half: a snapshot too (apply_ready)
+	defer s.voice_elsewhere = elsewhere;
 	guilds := flist(d, "guilds");
 	for guilds {
 		gm := vmap(it);
@@ -1393,9 +1408,19 @@ forget_reply_target :: (l: *Message_List, id: Snowflake) {
 	for * l.messages if it.referenced_id == id it.reply_author = 0;
 }
 
+// drop_voice_states: everyone in a guild's voice channels, or in one channel (a DM's call): what said they
+// were there is gone, and their leaves may never come.
+drop_voice_states :: (s: *Store, gid: Snowflake, cid: Snowflake = 0) {
+	for * s.voice_states if (cid && it.channel_id == cid) || (gid && it.guild_id == gid) {
+		free_str(it.session_id, s.allocator);
+		remove it;
+	}
+}
+
 remove_guild :: (s: *Store, gid: Snowflake) {
 	g := table_find_pointer(*s.guilds, gid);
 	if !g return;
+	drop_voice_states(s, gid);
 	for cid: g.channels {
 		c := table_find_pointer(*s.channels, cid);
 		if c {
@@ -1421,6 +1446,7 @@ remove_guild :: (s: *Store, gid: Snowflake) {
 remove_channel :: (s: *Store, cid: Snowflake) {
 	c := table_find_pointer(*s.channels, cid);
 	if !c return;
+	drop_voice_states(s, 0, cid);
 	// Every guild: an update can move a channel to another guild, and the first keeps listing it.
 	for * s.guilds array_ordered_remove_by_value(*it.channels, cid);
 	array_ordered_remove_by_value(*s.private_channels, cid);
@@ -1547,6 +1573,9 @@ store_apply_dispatch :: (s: *Store, name: string, data: V, now: s64) -> bool {
 			apply_sessions(s, vlist(data));
 		case "GUILD_CREATE"; #through;
 		case "GUILD_UPDATE";
+			// GUILD_CREATE lists who is in voice now. A guild back from an outage (unavailable, below) had
+			// kept who was there before it, and whoever left meanwhile stayed in the channel on screen.
+			if name == "GUILD_CREATE" && vhas(d, "voice_states") drop_voice_states(s, fsnow(d, "id"));
 			parse_guild_into(s, d);
 		case "GUILD_DELETE";
 			gid := fsnow(d, "id");
@@ -1944,6 +1973,7 @@ store_destroy :: (s: *Store) {
 	free_str(s.voice_server.endpoint, a);
 	array_free(s.streams);
 	free_str(s.session_id, a);
+	for s.retired_sessions free_str(it, a);
 	free_str(s.resume_gateway_url, a);
 	free_str(s.analytics_token, a);
 	free_str(s.qos_token, a);

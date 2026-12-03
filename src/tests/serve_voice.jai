@@ -106,7 +106,7 @@ main :: () {
 				for pcm energy += it * it;
 				if energy > 1 atomic_add(*(cast(*Member) data).heard, 1);
 			},
-			video = (data: *void, user_id: u64, codec: voice.Video_Codec, au: []u8, keyframe: bool) {
+			video = (data: *void, user_id: u64, codec: voice.Video_Codec, au: []u8, keyframe: bool, rotation: int) {
 				if codec == .H264 && keyframe && au.count > 4000 atomic_add(*(cast(*Member) data).frames, 1);
 			}});
 	}
@@ -176,7 +176,7 @@ main :: () {
 				for i: 0..pcm.count / 2 - 1 { l += pcm[2 * i] * pcm[2 * i]; r += pcm[2 * i + 1] * pcm[2 * i + 1]; }
 				if l > 1 && r < l / 100 atomic_add(*(cast(*Stream_End) data).left_only, 1);
 			},
-			video = (data: *void, user_id: u64, codec: voice.Video_Codec, au: []u8, keyframe: bool) { if keyframe atomic_add(*(cast(*Stream_End) data).frames, 1); }});
+			video = (data: *void, user_id: u64, codec: voice.Video_Codec, au: []u8, keyframe: bool, rotation: int) { if keyframe atomic_add(*(cast(*Stream_End) data).frames, 1); }});
 	}
 	discord.stream_create(a.cl, guild, channel);
 	sent, watched: Stream_End;
@@ -308,6 +308,32 @@ main :: () {
 	discord.voice_leave(a.cl);
 	for 1..300 { if event_status(id_e.s) == 3 break; pump(); }
 	check(event_status(id_e.s) == 3, "the event ends once the channel is empty");
+
+	// The owner's other device. Starting it sends READY's op 4 with no channel, which is that device's own
+	// state: the call on this one goes on.
+	discord.voice_join(a.cl, guild, channel);
+	for 1..500 { if in_channel(*b, a.cl.store.me) break; pump(); }
+	a2 := discord.client_create(.{token = owner_token, hosted = hosted});
+	discord.client_start(a2);
+	pump2 :: () #expand { discord.client_poll(`a2); `pump(); }
+	for 1..1000 { if a2.store.ready break; pump2(); }
+	for 1..50 pump2();
+	check(a2.store.ready && in_channel(*b, a.cl.store.me), "another device starting doesn't end the call");
+	// It takes the call, so the first device's ends, with nothing left there for a READY to ask for again...
+	discord.voice_join(a2, guild, channel);
+	for 1..500 { if a.cl.voice_taken break; pump2(); }
+	check(a.cl.voice_taken && !a.cl.voice_self.channel_id && in_channel(*b, a.cl.store.me), "the other device takes the call");
+	// ...and hangs up. Hours later the first device reconnects (no resume here: READY, and its op 4), and the
+	// account isn't back in the call with nobody on it.
+	discord.voice_leave(a2);
+	for 1..500 { if !in_channel(*b, a.cl.store.me) break; pump2(); }
+	check(!in_channel(*b, a.cl.store.me), "it hangs up");
+	readies := a.cl.store.readies;
+	discord.gateway_schedule_teardown(a.cl.gw, a.cl.gw.gen, 0);
+	for 1..2000 { if a.cl.store.readies != readies break; pump2(); }
+	for 1..50 pump2();
+	check(a.cl.store.readies != readies && !in_channel(*b, a.cl.store.me), "reconnecting doesn't rejoin a call another device took");
+	discord.client_destroy(a2);
 
 	// Deleting the channel ends the owner's call, and takes its events with it.
 	discord.voice_join(a.cl, guild, channel);

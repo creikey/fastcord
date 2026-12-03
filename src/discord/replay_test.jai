@@ -3911,6 +3911,86 @@ voice_moved :: (t: *T) {
 	expect_value(t, c.voice_self.channel_id, 0);
 }
 
+// Our account joins a call on another device: ours ends with no op 4 and is forgotten at that dispatch, so
+// the RESUMED behind it (a resume replays what was missed first) and every later READY send no channel.
+// They asked for the old one again, hours after: the account sat in a call with nobody on it. And a join
+// the server applied after our leave is left again.
+voice_taken_elsewhere :: (t: *T) {
+	run: Replay_Run;
+	if !replay_begin(*run, t, "join_voice_channel", R_GUILD, R_TEXT) { return; }
+	defer replay_end(*run);
+	replay_settle(*run, 300);
+	c := run.c;
+	vsu :: (c: *Client, channel: Snowflake, session: string) {
+		b := etf.map_builder(4,, temp);
+		etf.map_put(*b, "user_id", etf.vstring(snowflake_string(c.store.me)));
+		etf.map_put(*b, "guild_id", etf.vstring(snowflake_string(R_GUILD)));
+		etf.map_put(*b, "channel_id", ifx channel then etf.vstring(snowflake_string(channel)) else .{});
+		etf.map_put(*b, "session_id", etf.vstring(session));
+		client_inject_dispatch(c, "VOICE_STATE_UPDATE", etf.vmap(etf.map_done(*b)));
+	}
+	op4s :: (run: *Replay_Run) -> string { // every op 4 since the mark
+		locks.lock(*run.r.mu);
+		defer locks.unlock(*run.r.mu);
+		l: [..]string;
+		l.allocator = temp;
+		for run.r.sends if it.op == 4 array_add(*l, ifx contains(it.shape, "channel_id:str") then "join" else "leave");
+		return join(..l, ",",, temp);
+	}
+	ours := copy_string(c.store.session_id,, temp);
+	expect(t, ours != "", "the fixture's READY has a session");
+	voice_join(c, R_GUILD, R_VOICE);
+	vsu(c, R_VOICE, ours);
+	client_poll(c);
+	expect(t, !c.voice_taken && c.voice_self.channel_id == R_VOICE, "our own join isn't another device's");
+	replay_mark(*run);
+	vsu(c, R_VOICE, "phone");
+	client_inject_dispatch(c, "RESUMED", .{});
+	client_poll(c);
+	expect(t, c.voice_taken && !c.voice_self.channel_id && !c.voice_self.guild_id, "the call is forgotten");
+	expect_value(t, op4s(*run), "leave"); // RESUMED's: the call isn't taken back
+	voice_set_state(c, R_GUILD, R_VOICE, true, false, false); // a mute toggle before the app's frame hung up
+	expect_value(t, op4s(*run), "leave");
+	expect(t, !c.voice_self.channel_id, "nor does it ask for the call again");
+	// the phone's own updates, and the phone leaving, change nothing here
+	vsu(c, R_VOICE, "phone");
+	vsu(c, 0, "phone");
+	client_poll(c);
+	expect_value(t, op4s(*run), "leave");
+	// joining again is ours to do
+	voice_join(c, R_GUILD, R_VOICE);
+	expect(t, !c.voice_taken && c.voice_self.channel_id == R_VOICE, "a new join");
+	vsu(c, R_VOICE, ours);
+	client_poll(c);
+	voice_leave(c);
+	vsu(c, 0, ours);
+	client_poll(c);
+	// a join that reached the server after that leave: this session is in a call we have none of
+	replay_mark(*run);
+	vsu(c, R_VOICE, ours);
+	client_poll(c);
+	expect_value(t, op4s(*run), "leave");
+	// but another device's call isn't ours to leave
+	replay_mark(*run);
+	vsu(c, R_VOICE, "phone");
+	client_poll(c);
+	expect_value(t, op4s(*run), "");
+	expect(t, !c.voice_taken, "no call here to take");
+	// a DM's call that ended has nobody in it, whichever of their leaves came
+	b := etf.map_builder(3,, temp);
+	etf.map_put(*b, "user_id", etf.vstring("99"));
+	etf.map_put(*b, "channel_id", etf.vstring(snowflake_string(R_DM)));
+	etf.map_put(*b, "session_id", etf.vstring("theirs"));
+	client_inject_dispatch(c, "VOICE_STATE_UPDATE", etf.vmap(etf.map_done(*b)));
+	client_poll(c);
+	expect(t, table_find_pointer(*c.store.voice_states, 99) != null, "someone in the DM's call");
+	b = etf.map_builder(1,, temp);
+	etf.map_put(*b, "channel_id", etf.vstring(snowflake_string(R_DM)));
+	client_inject_dispatch(c, "CALL_DELETE", etf.vmap(etf.map_done(*b)));
+	client_poll(c);
+	expect(t, table_find_pointer(*c.store.voice_states, 99) == null, "CALL_DELETE empties the call");
+}
+
 // Quitting sends what is still waiting: an ack in its 3 s delay and the settings write in its 10 s.
 quit_flushes_work :: (t: *T) {
 	run: Replay_Run;
@@ -3970,6 +4050,32 @@ voice_state_stale_leave :: (t: *T) {
 	expect(t, vs != null && vs.guild_id == 20 && vs.channel_id == 22, "another server's leave is ignored");
 	g(*s, "{\"guild_id\":\"20\",\"channel_id\":null,\"user_id\":\"8\",\"session_id\":\"hop\"}");
 	expect(t, table_find_pointer(*s.voice_states, 8) == null, "their own server's leave removes them");
+	// a new gateway session: READY's snapshot isn't a join, whoever holds the call there (READY's op 4
+	// asked for it again), and the session we had before isn't another device in a late update either
+	ev :: (s: *Store, name: string, json: string) {
+		v, _ := etf.from_json(json,, temp);
+		store_apply_dispatch(s, name, v, 0);
+	}
+	ev(*s, "READY", "{\"session_id\":\"ours2\",\"user\":{\"id\":\"7\"},\"guilds\":[{\"id\":\"10\",\"voice_states\":[{\"channel_id\":\"12\",\"user_id\":\"7\",\"session_id\":\"ours\"}]}]}");
+	vs = table_find_pointer(*s.voice_states, 7);
+	expect(t, s.session_id == "ours2" && vs != null && vs.session_id == "ours" && s.voice_elsewhere == 1, "our earlier session in READY");
+	ev(*s, "READY_SUPPLEMENTAL", "{\"guilds\":[{\"id\":\"10\",\"voice_states\":[{\"channel_id\":\"12\",\"user_id\":\"7\",\"session_id\":\"phone\"}]}]}");
+	expect_value(t, s.voice_elsewhere, 1);
+	vsu(*s, "12", "ours");
+	expect_value(t, s.voice_elsewhere, 1);
+	vsu(*s, "12", "tablet"); // a join, after READY: that is another device
+	expect_value(t, s.voice_elsewhere, 2);
+	// a guild back from an outage lists who is in voice now; one we left, or a deleted channel, nobody
+	ev(*s, "GUILD_CREATE", "{\"id\":\"30\",\"channels\":[{\"id\":\"31\",\"type\":2},{\"id\":\"32\",\"type\":2}],\"voice_states\":[{\"channel_id\":\"31\",\"user_id\":\"40\",\"session_id\":\"a\"},{\"channel_id\":\"31\",\"user_id\":\"41\",\"session_id\":\"b\"},{\"channel_id\":\"32\",\"user_id\":\"42\",\"session_id\":\"c\"}]}");
+	ev(*s, "GUILD_DELETE", "{\"id\":\"30\",\"unavailable\":true}");
+	expect(t, table_find_pointer(*s.voice_states, 40) != null, "an outage keeps what it had");
+	ev(*s, "GUILD_CREATE", "{\"id\":\"30\",\"voice_states\":[{\"channel_id\":\"31\",\"user_id\":\"41\",\"session_id\":\"b\"},{\"channel_id\":\"32\",\"user_id\":\"42\",\"session_id\":\"c\"}]}");
+	expect(t, !table_find_pointer(*s.voice_states, 40) && table_find_pointer(*s.voice_states, 41) != null, "who left during the outage is gone");
+	expect(t, table_find_pointer(*s.voice_states, 7) != null, "other guilds' calls stay");
+	ev(*s, "CHANNEL_DELETE", "{\"id\":\"32\",\"guild_id\":\"30\"}");
+	expect(t, !table_find_pointer(*s.voice_states, 42) && table_find_pointer(*s.voice_states, 41) != null, "a deleted channel has nobody in it");
+	ev(*s, "GUILD_DELETE", "{\"id\":\"30\"}");
+	expect(t, !table_find_pointer(*s.voice_states, 41), "nor has a guild we left");
 }
 
 // HTTPUtils' per-URL hold: after a 429, requests queued for the URL go one per response, in order.

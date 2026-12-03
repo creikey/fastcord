@@ -311,14 +311,42 @@ voice_self_value :: (c: *Client, vs: Voice_Self) -> V {
 	return etf.vmap(ext);
 }
 
-// voice_join / voice_leave: op 4 as VoiceStateStore sends it.
+// voice_join / voice_leave: op 4 as VoiceStateStore sends it. Kept with no gateway too (logged out): a leave
+// made then must not leave the join behind for the next login's READY.
 voice_update :: (c: *Client, guild_id: Snowflake, channel_id: Snowflake, self_mute: bool, self_deaf: bool, self_video := false) {
-	if !c.gw return;
 	vs := Voice_Self.{guild_id, channel_id, self_mute, self_deaf, self_video};
 	locks.lock(*c.route_mu);
 	c.voice_self = vs;
 	locks.unlock(*c.route_mu);
-	if gateway_established(c.gw) gateway_send(c.gw, .Voice_State_Update, voice_self_value(c, vs));
+	c.voice_taken = false;
+	if c.gw && gateway_established(c.gw) gateway_send(c.gw, .Voice_State_Update, voice_self_value(c, vs));
+}
+
+// voice_after_dispatch: VoiceStateStore against what the server says of our account's call. Either way the
+// account would sit in a call with nobody on it here: no connection, nothing on screen.
+voice_after_dispatch :: (c: *Client, name: string, data: V) {
+	s := *c.store;
+	if s.voice_elsewhere != c.voice_elsewhere_seen {
+		// Another session of ours took the call (apply_voice_state), so this one's ended, with no op 4: a
+		// leave is the other device's to send. Forgotten at the dispatch, not a frame later: the RESUMED that
+		// replays it sends VoiceStateStore's state next, and would take the call back.
+		c.voice_elsewhere_seen = s.voice_elsewhere;
+		locks.lock(*c.route_mu);
+		if c.voice_self.channel_id {
+			c.voice_self.guild_id, c.voice_self.channel_id, c.voice_self.self_video = 0, 0, false;
+			c.voice_taken = true;
+		}
+		locks.unlock(*c.route_mu);
+	}
+	if name != "VOICE_STATE_UPDATE" || fsnow(vmap(data), "user_id") != s.me return;
+	// This session is in a call VoiceStateStore has none of (a join that reached the server after its
+	// leave: READY's op 4 against a hang-up on the UI thread): leave again.
+	vs := table_find_pointer(*s.voice_states, s.me);
+	if !vs || !vs.session_id || vs.session_id != s.session_id return;
+	locks.lock(*c.route_mu);
+	want := c.voice_self;
+	locks.unlock(*c.route_mu);
+	if !want.channel_id && c.gw && gateway_established(c.gw) gateway_send(c.gw, .Voice_State_Update, voice_self_value(c, want));
 }
 
 // rtc_probe_tick: GET latency.discord.media/rtc?v=2 (RTCLatencyTestManager): 3-33 s after every
@@ -1072,6 +1100,7 @@ fetch_profile :: (c: *Client, user_id: Snowflake, guild_id: Snowflake = 0, tag: 
 // events (e.g. op 8 for unknown message authors in a subscribed guild).
 client_after_dispatch :: (c: *Client, name: string, data: V) {
 	calls_dispatch(c, name, data);
+	voice_after_dispatch(c, name, data);
 	if name == {
 	case "READY";
 		analytics_takeover(c); // the launch's READY waited for it (gateway.jai)
@@ -1326,6 +1355,7 @@ voice_leave :: (c: *Client) {
 // voice_set_state: op 4 in the current channel without the join side effects
 // (mute / deafen / camera toggles).
 voice_set_state :: (c: *Client, guild_id: Snowflake, channel_id: Snowflake, self_mute: bool, self_deaf: bool, self_video: bool) {
+	if c.voice_self.channel_id != channel_id return; // a call that ended (voice_after_dispatch) isn't asked for again
 	voice_update(c, guild_id, channel_id, self_mute, self_deaf, self_video);
 }
 

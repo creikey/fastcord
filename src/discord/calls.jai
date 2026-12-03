@@ -58,6 +58,8 @@ calls_dispatch :: (c: *Client, name: string, data: V) {
 			table_remove(*c.social.calls, cid);
 		}
 		if c.social.ring_on_create == cid c.social.ring_on_create = 0;
+		// The call is over for everyone in it, ours included, whichever of their leaves came through.
+		if cid && !fbool(vmap(data), "unavailable") drop_voice_states(*c.store, 0, cid);
 	case "READY";
 		for c.social.calls array_free(it.ringing);
 		table_reset(*c.social.calls);

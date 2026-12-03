@@ -130,7 +130,9 @@ voice_state_update :: (c: *Conn, d: etf.Value) {
 		for * s.voice_states if it.user == c.user { vs, at = it, it_index; }
 		if vs && vs.channel != channel left_channel = vs.channel;
 		if !channel {
-			if !vs return;
+			// A leave ends this connection's call, not the one the member is in on another device: every
+			// client sends op 4 with no channel after READY.
+			if !vs || vs.gateway != c return;
 			gone = end_locked(s, vs);
 			state = voice_state_value(s, null, c.user);
 			array_unordered_remove_by_index(*s.voice_states, at);

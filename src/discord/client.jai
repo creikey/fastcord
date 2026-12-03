@@ -134,6 +134,8 @@ Client :: struct {
 	route_channel: Snowflake;
 	route_scrolled_up: bool; // the open chat isn't at its newest message: incoming ones aren't acked
 	voice_self: Voice_Self; // VoiceStateStore: the op 4 state READY and RESUMED send again (under route_mu)
+	voice_taken: bool; // voice_self's call went to another session of our account (voice_after_dispatch); a new op 4 clears it
+	voice_elsewhere_seen: u64; // store.voice_elsewhere, as voice_after_dispatch last saw it
 	// ack token chain (POST .../ack returns the next token)
 	ack_mu: locks.Mutex;
 	ack_token: string;
