@@ -537,7 +537,9 @@ PostThreadMessageW :: (tid: u32, msg: u32, wp: win.WPARAM, lp: win.LPARAM) -> s3
 os_init ::(title: string, width: int, height: int) -> bool {
     SetProcessDpiAwarenessContext(win.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     w.instance = win.GetModuleHandleW(null);
-    SetCurrentProcessExplicitAppUserModelID(wide(APP_ID)); // the installed shortcut's, so the taskbar groups them
+    // The installed shortcut's ID, so the taskbar groups them. Any other copy (a dev build, one in Downloads)
+    // keeps Windows' default, from its exe path, or a pin of that exe would open a second, iconless button.
+    if is_installed() SetCurrentProcessExplicitAppUserModelID(wide(APP_ID));
     dpi := GetDpiForSystem();
     // The exe's icon (build.jai embeds it as resource 2) goes on every window this thread creates, as Happenlance does.
     big := GetSystemMetricsForDpi(SM_CXICON, dpi);
