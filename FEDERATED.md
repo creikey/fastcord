@@ -10,7 +10,7 @@ Build a new decentralized networking, naming, identity, and trust architecture t
 The system should provide:
 
 1. **Self-certifying addresses** that cryptographically identify their destination.
-2. **Post-quantum authentication** using hash-based signatures and appropriate post-quantum key exchange.
+2. **Post-quantum authentication** using hash-based signatures (BLINCS-144) and an ephemeral four-way hybrid key exchange (FFDHE8192, X25519, ML-KEM-1024, HQC-256), as section 16 specifies.
 3. **Hierarchical but rootless naming**, where identities can have arbitrarily many ancestors and descendants.
 4. **Downward-only trust propagation**, with no implicit trust of ancestors.
 5. **Locally controlled trust anchors**, including anchors distributed with the client and anchors acquired through invites.
@@ -1084,62 +1084,97 @@ Multiple simultaneous authorized writers require a separately defined concurrenc
 
 ## 16. Post-Quantum Cryptographic Design
 
-The earlier messaging-system discussion selected the following provisional primitives.
+**Decided December 5, 2026 (suite v2).** Treat elliptic curves, RSA and finite-field discrete logs as already broken, and lattices as soon to be. No layer's secrecy may rest on one family of problems. Authenticity rests on one hash-based signature scheme, BLINCS-144.
 
-| Purpose | Preferred primitive |
-|---|---|
-| General hashing | BLAKE3 |
-| Merkle structures | BLAKE3 |
-| Symmetric authenticated encryption | ChaCha20-Poly1305 |
-| Session establishment | PQXDH |
-| Identity signatures | SLH-DSA |
-| HMAC | HMAC-SHA-256 |
-| Pairwise messaging | Signal-style ratcheting |
-| Group messaging | MLS-style group key management |
+| Purpose | Primitive | Standard |
+|---|---|---|
+| Every signature: identity, recovery, devices, prekeys, checkpoints, delegations, group messages, logins | BLINCS-144 | None yet: experimental, see 16.1 |
+| Key exchange, every part ephemeral | FFDHE8192 + X25519 + ML-KEM-1024 + HQC-5 (HQC-256) | RFC 7919 (an approved safe-prime group in SP 800-56A rev 3); RFC 7748 (curve in SP 800-186); FIPS 203; NIST's 2025 HQC selection |
+| Combining the four secrets | HKDF-SHA-512 over all four secrets and the transcript hash | SP 800-56C rev 2 two-step KDF; composite KEM as in SP 800-227 |
+| Transcript and KDF hashing | SHA-512 | FIPS 180-4 |
+| Authenticated encryption | AES-256-GCM, each key used for one message | SP 800-38D |
+| Merkle structures, identity roots | BLAKE3 (unchanged) | None: kept because the identity format is frozen and BLINCS itself rests on BLAKE3 |
+| Pairwise messaging | Double Ratchet + SPQR, plus a periodic full re-handshake (16.4) | Signal's specifications |
+| Group messaging | Sender keys, each chain signed with BLINCS-144 (16.5) | Signal's design |
 
-### 16.1 SLH-DSA
+Use each primitive only in its standard mode and parameter set, through a vendored, constant-time implementation with known-answer tests (AGENTS.md's vendoring rules). No custom primitives, no tweaked parameters, no algorithm negotiation: the suite is fixed, and a packet naming any other suite is refused, so nothing can be downgraded.
 
-SLH-DSA is a hash-based post-quantum signature scheme.
+### 16.1 BLINCS-144
 
-It fits the intention to avoid relying entirely on lattice-based cryptography for identity authentication.
+BLINCS is a stateless hash-based signature scheme built on BLAKE3, by Servil Software Factory (https://servil-software-factory.github.io/blincs-paper/). BLINCS-144 is its parameter set with a 144-bit security target.
 
-However, SLH-DSA signatures are comparatively large and signing can be expensive.
+| | BLINCS-144 | SLH-DSA-SHA2-128s (suite v1) |
+|---|---|---|
+| Public key | 40 B | 32 B |
+| Signature | 9,712 B | 7,856 B |
+| Sign | about 2 ms | hundreds of ms |
+| Verify | about 18 µs | about 1 ms |
 
-The design should account for the costs of signing large numbers of checkpoints and delegation changes.
+The BLINCS figures are the authors' own, on one server CPU. Measure on a phone before freezing anything.
 
-Possible optimizations include batching changes into checkpoints and separating high-frequency transport authentication from expensive long-term identity authorization.
+Why it replaces SLH-DSA: signing is cheap enough to sign every group message and every hosted message, which SLH-DSA's signing time ruled out, and it aims higher than SLH-DSA's 128-bit set with a smaller signature than its 192-bit set. Like SLH-DSA, it assumes nothing beyond its hash function.
 
-Any such separation must preserve the required security properties.
+**Status at this decision:** published December 4, 2026. The v2.0 specification that defines BLINCS-144 is in an unmerged pull request. The authors call it experimental and unstandardized, its proofs await independent review, and it has no third-party cryptanalysis yet. Its only implementations are the authors' own (a C11 reference and the Rust `signet`).
 
-### 16.2 PQXDH
+Therefore:
 
-PQXDH was selected as the preferred initial key agreement architecture.
+- Pin one specification revision and its known-answer test hashes. Any later change to the scheme is a new algorithm identifier, never a silent update.
+- Vendor the C11 reference unmodified in `vendor/blincs/` with the usual README. Fuzz the verifier, since it parses untrusted signatures.
+- Every signed record names its algorithm, so a replacement can be rotated in under the same roots (13.2).
+- Keep SLH-DSA's verifier forever: suite v1 records and packets stay readable.
 
-Earlier alternatives considered included HQC and hybridizing different post-quantum KEMs.
+### 16.2 Identities
 
-The working preference was to avoid unnecessary custom cryptographic constructions.
+The stable identity is still a root: the BLAKE3 Merkle commitment to a genesis manifest (section 2).
 
-**Important:** Using SLH-DSA for some identity signatures does not automatically make every authentication step in an otherwise standard PQXDH implementation post-quantum secure.
+- A suite v2 manifest holds a BLINCS-144 signing key, a BLINCS-144 recovery key and the policy leaf. It holds no exchange key: every exchange key is ephemeral and signed by BLINCS (16.3).
+- Device keys are BLINCS-144 keys certified by the signing key (section 5), so a device signs without holding the identity's own key.
+- An existing suite v1 identity (SLH-DSA-SHA2-128s signing and recovery keys and an X25519 exchange key, shipped since v0.6) keeps its root. Its SLH-DSA recovery key signs one Rotate record that moves signing and recovery to new BLINCS-144 keys, and each new key also signs it, proving possession. Peers show "keys rotated", not the root-changed warning. If the recovery key was exported off the device, the move waits until the user brings it back.
+- After the move nothing new is signed with SLH-DSA, and the v1 X25519 key only opens sessions that already exist. No old key is deleted: they still verify what they signed (AGENTS.md).
 
-The protocol must explicitly define how post-quantum identity authentication binds to session establishment.
+### 16.3 Session establishment
 
-### 16.3 Ratcheting
+This replaces PQXDH. A **prekey set** is one ephemeral share of each kind: an FFDHE8192 public value, an X25519 public key, an ML-KEM-1024 encapsulation key and an HQC-256 public key. Its owner's BLINCS key (the identity's, or a certified device's) signs it over the suite identifier, the owner's root, the set's ID and its expiry.
 
-The earlier chat-system concept involved the Signal Double Ratchet.
+Starting a session, from Alice to Bob:
 
-The protocol should distinguish initial key establishment from subsequent message-key evolution.
+1. Alice gets one of Bob's signed sets: from his Hello on Discord, a hosted server's bundle, or the key directory (Federation 8). She checks the signature, the expiry and every share (below).
+2. She makes her own FFDHE8192 and X25519 shares, and encapsulates to Bob's ML-KEM-1024 and HQC-256 keys.
+3. The transcript is the suite identifier, both roots and key IDs, the conversation binding (carrier, conversation and parties, as in packet version 4), Bob's whole set, and Alice's shares and ciphertexts.
+4. Alice signs the transcript with BLINCS and derives `SK = HKDF-SHA-512(salt = zeros, IKM = ss_ffdhe || ss_x25519 || ss_mlkem || ss_hqc, info = "fc e2e v2 session" || SHA-512(transcript))`.
+5. Bob checks her signature before using `SK`, then deletes that set's private keys.
 
-If adopting existing Signal constructions, examine the current post-quantum ratcheting design rather than assuming the original classical Double Ratchet provides post-quantum security.
+Share checks: an FFDHE value must satisfy 2 ≤ y ≤ p − 2 and y^q = 1 mod p; an X25519 result must not be all zero; ML-KEM-1024 keys pass FIPS 203's input checks; HQC keys and ciphertexts have exactly the standard lengths. FFDHE private exponents are 512 bits, above SP 800-56A's minimum for this group.
 
-### 16.4 Group messaging
+Sets are single-use. A bundle also keeps one last-resort set for when the single-use ones run out; it rotates at least weekly, as Signal's signed prekey does.
 
-A custom MLS-like group protocol was considered.
+What this gives:
 
-However, this remains a proposal, not a completed design decision.
+- Secrecy holds while any one of the four exchanges holds. HQC is the only one resting on codes rather than lattices, curves or discrete logs.
+- Authenticity rests on BLINCS alone.
+- The handshake is no longer deniable. PQXDH authenticated with Diffie-Hellman, which either side could have forged; a BLINCS signature proves to anyone that Alice started a session with Bob. Message contents stay deniable, being authenticated by keys both sides hold.
 
-Established MLS constructions should be studied before attempting to implement equivalent group-key management from scratch.
+Costs: a signed set is about 9.9 KB of shares plus a 9,712 B signature, about 20 KB with the key and its proof (suite v1's Hello is 9,298 B). Alice's reply is about 17 KB of shares and ciphertexts plus her signature, about 27 KB. Both travel as attachments on Discord. FFDHE8192's exponentiations dominate the CPU time; they run on the database thread, never the UI thread.
 
-### 16.5 Domain separation and serialization
+### 16.4 Ratcheting
+
+- Chains use HMAC-SHA-512 and HKDF-SHA-512. Each message key encrypts one message with AES-256-GCM.
+- Continuous key agreement: the Double Ratchet's X25519 step plus SPQR, Signal's Sparse Post-Quantum Ratchet (TODO E2E 6), with ML-KEM-1024.
+- A full re-handshake every 7 days or 1,000 messages, whichever comes first: a fresh signed exchange as in 16.3, mixed into the root key. Without it, healing after a device compromise would rest on curves and lattices only.
+
+### 16.5 Group messaging
+
+Sender keys stay, after Signal's design. Each chain's signing key becomes a BLINCS-144 key instead of Ed25519, its public key given to members inside the pairwise session as today. Each group message then carries a 9,712 B signature instead of 64 B; see section 20.
+
+Established MLS constructions should still be studied before replacing sender keys with an MLS-like protocol.
+
+### 16.6 Transport
+
+TLS 1.3 stays as the outer layer for hosted servers and the DHT. It is stock, and nothing trusts it. Inside it, both sides run 16.3's exchange interactively under ALPN `fc/2`: the server signs with its root's key or a device key it certifies, and the client with its device key. The transcript also binds the TLS exporter, the ALPN and the server's root. Traffic keys come from that exchange, and records are AES-256-GCM inside TLS.
+
+This makes the TLS certificate's classical signature irrelevant, closing Hosting 5's live-impersonation gap. The client's handshake signature is the login. A session token is bound to that inner session, so a copied token opens nothing on another connection.
+
+### 16.7 Domain separation and serialization
 
 All signed records, hashes, and transcript commitments need unambiguous domain separation.
 
@@ -1149,11 +1184,17 @@ Specify algorithm identifiers, record versions, and protocol identifiers.
 
 Do not assume that substituting BLAKE3 or another primitive into an established protocol preserves its security analysis.
 
-### 16.6 Hash security
+### 16.8 Hash security
 
 BLAKE3 provides 256-bit hash outputs, but post-quantum security margins must be considered separately for collision and preimage resistance.
 
 The system should explicitly document the required security levels for different commitments.
+
+### 16.9 Compatibility
+
+- Every earlier packet version stays readable: suite v1's PQXDH sessions, SLH-DSA-signed Hellos and Ed25519-signed group chains (AGENTS.md).
+- A suite v2 client never starts a suite v1 session. An existing v1 session keeps working and moves to v2 at its first re-handshake (16.4).
+- A peer still on a v1-only release gets no new encrypted session until they update, and the DM says so.
 
 ---
 
@@ -1448,8 +1489,11 @@ The following remain unresolved and should not be represented as final choices.
 
 ### Security and cryptography
 
-- SLH-DSA parameter selection.
-- Exact PQ-authenticated handshake.
+- Whether to ship BLINCS-144 alone, or until it has outside review, composite with SLH-DSA (both must verify). Composite costs about 7.9 KB more per signature and SLH-DSA's slow signing, but no single unreviewed scheme could then forge every identity.
+- Which BLINCS specification revision to freeze, and its secret key size and key generation time on a phone.
+- Group and hosted messages carry a 9,712 B signature each (16.5, Hosting 5). If that proves too heavy, the alternative is a BLINCS-signed chain key with per-recipient MACs through the pairwise sessions, which costs bytes per member instead.
+- HQC's FIPS status, and which HQC implementation is constant-time enough to vendor; earlier reference code had timing leaks.
+- Exact wire encoding of 16.3's handshake and 16.6's `fc/2`.
 - Recovery-signature policies.
 - Post-quantum group messaging.
 - Algorithm agility.
@@ -1700,7 +1744,7 @@ This allows a usable default without pretending all first-use connections have e
 
 The intended architecture can be summarized as follows.
 
-**Identity layer:** Stable self-certifying Merkle commitments to post-quantum identity and recovery policies.
+**Identity layer:** Stable self-certifying Merkle commitments to BLINCS-144 identity keys and recovery policies; every exchange key is ephemeral and signed by them.
 
 **Transport layer:** Direct IP/port connections authenticated against those commitments, with protocol-magic and transcript binding.
 
