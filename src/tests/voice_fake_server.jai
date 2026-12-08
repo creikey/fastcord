@@ -520,12 +520,12 @@ test_fake_voice_server :: () {
             return out.count;
         },
         playback = (data: *void, user_id: u64, pcm: []float32) { if user_id == FAKE_USER_B atomic_add(*g_playback_b, 1); },
-        video = (data: *void, user_id: u64, codec: voice.Video_Codec, au: []u8, keyframe: bool) {
+        video = (data: *void, user_id: u64, codec: voice.Video_Codec, au: []u8, keyframe: bool, rotation: s64) {
             want, _ := voice.with_long_start_codes(fake_video_au());
             if user_id == FAKE_USER_B && codec == .H265 && keyframe && au.count == want.count && memcmp(au.data, want.data, au.count) == 0 atomic_add(*g_video_b, 1);
         },
     };
-    c := voice.voice_connect(.{endpoint = tprint("127.0.0.1:%", f.tcp_port), token = "TOKEN", guild_or_channel_id = FAKE_GUILD,
+    c := voice.voice_connect(.{endpoint = tprint("127.0.0.1:%/%", f.tcp_port, FAKE_CHANNEL), token = "TOKEN", guild_or_channel_id = FAKE_GUILD,
         user_id = FAKE_USER_A, session_id = "SESSION", channel_id = FAKE_CHANNEL}, opts);
     expect(voice.wait_state(c, .Connected, 5000), "connected");
     sleep_milliseconds(1800);
@@ -570,7 +570,8 @@ test_fake_voice_server :: () {
     close_socket(f.udp);
 
     expect(f.failure == "", "server failure: %", f.failure);
-    expect(f.request_line == "GET /?v=9 HTTP/1.1", "request line %", f.request_line);
+    // Discord's endpoints carry a path since 2026-12 ("enam.discord.media:443/<channel id>"): the socket opens there
+    expect(f.request_line == tprint("GET /%/?v=9 HTTP/1.1", FAKE_CHANNEL), "request line %", f.request_line);
     expect(f.header_names == "Host,Connection,Pragma,Cache-Control,User-Agent,Upgrade,Origin,Sec-WebSocket-Version,Accept-Encoding,Accept-Language,Sec-WebSocket-Key,Sec-WebSocket-Extensions", "header order %", f.header_names);
     expect(begins_with(f.identify, "{\"op\":0,\"d\":{\"server_id\":\"1564227669971832975\",\"channel_id\":\"1564227670806364345\",\"user_id\":\"1546819257420087346\",\"session_id\":\"SESSION\",\"token\":\"TOKEN\",\"max_dave_protocol_version\":1"), "identify");
     expect(f.got_op16, "op 16 after READY");

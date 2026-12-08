@@ -140,6 +140,7 @@ Conn :: struct {
     opts: Options;
     host: string;
     port: int;
+    path: string;        // the websocket's: the endpoint's own path (Discord's "host:443/<id>") + "/?v=9"
     rtc_connection_id: string;
     mu: locks.Mutex;     // users, stats, state
     ws_mu: locks.Mutex;  // ws pointer + sends
@@ -297,8 +298,10 @@ voice_connect :: (info: Voice_Server_Info, opts := Options.{}) -> *Conn {
     c.opts = opts;
     c.opts.hosted.host = copy_string(opts.hosted.host);
     c.opts.hosted.server_id = copy_string(opts.hosted.server_id);
-    c.host, c.port = split_endpoint(c.info.endpoint);
-    if opts.hosted.host c.host, c.port = c.opts.hosted.host, opts.hosted.port;
+    path: string;
+    c.host, c.port, path = split_endpoint(c.info.endpoint);
+    if opts.hosted.host c.host, c.port, path = c.opts.hosted.host, opts.hosted.port, "/?v=9";
+    c.path = copy_string(path);
     c.rtc_connection_id = uuid4();
     c.codec = get_codec();
     if opts.capture && opts.capture_stereo c.channels = 2;
@@ -361,6 +364,7 @@ voice_disconnect :: (c: *Conn) {
     mic_processing_free(*c.proc);
     DAVE.session_destroy(*c.dave);
     free(c.info.endpoint);
+    free(c.path);
     free(c.info.token);
     free(c.info.session_id);
     free(c.info.user_agent);
@@ -593,16 +597,35 @@ verification_code :: (c: *Conn, user_id: u64) -> string, bool {
 // ---------------------------------------------------------------------------
 // Gateway thread
 
-split_endpoint :: (ep: string) -> host: string, port: int {
+// split_endpoint: "host[:port][/path]". The client opens wss://<endpoint>/?v=9, so a path Discord puts on the
+// endpoint ("enam.discord.media:443/<channel id>") is kept: without it the server answers 404.
+// host is a slice of ep; path is temp.
+split_endpoint :: (ep: string) -> host: string, port: int, path: string {
     e := ep;
     if begins_with(e, "wss://") advance(*e, 6);
-    _, e = split_from_left(e, #char "/");
+    path := "/?v=9";
+    slash, hostport, rest := split_from_left(e, #char "/");
+    if slash {
+        e = hostport;
+        while rest && rest[rest.count - 1] == #char "/" rest.count -= 1;
+        if rest && endpoint_path_ok(rest) path = tprint("/%/?v=9", rest);
+    }
     found, host, port := split_from_right(e, #char ":");
     if found {
-        p, ok, rest := string_to_int(port);
-        if ok && !rest return host, p;
+        p, ok, after := string_to_int(port);
+        if ok && !after return host, p, path;
     }
-    return e, 443;
+    return e, 443, path;
+}
+
+// endpoint_path_ok: the server's path goes into our request line, so only URL path characters, and short.
+endpoint_path_ok :: (p: string) -> bool {
+    if p.count > 128 return false;
+    for p {
+        ok := (it >= #char "a" && it <= #char "z") || (it >= #char "A" && it <= #char "Z") || (it >= #char "0" && it <= #char "9");
+        if !ok && it != #char "/" && it != #char "-" && it != #char "_" && it != #char "." && it != #char "~" return false;
+    }
+    return true;
 }
 
 default_dial :: (host: string, port: int, hosted: Hosted) -> netio.Stream, bool {
@@ -726,11 +749,16 @@ ws_session :: (c: *Conn, resume: bool) -> int {
     ok: bool;
     if c.opts.dial stream, ok = c.opts.dial(c.host, c.port);
     else stream, ok = default_dial(c.host, c.port, c.opts.hosted);
-    if !ok return 0;
-    req := http.Request.{method = "GET", scheme = "https", authority = c.host, path = "/?v=9", headers = voice_ws_headers(c)};
+    if !ok {
+        dbg(c, "dial %:% failed", c.host, c.port);
+        return 0;
+    }
+    req := http.Request.{method = "GET", scheme = "https", authority = c.host, path = c.path, headers = voice_ws_headers(c)};
     ws, resp, err := http.ws_connect(stream, req);
+    status := resp.status;
     http.response_destroy(*resp);
     if err != .None {
+        dbg(c, "websocket to % failed: % (HTTP %)", c.host, err, status);
         netio.close(stream);
         return 0;
     }
@@ -787,6 +815,7 @@ ws_session :: (c: *Conn, resume: bool) -> int {
     }
     http.ws_destroy(ws);
     netio.close(stream);
+    dbg(c, "websocket closed: code %", code);
     return code;
 }
 

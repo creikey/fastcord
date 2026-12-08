@@ -245,6 +245,8 @@ live on 2026-10-27 with the test accounts (fastcord A with a synthetic camera an
 the official client's camera (1280x720) and watched its Go Live (op 20 watch, stream connection) with
 DAVE active.
 
+The voice gateway's URL is `wss://<VOICE_SERVER_UPDATE endpoint>/?v=9`, the endpoint taken whole: since 2026-12 Discord's carry a path (`enam.discord.media:443/<channel id>`) and `/?v=9` without it answers 404. Kind: inferred (live 404 on 2026-12-06; older endpoints were `host:port` and the captures' requests `host:port/?v=9`). Bundle anchor: `?v=9`. Implemented in `voice/conn.jai` `split_endpoint`.
+
 | Rule | Kind | Anchor in the client | fastcord |
 |---|---|---|---|
 | Camera on/off: op 4 with `self_video` set, otherwise unchanged (mute / deafen toggles keep it) | guess | `VoiceStateStore`, `selfVideo` | `dc.voice_set_state`, `video_call.jai` `send_voice_state` |
