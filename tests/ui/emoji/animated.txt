@@ -1,0 +1,18 @@
+# Animated custom emoji play where they show: a message's text, the ":" autocomplete and the composer
+# once picked (each pair of shots half a second apart catches both frames, red then blue).
+dispatch MESSAGE_CREATE {"id":"1600000000000000010","channel_id":"1546820603343016006","guild_id":"1546820558300258304","author":{"id":"1000000000000000001","username":"robin"},"content":"party <a:partydog:1546820603343016400>","timestamp":"2026-10-28T10:00:00.000000+00:00","attachments":[],"embeds":[],"mentions":[],"type":0}
+wait 5
+dispatch USER_UPDATE {"id":"1546819257420087346","username":"dingus","premium_type":2}
+dispatch GUILD_EMOJIS_UPDATE {"guild_id":"1546820558300258304","emojis":[{"id":"1546820603343016400","name":"partydog","animated":true,"available":true}]}
+click 700 683
+type hi
+burst " :partyd"
+wait 20
+shot build/ui-emoji-animated-a.png
+wait 30
+shot build/ui-emoji-animated-b.png
+key tab
+wait 20
+shot build/ui-emoji-animated-composer-a.png
+wait 30
+shot build/ui-emoji-animated-composer-b.png

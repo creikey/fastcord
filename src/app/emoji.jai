@@ -306,15 +306,16 @@ custom_emoji_markup :: (name: string, id: dc.Snowflake, animated: bool) -> strin
 }
 
 // "<:name:id>" / "<a:name:id>" at byte i: its end (exclusive) and id.
-custom_emoji_at :: (text: string, i: int) -> end: int, id: dc.Snowflake, ok: bool {
-	if i >= text.count || text[i] != #char "<" return 0, 0, false;
+custom_emoji_at :: (text: string, i: int) -> end: int, id: dc.Snowflake, ok: bool, animated: bool {
+	if i >= text.count || text[i] != #char "<" return 0, 0, false, false;
 	j := i + 1;
-	if j < text.count && text[j] == #char "a" j += 1;
-	if j >= text.count || text[j] != #char ":" return 0, 0, false;
+	animated := j < text.count && text[j] == #char "a";
+	if animated j += 1;
+	if j >= text.count || text[j] != #char ":" return 0, 0, false, false;
 	j += 1;
 	n := j;
 	while j < text.count && (text[j] == #char "_" || is_alnum(text[j])) j += 1;
-	if j - n < 2 || j >= text.count || text[j] != #char ":" return 0, 0, false;
+	if j - n < 2 || j >= text.count || text[j] != #char ":" return 0, 0, false, false;
 	j += 1;
 	d := j;
 	id: dc.Snowflake;
@@ -322,8 +323,8 @@ custom_emoji_at :: (text: string, i: int) -> end: int, id: dc.Snowflake, ok: boo
 		id = id * 10 + cast(dc.Snowflake) (text[j] - #char "0");
 		j += 1;
 	}
-	if j == d || j - d > 20 || j >= text.count || text[j] != #char ">" return 0, 0, false;
-	return j + 1, id, true;
+	if j == d || j - d > 20 || j >= text.count || text[j] != #char ">" return 0, 0, false, false;
+	return j + 1, id, true, animated;
 }
 
 // ":name:" -> the emoji before sending, like the client (outside inline/fenced
@@ -388,14 +389,14 @@ emoji_split_text :: (font: ui.Font, size: float32, text: string) -> []ui.Span {
 	while pos < text.count {
 		lt := find_index_from_left(text, #char "<", pos);
 		if lt < 0 break;
-		end, id, ok := custom_emoji_at(text, lt);
+		end, id, ok, animated := custom_emoji_at(text, lt);
 		pos = ifx ok then end else lt + 1;
 		if !ok continue;
 		rest(*spans, base, done, lt, px);
 		e := base;
 		e.text = string.{end - lt, text.data + lt};
 		e.object = emoji_object(px, size);
-		e.user = cast(*void) id;
+		e.user = emoji_span_user(id, animated);
 		array_add(*spans, e);
 		done = end;
 	}

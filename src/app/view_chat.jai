@@ -294,7 +294,7 @@ tokens_to_spans :: (toks: []Token, base: Font_Id, size: float32, m: *dc.Message,
 		}
 		if raw && tk.kind != .Text {
 			if tk.kind == .Link sp.color = T("--text-link");
-			if tk.kind == .Custom_Emoji { sp.object = emoji_object(22, size); sp.user = cast(*void) tk.id; } // drawn over its markup
+			if tk.kind == .Custom_Emoji { sp.object = emoji_object(22, size); sp.user = emoji_span_user(tk.id, tk.animated); } // drawn over its markup
 			array_add(spans, sp);
 			continue;
 		}
@@ -360,7 +360,7 @@ tokens_to_spans :: (toks: []Token, base: Font_Id, size: float32, m: *dc.Message,
 		case .Custom_Emoji;
 			sp.object = emoji_object(22, size);
 			sp.text = tprint(":%:", tk.name);
-			if !hidden sp.user = cast(*void) tk.id;
+			if !hidden sp.user = emoji_span_user(tk.id, tk.animated);
 		case .Timestamp;
 			sp.text = format_unix(cast(s64) tk.id, tk.name);
 			sp.bg = T("--background-mod-subtle");

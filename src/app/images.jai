@@ -347,7 +347,14 @@ emoji_inline :: (id: string, e: dc.Emoji, size: float32) -> *ui.Box {
 	return label(e.name, .Normal, size * 0.9, .{1, 1, 1, 1}, size);
 }
 
-// Rich-text inline object hook: custom emoji spans carry their id in user.
+// A custom emoji span's user: the id, with the top bit set when animated (a snowflake
+// reaches bit 63 only in 2084; a forged id just loses it).
+EMOJI_ANIMATED_BIT :: (cast(u64) 1) << 63;
+emoji_span_user :: (id: dc.Snowflake, animated: bool) -> *void {
+	return cast(*void)((cast(u64) id & ~EMOJI_ANIMATED_BIT) | ifx animated then EMOJI_ANIMATED_BIT else 0);
+}
+
+// Rich-text inline object hook: custom emoji spans carry their id in user (emoji_span_user).
 draw_custom_emoji :: (sp: ui.Span, r: ui.Rect, opacity: float32) {
 	if sp.id == QUOTE_BAR_SPAN_FLAG {
 		c := T("--border-strong");
@@ -356,11 +363,13 @@ draw_custom_emoji :: (sp: ui.Span, r: ui.Rect, opacity: float32) {
 		return;
 	}
 	if draw_unicode_emoji_span(sp, r, opacity) return;
-	id := cast(dc.Snowflake)(cast(u64)(sp.user));
+	u := cast(u64) sp.user;
+	id := cast(dc.Snowflake)(u & ~EMOJI_ANIMATED_BIT);
 	if id == 0 return;
-	im := image_get(emoji_url(id, false, 48));
+	im := image_get(emoji_url(id, (u & EMOJI_ANIMATED_BIT) != 0, 48));
 	tex := image_texture(im);
 	if tex == 0 return;
+	if im.frames.count > 1 app.ui.animating = true;
 	c := gfx.Color.{1, 1, 1, opacity};
 	gfx.push_rect(.{dst = cast,force(gfx.Rect)(emoji_square(r)), tex = tex, colors = .[c, c, c, c]});
 }
