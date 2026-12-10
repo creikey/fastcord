@@ -1733,7 +1733,7 @@ emoji_page :: (g: *dc.Guild) {
 				c := table_cell(0, W[0]); ui.parent(c); defer ui.pop_parent();
 				img := ui.box("img");
 				img.semantic_size = .[ui.px(32), ui.px(32)];
-				set_remote_image(img, emoji_url(e.id, e.animated, 64));
+				set_remote_image(img, emoji_url(e.id, e.animated, 64), contain = true);
 			}
 			{
 				c := table_cell(1, W[1]); ui.parent(c); defer ui.pop_parent();

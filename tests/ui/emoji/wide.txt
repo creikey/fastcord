@@ -1,0 +1,14 @@
+# A custom emoji that isn't square (2:1 here) keeps its shape, fitted inside its square like the client's
+# object-fit: contain: in a message's text, a reaction, the ":" autocomplete and the composer once picked.
+wait 5
+dispatch USER_UPDATE {"id":"1546819257420087346","username":"dingus","premium_type":2}
+dispatch GUILD_EMOJIS_UPDATE {"guild_id":"1546820558300258304","emojis":[{"id":"1546820603343016500","name":"wideboi","animated":false,"available":true}]}
+dispatch MESSAGE_CREATE {"id":"1600000000000000010","channel_id":"1546820603343016006","guild_id":"1546820558300258304","author":{"id":"1000000000000000001","username":"robin"},"content":"wide <:wideboi:1546820603343016500> one","timestamp":"2026-10-28T10:00:00.000000+00:00","attachments":[],"embeds":[],"mentions":[],"reactions":[{"emoji":{"id":"1546820603343016500","name":"wideboi"},"count":2,"me":false}],"type":0}
+click 700 683
+type hi
+burst " :wideb"
+wait 20
+shot build/ui-emoji-wide-autocomplete.png
+key tab
+wait 20
+shot build/ui-emoji-wide.png

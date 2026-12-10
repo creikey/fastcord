@@ -198,13 +198,14 @@ image_texture :: (im: *Remote_Image) -> gfx.Texture {
 // Draw a remote image filling the box (rounded like the box). Background shows while loading.
 // cover crops the image to the box's shape instead of stretching it.
 // blur draws a 12px copy stretched (spoilers).
-set_remote_image :: (b: *ui.Box, url: string, cover := false, blur := false) {
+set_remote_image :: (b: *ui.Box, url: string, cover := false, blur := false, contain := false) {
 	if url == "" return;
 	image_get(url);
 	d := New(Image_Draw,, temp);
 	d.url = url;
 	d.cover = cover;
 	d.blur = blur;
+	d.contain = contain;
 	b.custom_draw = image_draw;
 	b.custom_user = d;
 }
@@ -341,7 +342,7 @@ emoji_inline :: (id: string, e: dc.Emoji, size: float32) -> *ui.Box {
 	if e.id != 0 {
 		b := ui.box(id);
 		b.semantic_size = .[ui.px(size), ui.px(size)];
-		set_remote_image(b, emoji_url(e.id, e.animated, 48));
+		set_remote_image(b, emoji_url(e.id, e.animated, 48), contain = true);
 		return b;
 	}
 	return label(e.name, .Normal, size * 0.9, .{1, 1, 1, 1}, size);
@@ -371,7 +372,7 @@ draw_custom_emoji :: (sp: ui.Span, r: ui.Rect, opacity: float32) {
 	if tex == 0 return;
 	if im.frames.count > 1 app.ui.animating = true;
 	c := gfx.Color.{1, 1, 1, opacity};
-	gfx.push_rect(.{dst = cast,force(gfx.Rect)(emoji_square(r)), tex = tex, colors = .[c, c, c, c]});
+	gfx.push_rect(.{dst = cast,force(gfx.Rect)(fit_contain(emoji_square(r), tex)), tex = tex, colors = .[c, c, c, c]});
 }
 
 // The client tints banner-less profiles with the avatar's dominant color: the
@@ -637,6 +638,19 @@ Image_Draw :: struct {
 	url: string;
 	cover: bool;
 	blur: bool;
+	contain: bool;
+}
+
+// r shrunk to tex's aspect and centred in it, as CSS object-fit: contain (custom emoji: the client's
+// .emoji is contained, so a wide one sits letterboxed in its square).
+fit_contain :: (r: ui.Rect, tex: gfx.Texture) -> ui.Rect {
+	ts := gfx.texture_size(tex);
+	tw, th := cast(float32) ts[0], cast(float32) ts[1];
+	bw, bh := r.x1 - r.x0, r.y1 - r.y0;
+	if tw <= 0 || th <= 0 || bw <= 0 || bh <= 0 return r;
+	if tw * bh > th * bw { h := bw * th / tw; y := r.y0 + (bh - h) / 2; return .{r.x0, y, r.x1, y + h}; }
+	w := bh * tw / th; x := r.x0 + (bw - w) / 2;
+	return .{x, r.y0, x + w, r.y1};
 }
 
 image_draw :: (b: *ui.Box, user: *void) {
@@ -664,7 +678,8 @@ image_draw :: (b: *ui.Box, user: *void) {
 		if tw / th > bw / bh { cw := th * bw / bh; src = .{(tw - cw) / 2, 0, (tw + cw) / 2, th}; }
 		else { ch := tw * bh / bw; src = .{0, (th - ch) / 2, tw, (th + ch) / 2}; }
 	}
-	gfx.push_rect(.{dst = cast,force(gfx.Rect)(b.rect), src = src, tex = tex, colors = .[white, white, white, white], radii = b.style.radius});
+	dst := ifx d.contain then fit_contain(b.rect, tex) else b.rect;
+	gfx.push_rect(.{dst = cast,force(gfx.Rect)(dst), src = src, tex = tex, colors = .[white, white, white, white], radii = b.style.radius});
 }
 
 Avatar_Draw :: struct {
