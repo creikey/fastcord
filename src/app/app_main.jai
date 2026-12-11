@@ -748,6 +748,20 @@ script_command :: (path: string, f: []string, t: *float64, depth := 0) {
 			sleep_milliseconds(4);
 		}
 		return;
+	case "steady";
+		// steady <seconds> "<text>": real-time frames, on none of which that text's box moves from where it was drawn last
+		want := unquote(join_args(array_view(f, 1)));
+		b := find_text_box(want);
+		if b == null script_fail(path, "steady: no box \"%\"", want);
+		y := b.rect.y0;
+		start := current_time_monotonic();
+		while to_float64_seconds(current_time_monotonic() - start) < num(f[1]) {
+			script_frame(t);
+			b = find_text_box(want);
+			if !b || abs(b.rect.y0 - y) > 0.5 { script_fail(path, "steady \"%\" failed: top % was %", want, ifx b then b.rect.y0 else -1, y); return; }
+			sleep_milliseconds(4);
+		}
+		return;
 	case "expect_in_window";
 		// the box (by label or id) lies entirely inside the window, unclipped
 		want := unquote(join_args(f));

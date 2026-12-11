@@ -1,0 +1,12 @@
+# A newer page landing under a jumped-to stretch (offline: the gap moving later) while the view sits at
+# the stretch's very bottom keeps what is being read in place; pinned to the bottom, the list used to
+# leap to the page's end, fetch the next page and run on by itself to the present.
+wait 5
+history gap 4
+wait 10
+expect_visible "Welcome to #dingus-battle!"
+history gap 1
+wait 10
+expect_visible "Welcome to #dingus-battle!"
+expect_visible "You're Viewing Older Messages"
+shot build/ui-history_newer_page.png

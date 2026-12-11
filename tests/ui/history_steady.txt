@@ -1,0 +1,12 @@
+# Scrolled up in a jumped-to stretch, a newer page landing below gets measured without moving what is
+# being read: its rows' estimates no longer follow the average, and the rows split at the top one in view.
+# The gap opens before the first frame, so the rows behind it have never been measured.
+history gap 4
+wait 10
+move 700 400
+scroll 0 12
+wait 20
+expect_visible "Welcome to #dingus-battle!"
+history gap 1
+steady 1 "Edit Channel"
+shot build/ui-history_steady.png

@@ -71,6 +71,7 @@ Chat_State :: struct {
 	scroll_target: float32;
 	heights: Table(dc.Snowflake, float32); // measured row heights
 	height_sum: float32; // of heights: unmeasured rows are estimated at their average
+	estimates: Table(dc.Snowflake, float32); // an unmeasured row's estimate, kept until it is measured so it never drifts
 	loading_older: bool;
 	editor: ui.Editor;
 	hovered_msg: dc.Snowflake;
@@ -1269,17 +1270,25 @@ message_list :: (channel_id: dc.Snowflake, cs: *Chat_State) {
 	}
 	if welcome_ch total += welcome_h + DMW_GAP - TOP_PAD;
 	if older total += SKEL_OLDER_H;
-	// measured row heights, estimates for unmeasured ones
+	// measured row heights, estimates for unmeasured ones. An estimate is the average when the row is
+	// first seen and stays until it is measured: one following the average would move every unmeasured
+	// row below the view, and the view with them, each time another row is measured.
 	guess := ifx cs.heights.count then cs.height_sum / cs.heights.count else MSG_LINE_H + 4;
 	est :: (cs: *Chat_State, id: dc.Snowflake, guess: float32) -> float32 {
 		ok, h := table_find(*cs.heights, id);
-		return ifx ok then h else guess;
+		if ok return h;
+		e := table_find_pointer(*cs.estimates, id);
+		if e return e.*;
+		table_set(*cs.estimates, id, guess);
+		return guess;
 	}
 	for msgs total += est(cs, it.id, guess);
 	gap := l && l.gap_after != 0;
 	newest := ifx msgs then msgs[msgs.count - 1].id else 0;
-	// scrolled up, what is being read stays put: rows added below move the bottom-based scroll with them
-	if cs.shown_newest && newest > cs.shown_newest && cs.scroll_target > 0 {
+	// scrolled up, what is being read stays put: rows added below move the bottom-based scroll with them.
+	// So does a newer page under a jumped-to stretch even at its very bottom: pinned there, the view would
+	// leap to the page's end, still within a screen of the gap, and fetch the next page, on to the present.
+	if cs.shown_newest && newest > cs.shown_newest && (cs.scroll_target > 0 || cs.shown_gap) {
 		added: float32;
 		for < msgs { if it.id <= cs.shown_newest break; added += est(cs, it.id, guess); }
 		cs.scroll_from_bottom += added;
@@ -1315,7 +1324,7 @@ message_list :: (channel_id: dc.Snowflake, cs: *Chat_State) {
 		return;
 	}
 
-	// Render the contiguous run of rows near the viewport as one column anchored
+	// Render the contiguous run of rows near the viewport as a column anchored
 	// to the list's bottom edge. Its offset only depends on rows *below* it, so
 	// at the bottom (the common case) placement is exact on the first frame and
 	// rows never jump while their real heights get measured.
@@ -1333,6 +1342,20 @@ message_list :: (channel_id: dc.Snowflake, cs: *Chat_State) {
 		i0 -= 1;
 	}
 	i0 += 1;
+	// Scrolled up, the rows split at the top one in view: those above it grow upward and those from it
+	// down grow downward, so a row measured or resized anywhere never moves what is being read, not even
+	// for the frame before the scroll takes the difference. At the bottom all grow upward, as new ones do.
+	anchored := cs.scroll_target > 0 && !steering;
+	split := i1 + 1;
+	split_y := BOTTOM_PAD + below - ui.snap_px(cs.scroll_from_bottom); // from the list's bottom
+	if anchored {
+		y := split_y;
+		for < i: i0..i1 {
+			y += est(cs, msgs[i].id, guess);
+			if y > view_h break;
+			split, split_y = i, y;
+		}
+	}
 	{ ui.parent(list); defer ui.pop_parent();
 		col := ui.box("rows", .Floating_Y | .Anchor_End_Y);
 		col.semantic_size = .[ui.pct(1), ui.children()];
@@ -1340,7 +1363,14 @@ message_list :: (channel_id: dc.Snowflake, cs: *Chat_State) {
 		lw := list.rect.x1 - list.rect.x0;
 		if lw > MSG_SCROLL_GUTTER col.semantic_size[ui.Axis.X] = ui.px(lw - MSG_SCROLL_GUTTER);
 		col.layout_axis = .Y;
-		col.fixed_pos = .{0, BOTTOM_PAD + below - ui.snap_px(cs.scroll_from_bottom)};
+		col.fixed_pos = .{0, split_y};
+		low: *ui.Box;
+		if split <= i1 {
+			low = ui.box("rows_low", .Floating_Y);
+			low.semantic_size = col.semantic_size;
+			low.layout_axis = .Y;
+			low.fixed_pos = .{0, view_h - split_y};
+		}
 		{ ui.parent(col); defer ui.pop_parent();
 			if i0 == 0 {
 				if older {
@@ -1354,8 +1384,9 @@ message_list :: (channel_id: dc.Snowflake, cs: *Chat_State) {
 				}
 			}
 			for i: max(i0, 0)..i1 {
+				if i == split { ui.pop_parent(); ui.parent(low); }
 				m := *msgs[i];
-				ui.id_scope(m.id); defer ui.pop_seed();
+				ui.push_seed(ui.key_from_int(m.id, col.key)); defer ui.pop_seed(); // the same in either column
 				if message_held(m.id) || encrypted_hidden(m) || m.kind == MSG_INVITE_REMINDER { // deleted, behind Undo, an encrypted reaction or delete
 					ok, old := table_find(*cs.heights, m.id);
 					if ok cs.height_sum -= old;
@@ -1389,17 +1420,18 @@ message_list :: (channel_id: dc.Snowflake, cs: *Chat_State) {
 					h := ifx row then row.rect.y1 - row.rect.y0 else 0;
 					ok, old := table_find(*cs.heights, m.id);
 					if !ok || abs(old - h) > 0.5 {
-						// Scrolled up, a row starting below the top of the view that grows or shrinks (an
-						// embed or reaction landing, a first measure, a new width) would push the text being
-						// read: the scroll, measured from the bottom, takes the difference.
-						if cs.scroll_target > 0 && !steering && row && row.rect.y0 > list.rect.y0 {
-							d := h - ifx ok then old else guess;
+						// Scrolled up, a row from the split down that grows or shrinks (an embed or reaction
+						// landing, a first measure, a new width) pushes the rows under it down: the scroll,
+						// measured from the bottom, takes the difference, so the split stays where it is.
+						if anchored && i >= split {
+							d := h - est(cs, m.id, guess);
 							cs.scroll_from_bottom += d;
 							cs.scroll_target += d;
 						}
 						cs.height_sum += h;
 						if ok cs.height_sum -= old;
 						table_set(*cs.heights, m.id, h);
+						table_remove(*cs.estimates, m.id);
 						app.ui.animating = true;
 					}
 				}
