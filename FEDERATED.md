@@ -1116,9 +1116,14 @@ Why it replaces SLH-DSA: signing is cheap enough to sign every group message and
 
 **Status at this decision:** published December 4, 2026. The v2.0 specification that defines BLINCS-144 is in an unmerged pull request. The authors call it experimental and unstandardized, its proofs await independent review, and it has no third-party cryptanalysis yet. Its only implementations are the authors' own (a C11 reference and the Rust `signet`).
 
+**Status on December 14, 2026:** the v2.0 pull request merged on December 5 and renumbered the suites: BLINCS-144 is now algorithm 0x5C with 8,912 B signatures, while the project's homepage describes a 6,656 B variant. Its reviews so far are AI models', not independent cryptographers'. A December 5 commit (`54845365`) reports a practical forgery, about 2^43 compressions, after "reuse", most likely of signing randomness. Open issue #121 claims reduced-round attacks on its BLAKE3 core.
+
+**Decided December 15, 2026:** BLINCS-144 alone, with no SLH-DSA composite.
+
 Therefore:
 
 - Pin one specification revision and its known-answer test hashes. Any later change to the scheme is a new algorithm identifier, never a silent update.
+- Signing must stay safe if the random number generator repeats or fails: pin a revision whose signer derives its randomness from the key and message (deterministic or hedged), and test that before freezing.
 - Vendor the C11 reference unmodified in `vendor/blincs/` with the usual README. Fuzz the verifier, since it parses untrusted signatures.
 - Every signed record names its algorithm, so a replacement can be rotated in under the same roots (13.2).
 - Keep SLH-DSA's verifier forever: suite v1 records and packets stay readable.
@@ -1489,8 +1494,7 @@ The following remain unresolved and should not be represented as final choices.
 
 ### Security and cryptography
 
-- Whether to ship BLINCS-144 alone, or until it has outside review, composite with SLH-DSA (both must verify). Composite costs about 7.9 KB more per signature and SLH-DSA's slow signing, but no single unreviewed scheme could then forge every identity.
-- Which BLINCS specification revision to freeze, and its secret key size and key generation time on a phone.
+- Which BLINCS specification revision to freeze (0x5C's 8,912 B or the homepage's 6,656 B variant), whether its signer survives repeated randomness, and its secret key size and key generation time on a phone.
 - Group and hosted messages carry a 9,712 B signature each (16.5, Hosting 5). If that proves too heavy, the alternative is a BLINCS-signed chain key with per-recipient MACs through the pairwise sessions, which costs bytes per member instead.
 - HQC's FIPS status, and which HQC implementation is constant-time enough to vendor; earlier reference code had timing leaks.
 - Exact wire encoding of 16.3's handshake and 16.6's `fc/2`.
