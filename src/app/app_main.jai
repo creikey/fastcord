@@ -497,6 +497,7 @@ frame :: () {
 			if app.client != null dc.client_set_focused(app.client, app.focused);
 		}
 	}
+	platform.set_title(window_title());
 	platform.set_tray_voice(app.self_mute || app.self_deaf, app.self_deaf);
 	{
 		smute, sdeaf := server_muted();
@@ -589,6 +590,18 @@ frame :: () {
 			stats_reported_frame = app.frame;
 		}
 	}
+}
+
+// The OS window's title names what's open: "Name – DM – fastcord" in a DM, "Server – #channel – fastcord" in a server.
+window_title :: () -> string {
+	if app.needs_login return "fastcord";
+	s := store();
+	g := dc.guild_get(s, app.view.guild);
+	ch := dc.channel_get(s, app.view.channel);
+	if !ch || !ch.name && ch.kind != .DM && ch.kind != .Group_DM return ifx g && g.name then tprint("% – fastcord", g.name) else "fastcord";
+	if ch.kind == .DM || ch.kind == .Group_DM return tprint("% – DM – fastcord", dm_name(ch));
+	name := ifx ch.kind == .Guild_Voice || ch.kind == .Guild_Stage_Voice then ch.name else tprint("#%", ch.name);
+	return ifx g && g.name then tprint("% – % – fastcord", g.name, name) else tprint("% – fastcord", name);
 }
 
 key_by_name :: (name: string) -> platform.Key {
@@ -910,6 +923,10 @@ script_command :: (path: string, f: []string, t: *float64, depth := 0) {
 		// expect_flag deaf|mute|ptt on|off
 		on := ifx f[1] == "deaf" then app.self_deaf else ifx f[1] == "mute" then app.self_mute else vs.ptt_held;
 		if on != (f[2] == "on") script_fail(path, "expect_flag failed: % is %", f[1], ifx on then "on" else "off");
+		return;
+	case "expect_title";
+		// expect_title "<text>": the OS window's title
+		if window_title() != unquote(join_args(f)) script_fail(path, "expect_title: got \"%\"", window_title());
 		return;
 	case "expect_pins";
 		// expect_pins <count> loading|idle more|end: the pins popout's pins, a page asked for, more to page in

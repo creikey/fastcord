@@ -1,0 +1,7 @@
+# The OS window's title names what's open: "Server – #channel – fastcord" in a server, "fastcord" at home.
+wait 10
+expect_title "Dingus Battle – #dingus-battle – fastcord"
+go_home
+wait 5
+expect_title "fastcord"
+shot build/ui-window_title.png

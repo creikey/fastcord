@@ -217,6 +217,8 @@ os_window_visible :: () -> bool {
     return !m.window || (msg(NSUInteger, m.window, "occlusionState") & NSWindowOcclusionStateVisible) != 0;
 }
 
+os_set_title :: (title: string) { if m.window msg(Void, m.window, "setTitle:", nsstr(title)); } // hidden in the bar, still in Mission Control and the Window menu
+
 // Brings the window to the front (another launch, a link opened elsewhere).
 window_show :: () {
     if !m.window return;

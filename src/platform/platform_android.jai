@@ -101,6 +101,7 @@ os_shutdown :: () {}
 os_wake :: () { android.ALooper_wake(android.android_app.looper); }
 os_frame_wait :: () {}
 os_window_visible :: () -> bool { return android.android_app.window != null && as.focused; }
+os_set_title :: (title: string) {}
 
 os_wait :: (timeout: float64) {
     start := time_now();

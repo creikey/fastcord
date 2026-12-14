@@ -310,6 +310,14 @@ set_headless_clipboard_files :: (paths: []string) {
     for paths s.headless_files[it_index] = copy_string(it);
 }
 
+// The OS window's title (taskbar, Alt+Tab, the Window menu). Call it every frame: only a change reaches the OS.
+set_title :: (title: string) {
+    if title == s.title return;
+    free(s.title);
+    s.title = copy_string(title);
+    if !s.headless os_set_title(s.title);
+}
+
 set_cursor :: (c: Cursor) {
     if s.cursor == c return;
     s.cursor = c;
@@ -490,6 +498,7 @@ State :: struct {
     scale: float32 = 1;
     refresh_hz: float32 = 60;
     cursor: Cursor;
+    title: string; // set_title
     frame_requested: bool; // atomic
     frame_callback: ();
     ime_rect: Vector4; // x, y, w, h in points (caret rect)

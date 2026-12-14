@@ -658,6 +658,13 @@ os_frame_wait :: () { if wl.on wl_frame_wait(); }
 
 os_window_visible :: () -> bool { return ifx wl.on then !wl.hidden else xs.mapped && !xs.obscured; }
 
+os_set_title :: (title: string) {
+    if wl.on { wl_set_title(title); return; }
+    X.StoreName(xs.d, xs.win, temp_c_string(title));
+    X.ChangeProperty(xs.d, xs.win, xs.a._NET_WM_NAME, xs.a.UTF8_STRING, 8, 0, title.data, xx title.count);
+    X.Flush(xs.d);
+}
+
 // Pumps X events until there is something to do: events, a requested frame (EGL's swap waits for vsync,
 // so no sleep here), a wake from another thread, or the timeout.
 os_wait :: (timeout: float64) {

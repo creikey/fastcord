@@ -231,6 +231,7 @@ wl_close :: () {
 }
 
 wl_toplevel_request :: (op: u32) { req(wl.toplevel, op); W.display_flush(wl.d); }
+wl_set_title :: (title: string) { req(wl.toplevel, 2, xx temp_c_string(title)); W.display_flush(wl.d); }
 
 wl_apply_cursor :: () { if !wl.edge set_pointer_cursor(s.cursor); }
 

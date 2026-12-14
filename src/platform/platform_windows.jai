@@ -434,6 +434,7 @@ os_instance_claim :: (name: string, message: string) -> bool {
 
 CreateMutexW :: (attrs: *void, initial_owner: s32, name: *u16) -> *void #foreign kernel32;
 FindWindowW :: (class: *u16, title: *u16) -> win.HWND #foreign user32;
+SetWindowTextW :: (hwnd: win.HWND, text: *u16) -> s32 #foreign user32;
 GetWindowThreadProcessId :: (hwnd: win.HWND, pid: *u32) -> u32 #foreign user32;
 AllowSetForegroundWindow :: (pid: u32) -> s32 #foreign user32;
 SendMessageTimeoutW :: (hwnd: win.HWND, msg: u32, wp: win.WPARAM, lp: win.LPARAM, flags: u32, timeout_ms: u32, result: *u64) -> s64 #foreign user32;
@@ -613,6 +614,8 @@ os_wake :: () {
 // Each Present signals the waitable once. A frame that skips the wait leaves a signal behind, so later
 // waits return early and frames queue up behind the GPU, adding a frame of input lag.
 os_window_visible :: () -> bool { return IsWindowVisible(w.hwnd) != 0 && IsIconic(w.hwnd) == 0; }
+
+os_set_title :: (title: string) { SetWindowTextW(w.hwnd, wide(title)); }
 
 os_frame_wait :: () {
     if w.frame_ready {
