@@ -1092,12 +1092,12 @@ Multiple simultaneous authorized writers require a separately defined concurrenc
 | Key exchange, every part ephemeral | X25519 + ML-KEM-1024 + HQC-5 (HQC-256). Not the Y-Wing draft (draft-morrison-ywing), whose third part is Classic McEliece with 1 MB public keys, too big for single-use prekeys | RFC 7748 (curve in SP 800-186); FIPS 203; NIST's 2025 HQC selection (FIPS 207 unpublished as of October 2026) |
 | Combining the three secrets | HKDF-SHA-512 over all three secrets and the transcript hash | SP 800-56C rev 2 two-step KDF; composite KEM as in SP 800-227 |
 | Transcript and KDF hashing | SHA-512 | FIPS 180-4 |
-| Authenticated encryption | AES-256-GCM, each key used for one message | SP 800-38D |
+| Authenticated encryption | ChaCha20-Poly1305 (unchanged), each key used for one message | RFC 8439; not NIST-approved, but constant-time in plain software, and AES-256-GCM would add no security (kept December 15, 2026) |
 | Merkle structures, identity roots | BLAKE3 (unchanged) | None: kept because the identity format is frozen and BLINCS itself rests on BLAKE3 |
 | Pairwise messaging | Double Ratchet + SPQR, plus a periodic full re-handshake (16.4) | Signal's specifications |
 | Group messaging | Sender keys, each chain signed with BLINCS-144 (16.5) | Signal's design |
 
-Use each primitive only in its standard mode and parameter set, through a vendored, constant-time implementation with known-answer tests (AGENTS.md's vendoring rules). No custom primitives, no tweaked parameters, no algorithm negotiation: the suite is fixed, and a packet naming any other suite is refused, so nothing can be downgraded.
+Prefer NIST-standardised primitives, but NIST approval is not required: an IETF RFC or another published, widely reviewed specification is acceptable when it serves better, as for ChaCha20-Poly1305, BLAKE3, HQC (FIPS 207 still pending) and BLINCS-144. Use each primitive only in its specified mode and parameter set, through a vendored, constant-time implementation with known-answer tests (AGENTS.md's vendoring rules). No custom primitives, no tweaked parameters, no algorithm negotiation: the suite is fixed, and a packet naming any other suite is refused, so nothing can be downgraded.
 
 ### 16.1 BLINCS-144
 
@@ -1164,7 +1164,7 @@ Costs: a signed set is about 8.9 KB of shares plus a 9,712 B signature, about 19
 
 ### 16.4 Ratcheting
 
-- Chains use HMAC-SHA-512 and HKDF-SHA-512. Each message key encrypts one message with AES-256-GCM.
+- Chains use HMAC-SHA-512 and HKDF-SHA-512. Each message key encrypts one message with ChaCha20-Poly1305.
 - Continuous key agreement: the Double Ratchet's X25519 step plus SPQR, Signal's Sparse Post-Quantum Ratchet (TODO E2E 6), with ML-KEM-1024.
 - A full re-handshake every 7 days or 1,000 messages, whichever comes first: a fresh signed exchange as in 16.3, mixed into the root key. Without it, healing after a device compromise would rest on curves and lattices only.
 
@@ -1176,7 +1176,7 @@ Established MLS constructions should still be studied before replacing sender ke
 
 ### 16.6 Transport
 
-TLS 1.3 stays as the outer layer for hosted servers and the DHT. It is stock, and nothing trusts it. Inside it, both sides run 16.3's exchange interactively under ALPN `fc/2`: the server signs with its root's key or a device key it certifies, and the client with its device key. The transcript also binds the TLS exporter, the ALPN and the server's root. Traffic keys come from that exchange, and records are AES-256-GCM inside TLS.
+TLS 1.3 stays as the outer layer for hosted servers and the DHT. It is stock, and nothing trusts it. Inside it, both sides run 16.3's exchange interactively under ALPN `fc/2`: the server signs with its root's key or a device key it certifies, and the client with its device key. The transcript also binds the TLS exporter, the ALPN and the server's root. Traffic keys come from that exchange, and records are ChaCha20-Poly1305 inside TLS.
 
 This makes the TLS certificate's classical signature irrelevant, closing Hosting 5's live-impersonation gap. The client's handshake signature is the login. A session token is bound to that inner session, so a copied token opens nothing on another connection.
 
