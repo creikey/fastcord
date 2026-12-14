@@ -10,7 +10,7 @@ Build a new decentralized networking, naming, identity, and trust architecture t
 The system should provide:
 
 1. **Self-certifying addresses** that cryptographically identify their destination.
-2. **Post-quantum authentication** using hash-based signatures (BLINCS-144) and an ephemeral four-way hybrid key exchange (FFDHE8192, X25519, ML-KEM-1024, HQC-256), as section 16 specifies.
+2. **Post-quantum authentication** using hash-based signatures (BLINCS-144) and an ephemeral three-way hybrid key exchange, Y-Wing (X25519, ML-KEM-1024, HQC-256), as section 16 specifies.
 3. **Hierarchical but rootless naming**, where identities can have arbitrarily many ancestors and descendants.
 4. **Downward-only trust propagation**, with no implicit trust of ancestors.
 5. **Locally controlled trust anchors**, including anchors distributed with the client and anchors acquired through invites.
@@ -1089,8 +1089,8 @@ Multiple simultaneous authorized writers require a separately defined concurrenc
 | Purpose | Primitive | Standard |
 |---|---|---|
 | Every signature: identity, recovery, devices, prekeys, checkpoints, delegations, group messages, logins | BLINCS-144 | None yet: experimental, see 16.1 |
-| Key exchange, every part ephemeral | FFDHE8192 + X25519 + ML-KEM-1024 + HQC-5 (HQC-256) | RFC 7919 (an approved safe-prime group in SP 800-56A rev 3); RFC 7748 (curve in SP 800-186); FIPS 203; NIST's 2025 HQC selection |
-| Combining the four secrets | HKDF-SHA-512 over all four secrets and the transcript hash | SP 800-56C rev 2 two-step KDF; composite KEM as in SP 800-227 |
+| Key exchange, every part ephemeral ("Y-Wing") | X25519 + ML-KEM-1024 + HQC-5 (HQC-256) | RFC 7748 (curve in SP 800-186); FIPS 203; NIST's 2025 HQC selection (FIPS 207 unpublished as of October 2026) |
+| Combining the three secrets | HKDF-SHA-512 over all three secrets and the transcript hash | SP 800-56C rev 2 two-step KDF; composite KEM as in SP 800-227 |
 | Transcript and KDF hashing | SHA-512 | FIPS 180-4 |
 | Authenticated encryption | AES-256-GCM, each key used for one message | SP 800-38D |
 | Merkle structures, identity roots | BLAKE3 (unchanged) | None: kept because the identity format is frozen and BLINCS itself rests on BLAKE3 |
@@ -1139,27 +1139,28 @@ The stable identity is still a root: the BLAKE3 Merkle commitment to a genesis m
 
 ### 16.3 Session establishment
 
-This replaces PQXDH. A **prekey set** is one ephemeral share of each kind: an FFDHE8192 public value, an X25519 public key, an ML-KEM-1024 encapsulation key and an HQC-256 public key. Its owner's BLINCS key (the identity's, or a certified device's) signs it over the suite identifier, the owner's root, the set's ID and its expiry.
+This replaces PQXDH. A **prekey set** is one ephemeral share of each kind: an X25519 public key, an ML-KEM-1024 encapsulation key and an HQC-256 public key. Its owner's BLINCS key (the identity's, or a certified device's) signs it over the suite identifier, the owner's root, the set's ID and its expiry.
 
 Starting a session, from Alice to Bob:
 
 1. Alice gets one of Bob's signed sets: from his Hello on Discord, a hosted server's bundle, or the key directory (Federation 8). She checks the signature, the expiry and every share (below).
-2. She makes her own FFDHE8192 and X25519 shares, and encapsulates to Bob's ML-KEM-1024 and HQC-256 keys.
+2. She makes her own X25519 share, and encapsulates to Bob's ML-KEM-1024 and HQC-256 keys.
 3. The transcript is the suite identifier, both roots and key IDs, the conversation binding (carrier, conversation and parties, as in packet version 4), Bob's whole set, and Alice's shares and ciphertexts.
-4. Alice signs the transcript with BLINCS and derives `SK = HKDF-SHA-512(salt = zeros, IKM = ss_ffdhe || ss_x25519 || ss_mlkem || ss_hqc, info = "fc e2e v2 session" || SHA-512(transcript))`.
+4. Alice signs the transcript with BLINCS and derives `SK = HKDF-SHA-512(salt = zeros, IKM = ss_x25519 || ss_mlkem || ss_hqc, info = "fc e2e v2 session" || SHA-512(transcript))`.
 5. Bob checks her signature before using `SK`, then deletes that set's private keys.
 
-Share checks: an FFDHE value must satisfy 2 ≤ y ≤ p − 2 and y^q = 1 mod p; an X25519 result must not be all zero; ML-KEM-1024 keys pass FIPS 203's input checks; HQC keys and ciphertexts have exactly the standard lengths. FFDHE private exponents are 512 bits, above SP 800-56A's minimum for this group.
+Share checks: an X25519 result must not be all zero; ML-KEM-1024 keys pass FIPS 203's input checks; HQC keys and ciphertexts have exactly the standard lengths.
 
 Sets are single-use. A bundle also keeps one last-resort set for when the single-use ones run out; it rotates at least weekly, as Signal's signed prekey does.
 
 What this gives:
 
-- Secrecy holds while any one of the four exchanges holds. HQC is the only one resting on codes rather than lattices, curves or discrete logs.
+- Secrecy holds while any one of the three exchanges holds. HQC is the only one resting on codes rather than lattices or curves.
+- No finite-field Diffie-Hellman (FFDHE8192 was dropped on December 15, 2026): Shor's algorithm breaks it as it breaks X25519, and classically X25519 already covers it, so it added about 1 KB per share and slow exponentiations for no gain.
 - Authenticity rests on BLINCS alone.
 - The handshake is no longer deniable. PQXDH authenticated with Diffie-Hellman, which either side could have forged; a BLINCS signature proves to anyone that Alice started a session with Bob. Message contents stay deniable, being authenticated by keys both sides hold.
 
-Costs: a signed set is about 9.9 KB of shares plus a 9,712 B signature, about 20 KB with the key and its proof (suite v1's Hello is 9,298 B). Alice's reply is about 17 KB of shares and ciphertexts plus her signature, about 27 KB. Both travel as attachments on Discord. FFDHE8192's exponentiations dominate the CPU time; they run on the database thread, never the UI thread.
+Costs: a signed set is about 8.9 KB of shares plus a 9,712 B signature, about 19 KB with the key and its proof (suite v1's Hello is 9,298 B). Alice's reply is about 16 KB of shares and ciphertexts plus her signature, about 26 KB. Both travel as attachments on Discord. The exchange runs on the database thread, never the UI thread.
 
 ### 16.4 Ratcheting
 
