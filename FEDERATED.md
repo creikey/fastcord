@@ -10,7 +10,7 @@ Build a new decentralized networking, naming, identity, and trust architecture t
 The system should provide:
 
 1. **Self-certifying addresses** that cryptographically identify their destination.
-2. **Post-quantum authentication** using hash-based signatures (BLINCS-144) and an ephemeral three-way hybrid key exchange, Y-Wing (X25519, ML-KEM-1024, HQC-256), as section 16 specifies.
+2. **Post-quantum authentication** using hash-based signatures (BLINCS-144) and an ephemeral three-way hybrid key exchange (X25519, ML-KEM-1024, HQC-256), as section 16 specifies.
 3. **Hierarchical but rootless naming**, where identities can have arbitrarily many ancestors and descendants.
 4. **Downward-only trust propagation**, with no implicit trust of ancestors.
 5. **Locally controlled trust anchors**, including anchors distributed with the client and anchors acquired through invites.
@@ -1089,7 +1089,7 @@ Multiple simultaneous authorized writers require a separately defined concurrenc
 | Purpose | Primitive | Standard |
 |---|---|---|
 | Every signature: identity, recovery, devices, prekeys, checkpoints, delegations, group messages, logins | BLINCS-144 | None yet: experimental, see 16.1 |
-| Key exchange, every part ephemeral ("Y-Wing") | X25519 + ML-KEM-1024 + HQC-5 (HQC-256) | RFC 7748 (curve in SP 800-186); FIPS 203; NIST's 2025 HQC selection (FIPS 207 unpublished as of October 2026) |
+| Key exchange, every part ephemeral | X25519 + ML-KEM-1024 + HQC-5 (HQC-256). Not the Y-Wing draft (draft-morrison-ywing), whose third part is Classic McEliece with 1 MB public keys, too big for single-use prekeys | RFC 7748 (curve in SP 800-186); FIPS 203; NIST's 2025 HQC selection (FIPS 207 unpublished as of October 2026) |
 | Combining the three secrets | HKDF-SHA-512 over all three secrets and the transcript hash | SP 800-56C rev 2 two-step KDF; composite KEM as in SP 800-227 |
 | Transcript and KDF hashing | SHA-512 | FIPS 180-4 |
 | Authenticated encryption | AES-256-GCM, each key used for one message | SP 800-38D |
