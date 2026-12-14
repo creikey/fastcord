@@ -207,3 +207,19 @@ member_list_id :: (s: *Store, ch: *Channel) -> string {
 
 has_permission :: (perms: u64, want: u64) -> bool { return (perms & want) == want; }
 
+// channel_private: the lock on a channel's icon. @everyone can't see it (a voice or stage channel: can't
+// join it); a private thread always. A server whose roles haven't arrived has none.
+channel_private :: (s: *Store, ch: *Channel) -> bool {
+	if ch.kind == .Private_Thread return true;
+	if is_thread(ch) || ch.guild_id == 0 return false;
+	g := guild_get(s, ch.guild_id);
+	if !g || !g.roles.count return false;
+	perms: u64;
+	for g.roles if it.id == g.id { perms = it.permissions; break; }
+	if perms & PERM_ADMINISTRATOR return false;
+	for ch.overwrites if it.kind == 0 && it.id == g.id { perms = (perms & ~it.deny) | it.allow; break; }
+	need := PERM_VIEW_CHANNEL;
+	if ch.kind == .Guild_Voice || ch.kind == .Guild_Stage_Voice need |= PERM_CONNECT;
+	return !has_permission(perms, need);
+}
+

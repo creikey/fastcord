@@ -910,20 +910,22 @@ first_line :: (s: string) -> string {
 	return line;
 }
 
+// A private channel's icon carries a lock (icon_texture's "+badge").
 channel_icon_name :: (ch: *dc.Channel) -> string {
+	lock := dc.channel_private(store(), ch);
 	if ch.kind == {
 	case .Guild_Voice;
-		return "voice-normal";
+		return ifx lock then "voice-normal+thread-lock" else "voice-normal";
 	case .Guild_Announcement;
-		return "announcements";
+		return ifx lock then "announcements+thread-lock" else "announcements";
 	case .Guild_Forum; #through; case .Guild_Media;
-		return "forum";
+		return ifx lock then "forum+thread-lock" else "forum";
 	case .Guild_Stage_Voice;
-		return "stage";
+		return ifx lock then "stage+thread-lock" else "stage";
 	case .Public_Thread; #through; case .Private_Thread; #through; case .Announcement_Thread;
-		return "thread";
+		return ifx lock then "thread+thread-lock" else "thread";
 	}
-	return "text";
+	return ifx lock then "text+thread-lock" else "text";
 }
 
 channel_sidebar :: (gid: dc.Snowflake) {

@@ -1,0 +1,4 @@
+# A channel @everyone can't see (a voice channel: can't join) has a lock in its icon's top right.
+wait 30
+expect_visible "staff-room"
+shot build/ui-channel_private.png

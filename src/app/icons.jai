@@ -6,12 +6,21 @@ icon_texture :: (name: string, w_pt: float32, h_pt: float32) -> gfx.Texture {
 	key := w | (h << 32); // both sides in the cache's one px
 	p := table_find_pointer(*icon_cache, .{name, key});
 	if p return p.*;
+	// "base+badge": the badge at half size in the top right corner, the base cleared under its box (a
+	// private channel's lock).
+	base, badge := name, "";
+	plus := find_index_from_left(name, #char "+");
+	if plus >= 0 { base = slice(name, 0, plus); badge = slice(name, plus + 1, name.count - plus - 1); }
 	tex: gfx.Texture;
-	for ICON_NAMES if it == name {
-		ic, ok := vector.parse_svg(ICON_DATA[it_index], temp);
-		if ok tex = gfx.texture_create(w, h, .R8, vector.rasterize(*ic, w, h, temp));
-		break;
+	px := icon_coverage(base, w, h);
+	if px.count && badge {
+		bw := (w + 1) / 2;
+		bh := (h + 1) / 2;
+		bp := icon_coverage(badge, bw, bh);
+		if !bp.count { px = .[]; }
+		else for y: 0..bh - 1 for x: 0..bw - 1 px[y * w + w - bw + x] = bp[y * bw + x];
 	}
+	if px.count tex = gfx.texture_create(w, h, .R8, px);
 	if tex == 0 log_error("icon \"%\" is missing or failed to parse (assets/icons)", name);
 	table_set(*icon_cache, .{copy_string(name), key}, tex);
 	return tex;
@@ -64,6 +73,16 @@ ICON_NAMES, ICON_DATA := #run,host -> []string, []string {
 };
 
 icon_cache: Name_Px_Map;
+
+// The named icon's coverage at w x h px (temp), or empty when it's missing or won't parse.
+icon_coverage :: (name: string, w: int, h: int) -> []u8 {
+	for ICON_NAMES if it == name {
+		ic, ok := vector.parse_svg(ICON_DATA[it_index], temp);
+		if ok return vector.rasterize(*ic, w, h, temp);
+		break;
+	}
+	return .[];
+}
 
 Icon_Draw :: struct {
 	name: string;
