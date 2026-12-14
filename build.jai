@@ -11,6 +11,7 @@
 #import "Thread";
 #import "System";
 #import "Sort";
+#import "Base64";
 #if OS == .WINDOWS { WR :: #import "Windows_Resources"; W :: #import "Windows"; }
 AT :: #import "Android/Toolchain";
 
@@ -20,7 +21,22 @@ AT :: #import "Android/Toolchain";
 
 build :: () {
     set_build_options_dc(.{do_output = false});
-    args := get_build_options().compile_time_command_line;
+    // "notify" anywhere in the arguments: a desktop notification with a sound when the build finishes or fails
+    notify := false;
+    args: [..]string;
+    for get_build_options().compile_time_command_line { if it == "notify" notify = true; else array_add(*args, it); }
+    start := current_time_monotonic();
+    ok := build_target(args);
+    if !ok compiler_set_workspace_status(.FAILED);
+    if notify {
+        seconds := to_float64_seconds(current_time_monotonic() - start);
+        name := ifx args.count then args[0] else "app";
+        notify_desktop(ok, ifx ok then tprint("% complete (%s)", name, formatFloat(seconds, trailing_width = 1)) else tprint("% failed", name));
+    }
+}
+
+build_target :: (args_in: []string) -> bool {
+    args := args_in;
     if args.count && args[args.count-1] == "linux" { LINUX = true; args.count -= 1; }
     target := ifx args.count then args[0] else "app";
     if target == "android" {
@@ -29,15 +45,15 @@ build :: () {
             if it == "x64" ANDROID_CPU = .X64;
             if it == "debug" ANDROID_DEBUG = true;
         }
-        if !android_paths() { compiler_set_workspace_status(.FAILED); return; }
+        if !android_paths() return false;
     }
     HOST = !ANDROID && !array_find(string.["app", "release", "release_x64"], target) && (!LINUX || OS == .LINUX);
     make_directory_if_it_does_not_exist(OBJ(), recursive = true);
-    if !build_c() { log_error("C build failed"); compiler_set_workspace_status(.FAILED); return; }
+    if !build_c() { log_error("C build failed"); return false; }
     APP :: "app :: #import \"app\"; main :: () { app.main(); }";
     ok := true;
     if target == {
-        case "c";      return;
+        case "c";      return true;
         case "app";    ok = compile("fastcord", APP, .VERY_OPTIMIZED, gui = true);
         case "dev";    ok = compile("fastcord-dev", APP, .OPTIMIZED);
         case "debug";  ok = compile("fastcord-debug", APP, .DEBUG);
@@ -76,10 +92,43 @@ build :: () {
                     "--hide-scrollbars", "--force-device-scale-factor=1", "--window-size=1200,630", "--screenshot=build/og.png",
                     tprint("file://%/tools/og/card.html", get_working_directory())).exit_code == 0
                 && run_command("sips", "-s", "format", "jpeg", "-s", "formatOptions", "88", "build/og.png", "--out", "site/og.jpg").exit_code == 0;
-        case; log_error(USAGE); return;
+        case; log_error(USAGE); return target == "help";
     }
-    if !ok compiler_set_workspace_status(.FAILED);
+    return ok;
 }
+
+// Fire and forget: the notification outlives the build.
+notify_desktop :: (ok: bool, message: string) {
+    #if OS == .WINDOWS {
+        // A toast needs a registered AppUserModelID, so it shows under Windows PowerShell's. Only a packaged app may give a
+        // toast its own sound, so the toast is silent and PowerShell plays one. -EncodedCommand (UTF-16LE base64) keeps the
+        // script's quotes and newlines out of command-line quoting.
+        script := tprint(NOTIFY_SCRIPT, message, ifx ok then "Windows Proximity Notification.wav" else "Windows Critical Stop.wav");
+        utf16: [..]u8;
+        for 0..script.count-1 array_add(*utf16, script[it], 0); // the script is ASCII
+        command := string.["powershell", "-NoProfile", "-NonInteractive", "-EncodedCommand", base64_encode(xx utf16)];
+    } else #if OS == .MACOS {
+        command := string.["osascript", "-e", tprint("display notification \"%\" with title \"fastcord\" sound name \"%\"", message, ifx ok then "Glass" else "Basso")];
+    } else {
+        command := string.["notify-send", "--app-name=fastcord", ifx ok then "--urgency=normal" else "--urgency=critical", "fastcord", message];
+    }
+    p: Process;
+    if !create_process(*p, ..command, kill_process_if_parent_exits = false) log_error("notify: couldn't run %", command[0]);
+}
+
+NOTIFY_SCRIPT :: #string END
+$ProgressPreference = 'SilentlyContinue'
+[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
+$xml = [Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02)
+$text = $xml.GetElementsByTagName('text')
+$text.Item(0).AppendChild($xml.CreateTextNode('fastcord')) | Out-Null
+$text.Item(1).AppendChild($xml.CreateTextNode('%')) | Out-Null
+$audio = $xml.CreateElement('audio')
+$audio.SetAttribute('silent', 'true')
+$xml.DocumentElement.AppendChild($audio) | Out-Null
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe').Show([Windows.UI.Notifications.ToastNotification]::new($xml))
+(New-Object System.Media.SoundPlayer "$env:WINDIR\Media\%").PlaySync()
+END
 
 USAGE :: #string END
 usage: jai build.jai - <target>
@@ -101,6 +150,7 @@ usage: jai build.jai - <target>
   og                          site/og.jpg (link preview) from tools/og/card.html
   c                           only the vendored C libraries
   <target> linux              any target cross-compiled for x86_64 Linux (from Windows or macOS)
+  <target> notify             a desktop notification with a sound when the build finishes or fails
 END
 
 // A trailing "linux" argument (implied on a Linux host) builds everything for x86_64 Linux: the C with `cross_cc cc` against
