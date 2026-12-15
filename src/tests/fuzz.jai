@@ -2468,7 +2468,7 @@ run_one :: (target: Target, input: []u8) {
 	memcpy(last_map + 8, input.data, n);
 	// With the debugger on, every allocation must reach the heap it tracks: skip the fence.
 	// A gateway's writer thread would race the fence, which takes no lock.
-	fence := !MEM_DEBUG && hash_of(input) % FENCE_ONE_IN == 0 && target.name != "serve" && target.name != "ui";
+	fence := !MEM_DEBUG && hash_of(input) % FENCE_ONE_IN == 0 && target.name != "serve" && target.name != "dht" && target.name != "ui";
 	hang_limit_s = ifx fence || target.name == "ui" then HANG_FENCE_S else HANG_S;
 	if target.name == "suite2_packets" suite2_packets_setup();
 	else if target.name == "import_keypair" || target.name == "import_recovery" || target.name == "verify_device_cert" || target.name == "read_log_file" identity_setup();
