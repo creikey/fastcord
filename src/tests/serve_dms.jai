@@ -9,6 +9,8 @@
 #import "File_Utilities";
 #import "String";
 #import "Hash_Table";
+#import "Base64";
+crypto :: #import "crypto";
 discord :: #import "discord";
 e2e :: #import "e2e";
 etf :: #import "etf";
@@ -223,6 +225,8 @@ main :: () {
 	status, body = rest("GET", tprint("/api/v9/users/%/e2e-bundle", bob), "", a_token);
 	check(status == 200 && contains(body, bundle), tprint("Alice fetches it: % %", status, body));
 
+	wes_token: string;
+	wes_k2: suite2.Keys2;
 	// Logging in across the move to suite 2 (FEDERATED.md 16.9): log in first, fall back on a server that
 	// doesn't take suite 2 and say so, and never send a v1 login to a server that has seen the moved log.
 	{
@@ -258,8 +262,9 @@ main :: () {
 		s.legacy_login = false;
 		wtoken, wst, wmsg, winfo = serve.member_login(winv, wk, "Wes", v1, null, v1, true);
 		check(wst == 0 && !wtoken && !winfo.sent2 && contains(wmsg, "aren't ready"), tprint("so is one before the new keys are ready: % %", wst, wmsg));
-		_, wst, wmsg, winfo = serve.member_login(winv, wk, "Wes", full, *wk2, v1, true);
+		wes_token, wst, wmsg, winfo = serve.member_login(winv, wk, "Wes", full, *wk2, v1, true);
 		check(wst == 200 && winfo.sent2, tprint("and suite 2 still works: % %", wst, wmsg));
+		wes_k2 = wk2;
 	}
 
 	// Suite 2 bundles: a Hello checked in full, a pool of single-use sets handed out once each, then the last-resort one.
@@ -509,6 +514,25 @@ main :: () {
 	check(status == 404 || status == 403, tprint("Ben is out: %", status));
 	status, body = rest("PATCH", tprint("/api/v9/channels/%", group), "{\"name\": null}", dee.token);
 	check(status == 200 && contains(body, tprint("\"owner_id\":\"%\"", ann.id)) && contains(body, "\"name\":null"), tprint("the owner's leaving hands it to the oldest member: % %", status, body));
+	// Ownership goes to a suite 2 member, who accepts with a BLINCS signature over the offer (the server stored their BLINCS key).
+	{
+		wc := connect(wes_token);
+		wid := tprint("%", wc.store.me);
+		discord.client_destroy(wc);
+		gpath := tprint("/api/v9/guilds/%", s.guild);
+		status, body = rest("PATCH", gpath, tprint("{\"owner_id\":\"%\",\"code\":null}", wid), a_token);
+		offer_v, _ := etf.from_json(body);
+		offer, _ := etf.map_get(offer_v.map, "fc_owner_offer");
+		check(status == 200 && offer.kind == .String, tprint("Alice offers the server to Wes: % %", status, body));
+		accept2 :: (nonce: string, signer: *suite2.Keys2) -> string #expand {
+			sig, sok := crypto.blincs_sign(signer.signing, signer.signing_pub, serve.owner_accept_message2(serve.owner_accept_message(`s.id, nonce, string_to_int(`wid, T = s64))), signer.cache);
+			return tprint("{\"sig\":\"%\"}", base64_encode(cast(string) array_view(sig, 0, ifx sok then sig.count else 0)));
+		}
+		status, body = rest("PUT", tprint("%/owner-transfer", gpath), accept2("00", *wes_k2), wes_token);
+		check(status == 403, tprint("a BLINCS signature over another offer is refused: % %", status, body));
+		status, body = rest("PUT", tprint("%/owner-transfer", gpath), accept2(offer.s, *wes_k2), wes_token);
+		check(status == 200 && contains(body, tprint("\"owner_id\":\"%\"", wid)), tprint("Wes accepts it signed with BLINCS-128: % %", status, body));
+	}
 	discord.client_destroy(gb);
 	for everyone { e2e.stop(it.d); while !e2e.stopped(it.d) sleep_milliseconds(1); e2e.destroy(it.d); }
 	http.h1_destroy(*h, true);

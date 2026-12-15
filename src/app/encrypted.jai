@@ -48,6 +48,7 @@ Encrypted_Channel :: struct {
 	key_rotated: bool; // The peer rotated its keys under the same root: still verified, until dismissed.
 	hello_asked: bool; // A hosted DM sent its Hello by itself.
 	waiting: bool; // Our keys moved to suite 2 since this conversation's session: it waits for the peer to answer a new Hello.
+	peer_v1: bool; // The peer's Hello is suite 1 and our keys are suite 2 only: they are on a release that can't answer (FEDERATED.md 16.9).
 	peers: [..]dc.Snowflake; // Who we have a session with: in a group, who gets our sender key.
 	asked: [..]dc.Snowflake; // A hosted group: whose bundles were asked for (this run).
 }
@@ -202,9 +203,10 @@ encrypted_frame :: () {
 				if !r.quiet ch.encrypted = true;
 				send_packet(r, .Hello, "");
 			case .Accept;
+				if r.result == .Unsupported { ch.peer_v1 = true; continue; } // The DM's note says so; no toast.
 				if r.result != .Ok { toast_show(L("Couldn't accept encryption."), false); continue; }
 				ee.generation += 1;
-				ch.has_session, ch.loaded = true, false;
+				ch.has_session, ch.loaded, ch.peer_v1 = true, false, false;
 				if !r.quiet ch.encrypted = true;
 				send_packet(r, .Ok, "", .Accept);
 				e2e_submit(e2e.request(.Gifts, r.conv));
@@ -692,13 +694,10 @@ encrypted_forward :: (m: *dc.Message, dest: *dc.Channel) {
 // ciphertexts cts, in the same order), stickers, and the message it forwards. false, with a toast, while it can't go.
 encrypted_post :: (dm: *dc.Channel, text: string, silent: bool, reply: dc.Snowflake = 0, files: []e2e.File = .[], atts: []dc.Draft_Attachment = .[], stickers: []string = .[], cts: [][]u8 = .[], forward: *dc.Message = null) -> bool {
 	ch := encrypted_channel(dm.id);
+	if ch.peer_v1 || ch.waiting return false; // The note above the composer says why.
 	if !ch.has_session {
 		if dm.kind == .Group_DM && on_hosted() toast_show(L("Setting up encryption: no one here can read it yet."), false);
 		else toast_show(tprint(ifx on_hosted() then L("Setting up encryption: % needs to open fastcord once.") else L("% hasn't accepted encryption yet."), dm_name(dm)), false);
-		return false;
-	}
-	if ch.waiting {
-		toast_show(tprint(L("You rotated your keys: waiting for % to answer a new handshake before you can send."), dm_name(dm)), false);
 		return false;
 	}
 	most := e2e.max_text(e2e.MAX_PACKET);
@@ -866,6 +865,33 @@ encrypted_unreached_bar :: (dm: *dc.Channel) {
 		spacer(.X, 12);
 	}
 	sep := ui.box("unreachedsep", .Draw_Background);
+	sep.semantic_size = .[ui.pct(1), ui.px(1)];
+	sep.style.bg = T("--border-subtle");
+}
+
+// encrypted_note sits atop a DM's composer while nothing can be sent: our keys moved to suite 2 and the peer hasn't
+// answered a new handshake yet, or the peer's release can't do suite 2 at all.
+encrypted_note :: (dm: *dc.Channel) {
+	if !encrypted_dm(dm) || dm.kind != .DM return;
+	ch := encrypted_channel(dm.id);
+	if !ch.peer_v1 && !ch.waiting return;
+	bar := row("encnote");
+	bar.semantic_size = .[ui.pct(1), ui.px(54)];
+	bar.cross_align = .Center;
+	{ ui.parent(bar); defer ui.pop_parent();
+		spacer(.X, 16);
+		icon("warn", "warning", 18, T("--status-warning"));
+		spacer(.X, 8);
+		p := ui.box(ifx ch.peer_v1 then tprint(L("%'s fastcord is too old for the new encryption. Ask them to update; nothing can be sent here until then.##text"), dm_name(dm))
+			else tprint(L("Your keys moved to the new encryption. Waiting for % to answer a new handshake; what you could read before stays readable.##text"), dm_name(dm)), .Draw_Text | .Wrap_Text);
+		p.semantic_size = .[ui.fill(), ui.text_size()];
+		p.style.font = F(.Normal);
+		p.style.font_size = 14;
+		p.style.line_height = 18;
+		p.style.text_color = T("--text-default");
+		spacer(.X, 12);
+	}
+	sep := ui.box("encnotesep", .Draw_Background);
 	sep.semantic_size = .[ui.pct(1), ui.px(1)];
 	sep.style.bg = T("--border-subtle");
 }

@@ -361,6 +361,14 @@ owner_accept_message :: (server_id: [16]u8, nonce: string, user: s64) -> []u8 {
 	return cast([]u8) tprint("%\n%\n%", hex(server_id,, temp), nonce, user);
 }
 
+// What a BLINCS key signs to accept: BLINCS takes no context, so OWNER_CONTEXT leads the message.
+owner_accept_message2 :: (msg: []u8) -> []u8 {
+	m := NewArray(OWNER_CONTEXT.count + msg.count, u8,, temp);
+	memcpy(m.data, OWNER_CONTEXT.data, OWNER_CONTEXT.count);
+	memcpy(m.data + OWNER_CONTEXT.count, msg.data, msg.count);
+	return m;
+}
+
 owner_offer_locked :: (s: *Server) -> etf.Value {
 	n := cast(string) meta_get(s, "pending_owner_nonce");
 	return ifx n && string_to_int(cast(string) meta_get(s, "pending_owner"), T = s64) then etf.vstring(copy_string(n,, temp)) else .{};
@@ -431,12 +439,7 @@ owner_transfer :: (c: *Conn, req: http.Request) -> bool {
 			sqlite.finalize(st);
 			msg := owner_accept_message(s.id, cast(string) meta_get(s, "pending_owner_nonce"), user);
 			signed_ok := pub_n == 32 && crypto.slhdsa_verify(array_view(pub, 0, 32), OWNER_CONTEXT, msg, cast([]u8) sig);
-			if pub_n == pub.count {
-				m := NewArray(OWNER_CONTEXT.count + msg.count, u8,, temp);
-				memcpy(m.data, OWNER_CONTEXT.data, OWNER_CONTEXT.count);
-				memcpy(m.data + OWNER_CONTEXT.count, msg.data, msg.count);
-				signed_ok = crypto.blincs_verify(pub, m, cast([]u8) sig);
-			}
+			if pub_n == pub.count signed_ok = crypto.blincs_verify(pub, owner_accept_message2(msg), cast([]u8) sig);
 			if !signed_ok return json_error(c, 403, 50013, "Missing Permissions");
 		}
 		ok := sqlite.exec(s.db, "BEGIN;") && sqlite.run(s.db, "DELETE FROM meta WHERE k IN ('pending_owner', 'pending_owner_nonce');");

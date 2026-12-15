@@ -14,7 +14,11 @@ F :: (f: Font_Id) -> ui.Font { return cast(ui.Font) f; }
 
 // Per-user app data: ~/Library/Application Support/fastcord on macOS, %LOCALAPPDATA%\fastcord on Windows,
 // $XDG_DATA_HOME/fastcord (else ~/.local/share/fastcord) on Linux.
+// Headless scripts that must write keys (suite2_move) point this at a folder under build/, never at the real one.
+data_dir_override: string;
+
 app_data_dir :: (sub: string, allocator := temp) -> string {
+	if data_dir_override return sprint("%/%", data_dir_override, sub,, allocator);
 	// sprint, not tprint: tprint always allocates in temp, whatever allocator is pushed
 	#if OS == .WINDOWS return sprint("%\\fastcord\\%", env_var("LOCALAPPDATA"), sub,, allocator);
 	else #if OS == .LINUX {

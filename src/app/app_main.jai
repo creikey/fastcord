@@ -1147,6 +1147,28 @@ script_command :: (path: string, f: []string, t: *float64, depth := 0) {
 		if !thread_is_done(th) script_fail(path, "serve_member: % never joined", m.name);
 		return;
 	case "expect_served";
+	case "suite2_move";
+		// suite2_move [rotate]: the headless run's throwaway key is written, with its log, under build/suite2_ui_data (never the
+		// real keys folder), and moves to suite 2 on the key job a real start runs; waits for it (at most 180 s).
+		data_dir_override = "build/suite2_ui_data";
+		if file_exists(data_dir_override) delete_directory(data_dir_override);
+		dir := app_data_dir("keys");
+		make_directory_if_it_does_not_exist(dir, recursive = true);
+		if !idk.list.count || !keys.save(dir, idk.list[0]) script_fail(path, "suite2_move: can't write the key");
+		log, err := auth.open_log(dir, idk.list[0], key_now_ms());
+		if err script_fail(path, "suite2_move: %", err);
+		idk.logs[0] = log;
+		identity_on_disk = true;
+		// With rotate, the exchange key is rotated first, as an identity rotated under v1 before this release: with no suite 1
+		// half left, its conversations then wait for a new handshake instead of carrying on over the old session.
+		if f.count > 1 && f[1] == "rotate" key_job_start(.Rotate, 0, leaf = .Exchange);
+		start := current_time_monotonic();
+		while idk.v2[0].status != .Ready && idk.v2[0].status != .Failed && to_float64_seconds(current_time_monotonic() - start) < 180 {
+			script_frame(t);
+			sleep_milliseconds(16);
+		}
+		if idk.v2[0].status != .Ready script_fail(path, "suite2_move: % %", idk.v2[0].status, idk.v2[0].message);
+		return;
 		if !script_server script_fail(path, "expect_served: no serve_join");
 		locks.guard(*script_server.misses_mu);
 		if script_server.misses.count script_fail(path, "expect_served: % request(s) had no route: %", script_server.misses.count, script_server.misses);

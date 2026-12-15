@@ -1,0 +1,31 @@
+# The move to suite 2 (FEDERATED.md 16.2, 16.9): a hosted DM starts on the old keys (log in first), then the key job
+# moves the identity to suite 2. Settings > Keys says so, and the DM waits for a new handshake with a note above
+# the composer; what was sent before stays readable.
+wait 5
+serve_join
+serve_member Bob bundle
+settle 3
+click 36 157
+settle 3
+click 1089 244
+settle 2
+click_text "Message @Bob"
+settle 3
+expect_visible "You accepted encryption."
+type hello there
+key enter
+settle 2
+expect_visible "hello there"
+expect_not_visible "Your keys moved to the new encryption. Waiting for Bob to answer a new handshake; what you could read before stays readable."
+suite2_move rotate
+settle 3
+shot build/ui-suite2_move_dm.png
+expect_visible "hello there"
+expect_visible "Your keys moved to the new encryption. Waiting for Bob to answer a new handshake; what you could read before stays readable."
+click 338 683
+wait 20
+click_text "Keys"
+settle 1
+shot build/ui-suite2_move_keys.png
+expect_visible "New keys (suite 2): in use. Older messages stay readable."
+expect_served

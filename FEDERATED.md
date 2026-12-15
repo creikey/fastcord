@@ -1256,6 +1256,13 @@ The system should explicitly document the required security levels for different
 - Every earlier packet version stays readable: suite v1's PQXDH sessions, SLH-DSA-signed Hellos and Ed25519-signed group chains (AGENTS.md).
 - A suite v2 client never starts a suite v1 session. An existing v1 session keeps working and moves to v2 at its first re-handshake (16.4).
 - A peer still on a v1-only release gets no new encrypted session until they update, and the DM says so.
+- Logging in to a hosted server (decided 2026-12-16):
+  - Log in first. The move to suite 2 runs in the background at startup and a login never waits for it. Until it has finished the app logs in with the v1 method, which a server accepts for an identity whose log hasn't moved; later logins use BLINCS-128 through the moved log.
+  - The server says what it takes: `GET /api/v9/fc/suites` answers `{"login": [1, 2]}`. A server that predates it answers anything else, and that means "v1 only". The client never guesses from a refusal.
+  - An old server gets the v1 login (the old key stays valid there; a rotated identity sends its log cut before the move, `authority.update_v1`), and the app shows one quiet row under the server's name: "Lowered-security v1 server: ask its owner to update." It stays as long as the server stays on v1, with no toast or popup, and goes away once the server takes suite 2.
+  - No downgrade by a server. Once a server has seen our moved log (a suite 2 login request was sent to it) the app remembers that per server in `settings.json` (`hosted_moved`) and never sends it a v1 login again. If such a server stops listing suite 2, the login is refused with a downgrade message, not retried with v1. A login to it needs the new keys, so it waits for the move.
+  - A server that takes suite 2 and refuses the first-launch v1 login (it already holds our moved log from another device) gets one retry with the new keys once the move is done.
+  - Tested in `src/tests/serve_dms.jai` (login before the move, fallback to an old-style server with and without the cut log, refusal after a suite 2 login).
 
 ---
 

@@ -4023,13 +4023,31 @@ ownership_prompt :: () {
 	}
 	if answer == "PUT" && atomic_load(*idk.done) && idk.list.count {
 		// accepting is signed with our identity key over the offer (serve's owner_accept_message)
-		for hosted if it.client && it.client == app.client osign.server_id = it.inv.id;
-		osign.key = idk.list[max(identity_of_client(app.client), 0)];
+		// A server that has seen our suite 2 log holds our BLINCS key, so the accept is signed with it (FEDERATED.md 16.9).
+		osign.use2 = false;
+		for hosted if it.client && it.client == app.client {
+			osign.server_id = it.inv.id;
+			osign.use2 = it.moved_seen;
+		}
+		i := max(identity_of_client(app.client), 0);
+		osign.key = idk.list[i];
+		k2 := identity_k2(i);
+		if osign.use2 && k2 osign.k2 = k2.*;
+		else osign.use2 = false;
 		free(osign.msg);
 		osign.msg = copy_string(cast(string) serve.owner_accept_message(osign.server_id, g.owner_offer, cast(s64) store().me));
 		osign.thread = dc.spawn(*osign, (o: *Owner_Sign) {
-			sig := crypto.slhdsa_sign(o.key.signing, serve.OWNER_CONTEXT, cast([]u8) o.msg,, temp);
-			o.sig = base64_encode(cast(string) sig);
+			sig: []u8;
+			if o.use2 {
+				s, ok := crypto.blincs_sign(o.k2.signing, o.k2.signing_pub, serve.owner_accept_message2(cast([]u8) o.msg), o.k2.cache);
+				if ok {
+					sig = NewArray(crypto.BLINCS_SIGNATURE_BYTES, u8,, temp);
+					memcpy(sig.data, s.data, sig.count);
+				}
+			} else {
+				sig = crypto.slhdsa_sign(o.key.signing, serve.OWNER_CONTEXT, cast([]u8) o.msg,, temp);
+			}
+			o.sig = ifx sig.count then base64_encode(cast(string) sig) else "";
 			platform.request_frame();
 		});
 	}
@@ -4039,6 +4057,8 @@ Owner_Sign :: struct {
 	thread: *Thread; // signing, until done
 	server_id: [16]u8;
 	key: keys.Keypair;
+	use2: bool;          // Sign with k2 (BLINCS-128) instead of key's SLH-DSA key.
+	k2: suite2.Keys2;
 	msg: string; // heap
 	sig: string; // heap, base64: the thread's result
 }
