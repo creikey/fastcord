@@ -212,8 +212,8 @@ main :: () {
 	opt := parse_options();
 	if opt.print_key {
 		serve_console();
-		list := keys.load(app_data_dir("keys"));
-		if !list.count fail("no key yet: start fastcord once and it makes one");
+		problems: [..]keys.Problem;
+		list := keys.load_ex(app_data_dir("keys"), *problems);
 		for list say("% %\n", keys.root_hex(it.root), it.name);
 		exit(0);
 	}
