@@ -112,6 +112,9 @@ Options :: struct {
 	serve: string; // run a self-hosted server from this file instead of the app
 	port: int;
 	backups: string;      // -backups:<dir>: where the server keeps its rolling backups (host.jai)
+	dht: int;             // -dht:<udp port>: also run a DHT node (serve dht.jai); -dht-address:<ipv4> is where peers reach it
+	dht_address: string;
+	dht_seed: string;     // -dht-seed:"<root hex> 0 <ip>:<port>": a peer to join through
 	proxy_protocol: bool; // -proxy-protocol: the server sits behind a proxy that sends PROXY protocol v2.
 	owner: string;        // -owner:<key>: the server's owner, by their key's root (serve set_owner_key)
 	print_key: bool;      // -key: print this machine's key roots, for -owner on a server
@@ -174,6 +177,12 @@ parse_options :: () -> Options {
 			o.serve = v;
 		} else if flag("-port:") {
 			o.port = parse_int_prefix(v);
+		} else if flag("-dht:") {
+			o.dht = parse_int_prefix(v);
+		} else if flag("-dht-address:") {
+			o.dht_address = v;
+		} else if flag("-dht-seed:") {
+			o.dht_seed = v;
 		} else if flag("-backups:") {
 			o.backups = v;
 		} else if flag("-owner:") {
@@ -250,6 +259,10 @@ main :: () {
 		if !serve.listen(s, opt.port, ifx env_var("FLY_APP_NAME") then "fly-global-services" else "") {
 			serve.host_log(s, "Could not listen on port % (TCP, and UDP for voice)", opt.port);
 			fail("could not listen on port % (TCP, and UDP for voice)", opt.port);
+		}
+		if opt.dht {
+			why := serve.start_dht(s, opt.dht, ifx opt.dht_address then opt.dht_address else "127.0.0.1", opt.dht_seed);
+			if why fail("could not start the DHT: %", why);
 		}
 		host, port := serve.invite_address(s);
 		mine := host != "localhost";

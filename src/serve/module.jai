@@ -32,6 +32,7 @@ mls :: #import "voice_mls";
 #load "install.jai";
 
 ALPN :: "fc/1";
+#load "dht.jai";
 HEARTBEAT_INTERVAL_MS :: 41_250;
 LOGIN_DEADLINE_S :: 10;
 // A member holds up to 3 connections (2 REST, 1 gateway), so this fits a household of several.
@@ -87,6 +88,7 @@ Server :: struct {
 	host: Host; // host.jai
 }
 
+	dht: *Dht_Host; // dht.jai
 Conn :: struct {
 	server: *Server;
 	tcp: *netio.Tcp;
@@ -417,6 +419,7 @@ stop :: (s: *Server) {
 	array_free(s.voice_states);
 	array_free(s.voice_sessions); // Each session ended with its connection, and each room's group with its last.
 	array_free(s.dave_groups);
+		dht_stop(s);
 	close(s);
 }
 
