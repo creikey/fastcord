@@ -187,6 +187,43 @@ int fc_mlkem768_decap(const uint8_t seed[MLKEM_SEED_BYTES], const uint8_t ct[MLK
     return ok;
 }
 
+// ML-KEM-1024, the same way as the 768 above.
+void fc_mlkem1024_generate(uint8_t pub[MLKEM1024_PUBLIC_KEY_BYTES], uint8_t seed[MLKEM_SEED_BYTES]) {
+    struct MLKEM1024_private_key priv;
+    MLKEM1024_generate_key(pub, seed, &priv);
+    OPENSSL_cleanse(&priv, sizeof priv);
+}
+
+int fc_mlkem1024_valid_public(const uint8_t pub[MLKEM1024_PUBLIC_KEY_BYTES]) {
+    struct MLKEM1024_public_key pk;
+    CBS cbs;
+    CBS_init(&cbs, pub, MLKEM1024_PUBLIC_KEY_BYTES);
+    return MLKEM1024_parse_public_key(&pk, &cbs) && CBS_len(&cbs) == 0;
+}
+
+int fc_mlkem1024_encap(const uint8_t pub[MLKEM1024_PUBLIC_KEY_BYTES], uint8_t ct[MLKEM1024_CIPHERTEXT_BYTES], uint8_t ss[MLKEM_SHARED_SECRET_BYTES]) {
+    struct MLKEM1024_public_key pk;
+    CBS cbs;
+    CBS_init(&cbs, pub, MLKEM1024_PUBLIC_KEY_BYTES);
+    if (!MLKEM1024_parse_public_key(&pk, &cbs) || CBS_len(&cbs) != 0) return 0;
+    MLKEM1024_encap(ct, ss, &pk);
+    return 1;
+}
+
+int fc_mlkem1024_decap(const uint8_t seed[MLKEM_SEED_BYTES], const uint8_t ct[MLKEM1024_CIPHERTEXT_BYTES], uint8_t ss[MLKEM_SHARED_SECRET_BYTES]) {
+    struct MLKEM1024_private_key priv;
+    if (!MLKEM1024_private_key_from_seed(&priv, seed, MLKEM_SEED_BYTES)) return 0;
+    int ok = MLKEM1024_decap(ss, ct, MLKEM1024_CIPHERTEXT_BYTES, &priv);
+    OPENSSL_cleanse(&priv, sizeof priv);
+    return ok;
+}
+
+// SHA-512 and HKDF over it (RFC 5869, one shot), for suite v2's session key.
+void fc_sha512(const uint8_t *p, size_t n, uint8_t out[64]) { SHA512(p, n, out); }
+int fc_hkdf_sha512(const uint8_t *salt, size_t slen, const uint8_t *ikm, size_t ilen, const uint8_t *info, size_t infolen, uint8_t *out, size_t olen) {
+    return HKDF(out, olen, EVP_sha512(), ikm, ilen, salt, slen, info, infolen);
+}
+
 // scrypt (RFC 7914). The caller bounds n, r and p; max_mem is the most it may allocate.
 int fc_scrypt(const uint8_t *pass, size_t plen, const uint8_t *salt, size_t slen, uint64_t n, uint64_t r, uint64_t p, size_t max_mem, uint8_t *out, size_t olen) {
     return EVP_PBE_scrypt((const char *)pass, plen, salt, slen, n, r, p, max_mem, out, olen);

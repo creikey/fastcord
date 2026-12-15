@@ -1,0 +1,1 @@
+-Ivendor/hqc/src/common -Ivendor/hqc/src/common/hqc-5 -Ivendor/hqc/src/ref -Ivendor/hqc/src/ref/hqc-5 -Ivendor/hqc/lib/fips202 -DHQC_ARCH_REF=1

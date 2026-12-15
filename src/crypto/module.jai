@@ -179,6 +179,99 @@ slhdsa_verify :: (pub: []u8, ctx: string, msg: []u8, sig: []u8) -> bool {
     return SLHDSA_SHA2_128S_verify(sig.data, xx sig.count, pub.data, msg.data, xx msg.count, ctx.data, xx ctx.count) == 1;
 }
 
+// BLINCS (suite v2's signature, FEDERATED.md 16.1): SLINCS-128[BLAKE3], revision 2026-12-10-r2, from the
+// authors' C11 reference in vendor/blincs. It is experimental and unreviewed. A private key is its 64-byte
+// seed (sk_seed || P), a public key 48 bytes (P || layer-2 root), a signature 6,656 bytes, and a key may sign
+// at most a billion messages. It has no context string: callers prefix their own domain (src/suite2 does).
+//
+// Signing needs the layer-2 Merkle tree, 524,288 bytes. Keep it as long as the key lives: key generation fills
+// it when asked, and blincs_cache rebuilds it. Without one every signature rebuilds the tree, which costs as
+// much as a key generation (see FEDERATED.md 16.1 for the measured times). Run both off the UI thread.
+BLINCS_PUBLIC_BYTES :: 48;
+BLINCS_PRIVATE_BYTES :: 64;
+BLINCS_SIGNATURE_BYTES :: 6656;
+BLINCS_CACHE_BYTES :: 524288;
+// blincs_generate draws a fresh seed from the system generator. cache, when it has BLINCS_CACHE_BYTES, is filled.
+blincs_generate :: (cache: []u8 = .[]) -> priv: [BLINCS_PRIVATE_BYTES]u8, pub: [BLINCS_PUBLIC_BYTES]u8 {
+    priv: [BLINCS_PRIVATE_BYTES]u8;
+    random_bytes(priv);
+    return priv, blincs_public(priv, cache);
+}
+// blincs_public derives the public key (and fills cache, as above) from a seed.
+blincs_public :: (priv: [BLINCS_PRIVATE_BYTES]u8, cache: []u8 = .[]) -> [BLINCS_PUBLIC_BYTES]u8 {
+    pub: [BLINCS_PUBLIC_BYTES]u8;
+    fc_blincs_public(priv.data, pub.data, ifx cache.count == BLINCS_CACHE_BYTES then cache.data else null);
+    return pub;
+}
+// blincs_cache makes the cache in context.allocator; free it with array_free.
+blincs_cache :: (priv: [BLINCS_PRIVATE_BYTES]u8) -> []u8 {
+    cache := NewArray(BLINCS_CACHE_BYTES, u8, false);
+    blincs_public(priv, cache);
+    return cache;
+}
+// blincs_sign signs with fresh randomness. The randomness only hides whether two messages are equal: the
+// signature stays unforgeable if the generator repeats, because the per-signature salt also depends on the
+// secret key and the message. False when pub isn't priv's key or cache doesn't belong to it.
+blincs_sign :: (priv: [BLINCS_PRIVATE_BYTES]u8, pub: []u8, msg: []u8, cache: []u8 = .[]) -> sig: [BLINCS_SIGNATURE_BYTES]u8, ok: bool {
+    opt_rand: [32]u8;
+    random_bytes(opt_rand);
+    sig, ok := blincs_sign_with(priv, pub, opt_rand, msg, cache);
+    zero(opt_rand);
+    return sig, ok;
+}
+// blincs_sign_with is blincs_sign with the 32 randomness bytes given, for known-answer tests only.
+blincs_sign_with :: (priv: [BLINCS_PRIVATE_BYTES]u8, pub: []u8, opt_rand: [32]u8, msg: []u8, cache: []u8 = .[]) -> sig: [BLINCS_SIGNATURE_BYTES]u8, ok: bool {
+    sig: [BLINCS_SIGNATURE_BYTES]u8;
+    if pub.count != BLINCS_PUBLIC_BYTES || (cache.count != 0 && cache.count != BLINCS_CACHE_BYTES) return sig, false;
+    ok := fc_blincs_sign(priv.data, pub.data, ifx cache.count then cache.data else null, opt_rand.data, msg.data, xx msg.count, sig.data) == 1;
+    return sig, ok;
+}
+// blincs_verify takes untrusted input: a wrong length is false. About 20 microseconds.
+blincs_verify :: (pub: []u8, msg: []u8, sig: []u8) -> bool {
+    if pub.count != BLINCS_PUBLIC_BYTES || sig.count != BLINCS_SIGNATURE_BYTES return false;
+    return fc_blincs_verify(pub.data, msg.data, xx msg.count, sig.data, xx sig.count) == 1;
+}
+
+// HQC-256 (HQC-5), the code-based key exchange of suite v2 (FEDERATED.md 16.3), from the HQC team's v5.1.0
+// reference in vendor/hqc. NIST has selected HQC but FIPS 207 is unpublished, so this is the team's own
+// specification, not a standard. The private key is a 32-byte seed. A wrong ciphertext doesn't fail: it
+// yields a pseudorandom secret (implicit rejection), as with ML-KEM.
+HQC256_PUBLIC_BYTES :: 7237;
+HQC256_PRIVATE_BYTES :: 32;
+HQC256_CIPHERTEXT_BYTES :: 14421;
+hqc256_generate :: () -> priv: [HQC256_PRIVATE_BYTES]u8, pub: [HQC256_PUBLIC_BYTES]u8 {
+    priv: [HQC256_PRIVATE_BYTES]u8;
+    random_bytes(priv);
+    return priv, hqc256_public(priv);
+}
+hqc256_public :: (priv: [HQC256_PRIVATE_BYTES]u8) -> [HQC256_PUBLIC_BYTES]u8 {
+    pub: [HQC256_PUBLIC_BYTES]u8;
+    fc_hqc256_keygen_seeded(pub.data, priv.data);
+    return pub;
+}
+// hqc256_encap is false when pub has the wrong length.
+hqc256_encap :: (pub: []u8) -> ct: [HQC256_CIPHERTEXT_BYTES]u8, secret: [32]u8, ok: bool {
+    ct: [HQC256_CIPHERTEXT_BYTES]u8;
+    ss: [32]u8;
+    if pub.count != HQC256_PUBLIC_BYTES return ct, ss, false;
+    ok := fc_hqc256_encaps(ss.data, ct.data, pub.data) == 0;
+    return ct, ss, ok;
+}
+hqc256_decap :: (priv: [HQC256_PRIVATE_BYTES]u8, ct: []u8) -> [32]u8, bool {
+    ss: [32]u8;
+    if ct.count != HQC256_CIPHERTEXT_BYTES return ss, false;
+    ok := fc_hqc256_decaps(ss.data, priv.data, ct.data) == 0;
+    return ss, ok;
+}
+// hqc256_encap_with is hqc256_encap with m (32 bytes) and salt (16 bytes) given, for known-answer tests only.
+hqc256_encap_with :: (pub: []u8, m: []u8, salt: []u8) -> ct: [HQC256_CIPHERTEXT_BYTES]u8, secret: [32]u8, ok: bool {
+    ct: [HQC256_CIPHERTEXT_BYTES]u8;
+    ss: [32]u8;
+    if pub.count != HQC256_PUBLIC_BYTES || m.count != 32 || salt.count != 16 return ct, ss, false;
+    ok := fc_hqc256_encaps_seeded(ss.data, ct.data, pub.data, m.data, salt.data) == 0;
+    return ct, ss, ok;
+}
+
 // Ed25519 (RFC 8032): a group member's per-device signing key (E2E 8). priv is BoringSSL's 64 bytes.
 ed25519_generate :: () -> priv: [64]u8, pub: [32]u8 {
     priv: [64]u8;
@@ -240,12 +333,59 @@ mlkem768_decap :: (seed: [64]u8, ct: []u8) -> [32]u8, bool {
     return ss, ok;
 }
 
+MLKEM1024_PUBLIC_BYTES :: 1568;
+MLKEM1024_CIPHERTEXT_BYTES :: 1568;
+// As ML-KEM-768 above; the private key is its 64-byte seed.
+mlkem1024_generate :: () -> seed: [64]u8, pub: [MLKEM1024_PUBLIC_BYTES]u8 {
+    seed: [64]u8;
+    pub: [MLKEM1024_PUBLIC_BYTES]u8;
+    fc_mlkem1024_generate(pub.data, seed.data);
+    return seed, pub;
+}
+// mlkem1024_valid_public is FIPS 203's encapsulation key check (length and every coefficient reduced).
+mlkem1024_valid_public :: (pub: []u8) -> bool {
+    return pub.count == MLKEM1024_PUBLIC_BYTES && fc_mlkem1024_valid_public(pub.data) == 1;
+}
+// mlkem1024_encap is false for a public key that isn't validly encoded.
+mlkem1024_encap :: (pub: []u8) -> ct: [MLKEM1024_CIPHERTEXT_BYTES]u8, secret: [32]u8, ok: bool {
+    ct: [MLKEM1024_CIPHERTEXT_BYTES]u8;
+    ss: [32]u8;
+    if pub.count != MLKEM1024_PUBLIC_BYTES return ct, ss, false;
+    ok := fc_mlkem1024_encap(pub.data, ct.data, ss.data) == 1;
+    return ct, ss, ok;
+}
+mlkem1024_decap :: (seed: [64]u8, ct: []u8) -> [32]u8, bool {
+    ss: [32]u8;
+    if ct.count != MLKEM1024_CIPHERTEXT_BYTES return ss, false;
+    ok := fc_mlkem1024_decap(seed.data, ct.data, ss.data) == 1;
+    return ss, ok;
+}
+
+sha512 :: (data: []u8) -> [64]u8 { out: [64]u8; fc_sha512(data.data, xx data.count, out.data); return out; }
+// hkdf_sha512 is RFC 5869's extract and expand in one call. False when out is longer than 255 * 64 bytes.
+hkdf_sha512 :: (salt: []u8, ikm: []u8, info: []u8, out: []u8) -> bool {
+    return fc_hkdf_sha512(salt.data, xx salt.count, ikm.data, xx ikm.count, info.data, xx info.count, out.data, xx out.count) == 1;
+}
+
 #scope_file
 bssl :: #library,no_dll "../../build/fc_vendor";
 X25519 :: (out: *u8, priv: *u8, pub: *u8) -> s32 #foreign bssl;
 fc_mlkem768_generate :: (pub: *u8, seed: *u8) #foreign bssl;
 fc_mlkem768_encap :: (pub: *u8, ct: *u8, ss: *u8) -> s32 #foreign bssl;
 fc_mlkem768_decap :: (seed: *u8, ct: *u8, ss: *u8) -> s32 #foreign bssl;
+fc_mlkem1024_generate :: (pub: *u8, seed: *u8) #foreign bssl;
+fc_mlkem1024_valid_public :: (pub: *u8) -> s32 #foreign bssl;
+fc_mlkem1024_encap :: (pub: *u8, ct: *u8, ss: *u8) -> s32 #foreign bssl;
+fc_mlkem1024_decap :: (seed: *u8, ct: *u8, ss: *u8) -> s32 #foreign bssl;
+fc_sha512 :: (p: *u8, n: u64, out: *u8) #foreign bssl;
+fc_hkdf_sha512 :: (salt: *u8, slen: u64, ikm: *u8, ilen: u64, info: *u8, infolen: u64, out: *u8, olen: u64) -> s32 #foreign bssl;
+fc_blincs_public :: (seed: *u8, pk: *u8, cache: *u8) -> s32 #foreign bssl;
+fc_blincs_sign :: (seed: *u8, pk: *u8, cache: *u8, opt_rand: *u8, msg: *u8, mlen: u64, sig: *u8) -> s32 #foreign bssl;
+fc_blincs_verify :: (pk: *u8, msg: *u8, mlen: u64, sig: *u8, slen: u64) -> s32 #foreign bssl;
+fc_hqc256_keygen_seeded :: (ek: *u8, seed: *u8) -> s32 #foreign bssl;
+fc_hqc256_encaps :: (ss: *u8, ct: *u8, ek: *u8) -> s32 #foreign bssl;
+fc_hqc256_decaps :: (ss: *u8, dk: *u8, ct: *u8) -> s32 #foreign bssl;
+fc_hqc256_encaps_seeded :: (ss: *u8, ct: *u8, ek: *u8, m: *u8, salt: *u8) -> s32 #foreign bssl;
 fc_blake3 :: (p: *void, n: u64, out: *u8) #foreign bssl;
 fc_blake3_derive :: (ctx: *u8, p: *void, n: u64, out: *u8) #foreign bssl;
 SLHDSA_SHA2_128S_generate_key :: (pub: *u8, priv: *u8) #foreign bssl;
