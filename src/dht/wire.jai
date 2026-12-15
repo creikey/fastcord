@@ -9,6 +9,9 @@
 //     Value:        kind (u8), count and Contacts as in Nodes, has_value (0 or 1), then if 1 a blob
 //     Store:        kind (u8), a blob
 //     Stored:       status (0 stored, 1 refused, 2 stale or full)
+//     Identity:     nothing
+//     Identity_Reply: a chunk blob holding the node's authority update (src/authority update(log, 0)), which the
+//                   QUIC transport checks against the TLS certificate (quic.jai)
 // A blob is a Record (kind 0): root (32) | tag length (u8, 1 to MAX_TAG) | tag (printable ASCII) | seq (u64) |
 // expiry (s64, Unix ms) | value length (u32, 1 to MAX_VALUE) | value; or a chunk (kind 1): length (u32, 1 to
 // MAX_VALUE) | bytes. The parser accepts exactly what encode writes, so parse then encode returns the input.
@@ -21,7 +24,7 @@ MAX_TAG :: 32;
 MAX_VALUE :: 64 * 1024;
 
 Kind :: enum u8 { Record :: 0; Chunk :: 1; }
-Type :: enum u8 { Ping :: 1; Find_Node :: 2; Find_Value :: 3; Store :: 4; Pong :: 0x81; Nodes :: 0x82; Value :: 0x83; Stored :: 0x84; }
+Type :: enum u8 { Ping :: 1; Find_Node :: 2; Find_Value :: 3; Store :: 4; Identity :: 5; Pong :: 0x81; Nodes :: 0x82; Value :: 0x83; Stored :: 0x84; Identity_Reply :: 0x85; }
 
 Addr :: struct {
 	family: u8; // 4 or 6; 0 is no address.
@@ -131,7 +134,7 @@ parse :: (data: []u8) -> Message, bool {
 	r := Reader.{data = data};
 	if get_u8(*r) != WIRE_VERSION return .{}, false;
 	t := get_u8(*r);
-	if t != xx Type.Ping && t != xx Type.Find_Node && t != xx Type.Find_Value && t != xx Type.Store && t != xx Type.Pong && t != xx Type.Nodes && t != xx Type.Value && t != xx Type.Stored return .{}, false;
+	if t != xx Type.Ping && t != xx Type.Find_Node && t != xx Type.Find_Value && t != xx Type.Store && t != xx Type.Identity && t != xx Type.Pong && t != xx Type.Nodes && t != xx Type.Value && t != xx Type.Stored && t != xx Type.Identity_Reply return .{}, false;
 	m.type = xx t;
 	m.from = get_contact(*r);
 	if r.bad return .{}, false;
@@ -160,7 +163,9 @@ parse :: (data: []u8) -> Message, bool {
 	}
 	if m.type == {
 		case .Ping; #through;
+		case .Identity; #through;
 		case .Pong;
+		case .Identity_Reply; m.kind = .Chunk; get_blob(*r, *m);
 		case .Find_Node; m.target = get_32(*r);
 		case .Nodes; get_contacts(*r, *m);
 		case .Find_Value; m.kind = get_kind(*r); m.target = get_32(*r);
@@ -204,7 +209,9 @@ encode :: (m: *Message) -> []u8 {
 	}
 	if m.type == {
 		case .Ping; #through;
+		case .Identity; #through;
 		case .Pong;
+		case .Identity_Reply; m.kind = .Chunk; put_blob(*out, m);
 		case .Find_Node; put_bytes(*out, m.target);
 		case .Nodes; put_contacts(*out, m);
 		case .Find_Value; put_u8(*out, xx m.kind); put_bytes(*out, m.target);

@@ -27,6 +27,11 @@ Its `fc_quic_new` takes the server's 0-RTT transport parameters from the last co
 (`fc_quic_0rtt_tp`): with them a resumed session starts HTTP/3 in 0-RTT, and if the server refuses early data
 the requests go again on 1-RTT. `fc_h3_preview` is for `quic_h3_control_stream` only.
 
+`fc_dht_quic.c` is also ours: the DHT's (`src/dht/quic.jai`) client and server connections, plain QUIC with no
+HTTP/3 and no Chrome shaping, ALPN `fc-dht/1`, one request and one response per connection. Its client records
+the BLAKE3 hash of the server's certificate instead of verifying a chain, because the DHT checks that hash against
+the server's authority log. It uses the standard `ngtcp2_crypto_*` callbacks and `ngtcp2_accept`.
+
 ## Patches
 
 `patches/` holds our changes to the upstream files; `build.jai` applies them to a copy in `build/patched/ngtcp2`

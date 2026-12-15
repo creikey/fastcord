@@ -582,6 +582,8 @@ Connections authenticate the peer's committed identity.
 
 There is no separate certificate hierarchy for infrastructure nodes.
 
+The DHT runs over QUIC, on the vendored ngtcp2 (`src/dht`, ALPN `fc-dht/1`), not on a hand-written UDP protocol. QUIC is stock and already fuzzed. It brings congestion control, loss recovery and anti-amplification limits that a Kademlia node would otherwise reimplement badly. It is also friendly to NAT, since one UDP port carries every peer. A node's TLS certificate is its own self-signed one, and nothing trusts it. The first time a node meets a peer it fetches the peer's authority log and accepts the connection only if the log verifies under the peer's root and its current state names the certificate's hash. That ties the connection to the root without a CA.
+
 ### 9.1 Avoid circular dependencies
 
 A DHT node must not require a successful DHT lookup before establishing its first peer connection.

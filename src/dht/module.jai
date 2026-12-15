@@ -3,8 +3,13 @@
 #import "Math";
 #import "String";
 #import "Hash_Table";
+#import "Thread";
+#import "Atomics";
 crypto :: #import "crypto";
 authority :: #import "authority";
 locks :: #import "locks";
+tls :: #import "tls";
+lib :: #library,no_dll "../../build/fc_vendor";
 #load "wire.jai";
 #load "node.jai";
+#load "quic.jai";

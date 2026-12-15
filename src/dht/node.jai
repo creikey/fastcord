@@ -54,6 +54,9 @@ Node :: struct {
 	item_bytes: int;
 	transport: Transport;
 	clock: () -> s64; // Unix ms; nil is the system clock. The tests drive a virtual one.
+	identity: []u8;   // The node's own authority update(log, 0), which the QUIC transport serves to prove the certificate is its root's. The owner keeps it alive.
+	candidates: [16]Contact;
+	candidate_count: int;
 }
 
 node_id :: (root: [32]u8, nonce: u64) -> [32]u8 {
@@ -299,17 +302,46 @@ fill_closest :: (n: *Node, m: *Message, target: [32]u8, requester: [32]u8) {
 	}
 }
 
+// note remembers a requester as a candidate for the routing table. The contact in a request is only a claim (a
+// peer could name someone else's root and nonce with its own address), so it goes in the table only after
+// maintain has reached it through the transport and it answered as that root.
+note :: (n: *Node, c: Contact) {
+	if !valid_contact(n, c) return;
+	id := node_id(c.root, c.nonce);
+	locks.guard(*n.mu);
+	b := *n.buckets[bucket_of(n, id)];
+	for 0..b.count - 1 if same32(b.peers[it].id, id) return;
+	for 0..n.candidate_count - 1 if same32(n.candidates[it].root, c.root) return;
+	if n.candidate_count < n.candidates.count { n.candidates[n.candidate_count] = c; n.candidate_count += 1; }
+}
+
+// maintain reaches the candidates handle noted. The owner calls it now and then (the QUIC server every second).
+maintain :: (n: *Node) {
+	list: [..]Contact;
+	list.allocator = temp;
+	{
+		locks.guard(*n.mu);
+		for 0..n.candidate_count - 1 array_add(*list, n.candidates[it]);
+		n.candidate_count = 0;
+	}
+	for list ping(n, it);
+}
+
 // handle answers one request: the response bytes in temp, or empty when the request is malformed (the transport
-// then closes the stream). from_addr is where the transport saw the peer; the contact it claims in the message
-// is kept only when it matches in port and family, so a peer can't be listed at somebody else's address.
+// then closes the stream).
 handle :: (n: *Node, request: []u8) -> []u8 {
 	m, ok := parse(request);
 	if !ok return .[];
-	if m.type != .Ping && m.type != .Find_Node && m.type != .Find_Value && m.type != .Store return .[];
-	see(n, m.from);
+	if m.type != .Ping && m.type != .Find_Node && m.type != .Find_Value && m.type != .Store && m.type != .Identity return .[];
+	note(n, m.from);
 	if m.type == {
 		case .Ping;
 			r := reply(n, .Pong);
+			return encode(*r);
+		case .Identity;
+			if !n.identity.count || n.identity.count > MAX_VALUE return .[];
+			r := reply(n, .Identity_Reply);
+			r.chunk = n.identity;
 			return encode(*r);
 		case .Find_Node;
 			r := reply(n, .Nodes);

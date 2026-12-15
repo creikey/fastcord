@@ -65,6 +65,7 @@ make_net :: (s: *Sim, n: int) {
 		j := cast(int) (random_get() % cast(u64) i);
 		array_add(*seeds, .{s.nodes[j].self.root, 0, addr_of(j)});
 		dht.bootstrap(node, seeds);
+		for s.nodes dht.maintain(it);
 		reset_temporary_storage();
 	}
 }
