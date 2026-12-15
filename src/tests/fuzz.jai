@@ -351,15 +351,16 @@ run_prekey_set :: (data: []u8) {
 // Suite v2 handshake packets: a certificate, a Hello and an Init, each as a real one with bytes changed, or as raw
 // bytes. A signed packet verifies only if it is byte for byte the original. One native identity is made once, which
 // costs a few seconds of BLINCS key generation.
-Suite2_Base: struct {
+Suite2_Base :: struct {
 	ready: bool;
 	key: suite2.Keys2;
 	hello, init, cert: []u8;
 	bind: [32]u8;
-	priv: e2e.Prekey_Private;
+	priv: suite2.Prekey_Private;
 }
 suite2_base: Suite2_Base;
-run_suite2_packets :: (data: []u8) {
+// Called by run_one before the hang timer starts: BLINCS key generation takes seconds, past HANG_S.
+suite2_packets_setup :: () {
 	s := *suite2_base;
 	if !s.ready {
 		s.key = suite2.identity_generate();
@@ -383,6 +384,10 @@ run_suite2_packets :: (data: []u8) {
 		s.init = array_copy(e2e.bytes(*init));
 		s.ready = true;
 	}
+}
+
+run_suite2_packets :: (data: []u8) {
+	s := *suite2_base;
 	if !data.count return;
 	rest := array_view(data, 1, data.count - 1);
 	which := data[0] % 6;
@@ -2250,6 +2255,7 @@ run_one :: (target: Target, input: []u8) {
 	// A gateway's writer thread would race the fence, which takes no lock.
 	fence := !MEM_DEBUG && hash_of(input) % FENCE_ONE_IN == 0 && target.name != "serve" && target.name != "ui";
 	hang_limit_s = ifx fence || target.name == "ui" then HANG_FENCE_S else HANG_S;
+	if target.name == "suite2_packets" suite2_packets_setup();
 	memset(cov_map, 0, cov_blocks);
 	atomic_swap(*input_started, now_ms());
 	{
