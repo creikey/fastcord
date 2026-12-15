@@ -1,13 +1,16 @@
 # A second Discord account that is live beside the active one (Settings > Keep Other Accounts Connected):
 # its servers sit on the rail after the active account's, and a click opens one under its own connection
-# (accounts.jai). The fixture's own guilds belong to the active account; the secondary has the dm fixture.
+# (accounts.jai). The fixture's own guilds belong to the active account; the secondary has the rail fixture.
+# Offline there is no Discord client, so once the secondary's server is open the rail draws that account's
+# own home column too; live, the rail's first part stays the active account's.
 wait 5
 accounts dingus_alt
-discord_account robin_two tests/ui/dm.jsonl
+discord_account robin_two tests/ui/rail.jsonl
 wait 10
-expect_not_visible "dingus-battle"
+expect_not_visible "Odin Lang"
 shot build/shots/multi_account_rail.png
-click 36 158
+click 36 206
 settle 3
-expect_visible "dingus-battle"
+expect_visible "Odin Lang"
+expect_visible "general"
 shot build/shots/multi_account_other.png
