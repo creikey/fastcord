@@ -176,7 +176,7 @@ cache_read :: (c: *Client, url: string) -> Cache_Entry, []u8, bool {
 }
 
 cache_write :: (c: *Client, url: string, e: Cache_Entry, body: []u8, write_body: bool) {
-	if !c.cfg.state_dir return;
+	if !c.cfg.state_dir || c.cfg.state_read_only return;
 	make_directory_if_it_does_not_exist(tprint("%/cache", c.cfg.state_dir), recursive = true);
 	if write_body {
 		write_file_atomic(cache_path(c, url, ".body"), body);

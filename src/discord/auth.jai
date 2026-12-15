@@ -595,7 +595,7 @@ auth_set_fingerprint :: (c: *Client, fp: string) {
 	locks.unlock(*a.mu);
 	if !old {
 		analytics_fingerprint_changed(c, fp);
-		if c.cfg.state_dir write_file_atomic(state_path(c, "fingerprint"), cast([]u8) fp);
+		if c.cfg.state_dir && !c.cfg.state_read_only write_file_atomic(state_path(c, "fingerprint"), cast([]u8) fp);
 	} else if old != fp {
 		analytics_external_fingerprint_dropped(c, old, fp);
 	}
@@ -607,7 +607,7 @@ auth_forget_fingerprint :: (c: *Client) {
 	free_str(a.fingerprint, c.allocator);
 	a.fingerprint = "";
 	locks.unlock(*a.mu);
-	if c.cfg.state_dir file_delete(state_path(c, "fingerprint"));
+	if c.cfg.state_dir && !c.cfg.state_read_only file_delete(state_path(c, "fingerprint"));
 }
 
 // LOGOUT after POST /auth/logout settled (.finally): the network action and

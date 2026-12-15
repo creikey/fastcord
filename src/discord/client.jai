@@ -5,6 +5,9 @@ Config :: struct {
 	// Directory for persisted state (installation id, cookies, heartbeat
 	// session, alt-svc cache). "" disables persistence.
 	state_dir: string;
+	// A secondary account's client loads state_dir (the installation, its cookies) and never writes it:
+	// the primary client is the only writer of those files.
+	state_read_only: bool;
 	platform: Platform_Info; // zero value -> DEFAULT_PLATFORM
 	gateway_url: string; // "" -> wss://gateway.discord.gg
 	disable_fast_connect: bool;
@@ -564,7 +567,7 @@ client_load_state :: (c: *Client) {
 	make_directory_if_it_does_not_exist(c.cfg.state_dir, recursive = true);
 	now := now_ms();
 	cookie_jar_load(*c.jar, state_path(c, "cookies.tsv"), now);
-	transport_set_altsvc_path(*c.transport, state_path(c, "altsvc.txt"));
+	if !c.cfg.state_read_only transport_set_altsvc_path(*c.transport, state_path(c, "altsvc.txt")); // It saves as it learns.
 	text, ok := read_entire_file(state_path(c, "etags.tsv"), log_errors = false,, temp);
 	if ok for line: split(text, "\n",, temp) {
 		found, k, v := split_from_left(line, #char "\t");
@@ -606,7 +609,7 @@ client_load_state :: (c: *Client) {
 }
 
 client_save_state :: (c: *Client) {
-	if !c.cfg.state_dir return;
+	if !c.cfg.state_dir || c.cfg.state_read_only return;
 	make_directory_if_it_does_not_exist(c.cfg.state_dir, recursive = true);
 	cookie_jar_save(*c.jar, state_path(c, "cookies.tsv"), now_ms());
 	sb: String_Builder;

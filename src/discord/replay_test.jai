@@ -3493,6 +3493,37 @@ token_isolation :: (t: *T) {
 	array_free(rec.seen);
 }
 
+// A secondary account's client (Config.state_read_only) loads <state> and writes nothing there; the same
+// client without the flag does (the control), so the check can see a write.
+state_single_writer :: (t: *T) {
+	rt :: (data: *void, host: string, req: http.Request) -> http.Response, http.Error {
+		resp := http.make_response(.Http1_1,, context.default_allocator);
+		resp.status = 200;
+		append_string(*resp.body, "{}");
+		return resp, .None;
+	}
+	for read_only: bool.[true, false] {
+		dir := tprint("build/test_state_single_writer_%", read_only);
+		delete_directory(dir);
+		make_directory_if_it_does_not_exist(dir, recursive = true);
+		write_entire_file(tprint("%/identity.tsv", dir), "installation_id\tabc-123\n");
+		c := client_create(.{token = "tok", state_dir = dir, state_read_only = read_only, disable_gateway = true, disable_startup = true, disable_analytics = true, disable_remote_auth = true, round_tripper = .{null, rt}});
+		client_start(c);
+		users_me_refresh(c, 0, .[]);
+		client_poll(c);
+		expect_value(t, c.id.installation_id, "abc-123");
+		client_destroy(c);
+		files: [..]string;
+		files.allocator = temp;
+		for File_Utilities.file_list(dir) array_add(*files, path_filename(it));
+		quick_sort(files, compare_strings);
+		if read_only expect_value(t, join(..files, ","), "identity.tsv");
+		else expect(t, files.count > 1, "the writing client saves its state");
+		data, _ := read_entire_file(tprint("%/identity.tsv", dir),, temp);
+		if read_only expect_value(t, data, "installation_id\tabc-123\n");
+	}
+}
+
 // Log In with email and password on the login page after that logout:
 // POST /auth/login, then the gateway (IDENTIFY without fast connect), READY
 // and the login burst (auth.odin LOGIN_BURST).
