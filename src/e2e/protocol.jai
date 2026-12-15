@@ -285,6 +285,10 @@ Identity2 :: struct {
 // has filled its cache) for the same root. A Keypair rotated in Settings > Keys (k.rotated) no longer makes its
 // root, so the Merkle proofs a suite 1 Hello carries can't hold: it has no usable suite 1 half (has_v1 false),
 // and sends suite 2 Hellos once its k2 is ready.
+// needs_handshake: a session of suite `suite` can't carry our next message, because we have lost our suite 1 half
+// (a rotation in Settings moved us to suite 2) and the session was made with it. Reading it is unaffected.
+needs_handshake :: (me: Identity, suite: s64) -> bool { return suite == 1 && me.v2.present && !me.has_v1; }
+
 identity_of :: (k: keys.Keypair, k2: *suite2.Keys2 = null) -> Identity {
 	id := Identity.{root = k.root, has_v1 = !k.rotated, ik_priv = k.exchange, ik_pub = k.exchange_pub, proof = keys.proof(k, .Exchange),
 		sk_priv = k.signing, sk_pub = k.signing_pub, sk_proof = keys.proof(k, .Signing)};

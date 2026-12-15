@@ -475,6 +475,9 @@ run_request :: (d: *Db, r: *Request) {
 				r.result = .No_Session;
 				return;
 			}
+			// An identity that moved to suite 2 talks over a session of its new keys: the old suite 1 one stays for reading,
+			// and a new handshake (a Hello the peer answers, which upgrades the conversation) comes before the next message.
+			if needs_handshake(r.me, query_int(db, "SELECT suite FROM sessions WHERE id = ?;", cast([]u8) s.id)) { r.result = .No_Session; return; }
 			p: Packet;
 			p.limit = r.conv.limit;
 			pt := pad(body, p.limit - MSG_PREFIX_BYTES - HEADER_BYTES - TAG_BYTES);

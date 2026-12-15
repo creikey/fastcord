@@ -428,6 +428,83 @@ settings_rotation :: (dir: string) {
 	suite2.free_keys2(*k2);
 }
 
+Folder_Files :: struct { data: [..]string; }
+
+// Every file under dir, trash included, as bytes.
+folder_files :: (dir: string) -> Folder_Files {
+	f: Folder_Files;
+	visit_files(dir, true, *f, (info: *File_Visit_Info, f: *Folder_Files) {
+		if info.is_directory return;
+		data, ok := read_entire_file(info.full_name);
+		if ok array_add(*f.data, data);
+	});
+	return f;
+}
+
+// Rotation destroys nothing (16.2): what the user could read stays readable, the old keys stay on disk, and the next
+// message waits for a new handshake that the peer answers.
+rotation_keeps_history :: (dir: string) {
+	tag := tprint("%/history", dir);
+	make_directory_if_it_does_not_exist(tag);
+	kdir := tprint("%/keys", tag);
+	make_directory_if_it_does_not_exist(kdir);
+	exp := e2e.unix_seconds() * 1000 + 30 * 24 * 3600 * 1000;
+	k := keys.generate("H");
+	check(keys.save(kdir, k), "the identity is saved");
+	log, lerr := auth.open_log(kdir, k, e2e.unix_seconds() * 1000);
+	check(lerr == "", "with its log");
+	s := make_client(tag, "s", e2e.identity_of(k), "sam");
+	c := make_client(tag, "c", e2e.identity_of(v1_c), "carol");
+	_, _, ok := connect(*s, *c);
+	check(ok && talk(*s, *c, what = "before"), "a suite 1 session works before the rotation");
+	old := send(*c, *s, "carol before");
+	r1 := ask(*s, .Receive, old.packet, from = *c, peer = *c, at = "\x00dkeep1");
+	check(r1.result == .Ok && r1.out_text == "carol before", "a message is read before");
+	in_flight := send(*c, *s, "carol in flight");
+	mine := send(*s, *c, "sam before");
+	check(mine.result == .Ok, "and one of ours is sent");
+
+	before := folder_files(kdir);
+	check(keys.archive(kdir, k.root) && auth.rotate(*k, *log, .Signing, exp) && auth.rotate(*k, *log, .Exchange, exp), "Settings rotates the keys");
+	check(keys.save(kdir, k) && auth.save_log(kdir, k.root, *log), "and saves them");
+	leaves, lok := auth.genesis_leaves(*log);
+	k2, err := suite2.identity_rotate(k, *leaves);
+	check(lok && err == "" && suite2.identity_save(kdir, k2), "it moves to suite 2 and saves those keys");
+	check(auth.sync_log2(kdir, *log, k, *k2, e2e.unix_seconds() * 1000) == "", "and the log records the move");
+	after := folder_files(kdir);
+	lost := 0;
+	for b: before.data {
+		found := false;
+		for a: after.data if a == b { found = true; break; }
+		// The log is the one file that grows in place: its old bytes are the start of the new file.
+		if !found for a: after.data if a.count > b.count && begins_with(a, b) { found = true; break; }
+		if !found lost += 1;
+	}
+	check(lost == 0, tprint("every file of the keys folder is still there, as it was or as the start of its successor (% gone)", lost));
+
+	s.me = e2e.identity_of(k, *k2);
+	again := ask(*s, .Receive, old.packet, from = *c, peer = *c, at = "\x00dkeep1");
+	check(again.result == .Ok && again.out_text == "carol before", "a stored message is read again from the same delivery");
+	late := receive(*s, in_flight.packet, *c);
+	check(late.result == .Ok && late.out_text == "carol in flight", "one in flight on the old session opens");
+	check(receive(*c, mine.packet, *s).out_text == "sam before", "and the peer opens ours");
+	check(load(*s, *c).suite == 1, "the conversation is still on its suite 1 session");
+	check(send(*s, *c, "too soon").result == .No_Session, "the rotated identity sends nothing on it: a new handshake comes first");
+	check(e2e.needs_handshake(s.me, 1) && !e2e.needs_handshake(s.me, 2), "which the app can ask about");
+
+	h := ask(*s, .Hello, peer = *c);
+	shown := receive(*c, h.packet, *s);
+	init := ask(*c, .Accept, h.packet, peer = *s);
+	check(h.result == .Ok && shown.result == .Hello && shown.suite == 2 && init.result == .Ok, "it starts a new handshake and the peer answers");
+	check(receive(*s, init.packet, *c).result == .Ok && load(*s, *c).suite == 2, "the conversation moves to suite 2");
+	check(talk(*s, *c, what = "after"), "new messages flow both ways");
+	again = ask(*s, .Receive, old.packet, from = *c, peer = *c, at = "\x00dkeep1");
+	check(again.result == .Ok && again.out_text == "carol before", "old messages still read after the new handshake");
+	stop(s.d); stop(c.d);
+	auth.free_log(*log);
+	suite2.free_keys2(*k2);
+}
+
 // An existing suite 1 session upgrades at the next Hello (16.9): old messages still open, new ones are suite 2.
 upgrade :: (dir: string) {
 	tag := tprint("%/upgrade", dir);
