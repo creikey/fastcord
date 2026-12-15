@@ -1196,7 +1196,7 @@ Costs: a signed set is 8,886 B of shares and header plus a 6,656 B signature, 15
 
 ### 16.5 Group messaging
 
-Sender keys stay, after Signal's design. Each chain's signing key becomes a BLINCS-128 key instead of Ed25519, its public key given to members inside the pairwise session as today. Each group message then carries a 6,656 B signature instead of 64 B; see section 20.
+Sender keys stay, after Signal's design. Built as follows (2026-12-16): the chain's Ed25519 key and ID are signed once with BLINCS-128 (6,656 B, over the conversation binding, the chain ID and the key), and that signature rides in the gift inside the pairwise session (content `Sender_Key_Signed`). Messages inside the chain carry the same 64 B Ed25519 signature as before, since BLINCS signing takes 125 to 480 ms and 6,656 B per message was too slow and large. Over a suite v2 session only a signed chain is accepted, over a suite v1 session only a plain one. Limit: a quantum-capable member could forge messages inside a chain; the chain's authenticity and its sender are post-quantum, the per-message signature is not (see section 20 and TODO E2E 9).
 
 Established MLS constructions should still be studied before replacing sender keys with an MLS-like protocol.
 
@@ -1522,9 +1522,11 @@ The following remain unresolved and should not be represented as final choices.
 ### Security and cryptography
 
 - BLINCS key generation time and tree cache size on a phone (the revision is pinned and its signer is hedged; 16.1), and whether to adopt a 144-bit profile if the authors ship one.
-- Group and hosted messages carry a 6,656 B signature each (16.5, Hosting 5). If that proves too heavy, the alternative is a BLINCS-signed chain key with per-recipient MACs through the pairwise sessions, which costs bytes per member instead.
+- Group messages: decided 2026-12-16 as the alternative below. A chain's key is signed once by BLINCS and messages inside the chain stay Ed25519-signed, so a group message grows by nothing (16.5). Hosted messages still carry a per-message signature question (Hosting 5).
+- Decided 2026-12-16, the suite v2 handshake as built (`src/e2e/protocol.jai`, `src/suite2/identity.jai`): a Hello is `[5][1] root[32] cert_len u32 cert signed_set` and an Init is `[5][2] hello_id[32] cert_len u32 cert shares[16021] signature[6656] header[40] ciphertext tag[16]`, where `hello_id` is BLAKE3 of the whole Hello, the root comes first so a server can read a bundle's owner at the offset it reads today, and the signature covers a length-prefixed transcript of the context, the conversation binding, `hello_id`, both roots and BLINCS keys, the signed set and the shares. Bob verifies the signature before decapsulating. The session ID is BLAKE3 of the Init up to the header, and the first 32 B of `SK` are the Double Ratchet's root key. Messages, group chains and bottles stay packet version 4 for both suites; a handshake packet may be up to 65,536 B (`MAX_HANDSHAKE`), user text stays at 1,497 B. A certificate is either native (kind 1: signing key and the recovery and policy leaves, 113 B; the root is their Merkle root under suite v2 hash contexts) or rotated (kind 2: the v1 recovery key, its proof in the v1 root, the new keys and three signatures: SLH-DSA, new signing, new recovery; 21,361 B). The rotated certificate is self-contained, so the authority log doesn't carry BLINCS keys yet (TODO E2E 9).
+- Decided 2026-12-16, anti-downgrade: an identity holding suite v2 keys always posts a v2 Hello or bundle. It answers a v1 Hello only if it still has v1 keys and no suite v2 session with that peer exists. A v1-only identity can't answer a v2 Hello; both cases give `Unsupported`, which the app turns into the DM saying the peer must update. A suite v2 session becomes the newest for its conversation, so it carries the next messages; older v1 sessions stay readable for what is in flight. Single-use sets last 7 days; a bundle's last-resort set is reused up to 6 days and expires after 14.
+- Open: the exact `fc/2` encoding.
 - HQC's FIPS status, and which HQC implementation is constant-time enough to vendor; earlier reference code had timing leaks.
-- Exact wire encoding of 16.3's handshake and 16.6's `fc/2`.
 - Recovery-signature policies.
 - Post-quantum group messaging.
 - Algorithm agility.

@@ -587,7 +587,8 @@ login :: (c: *Conn, session: *tls.Session, req: http.Request) -> bool {
 	proof: [2][32]u8;
 	p, _ := etf.map_get(v.map, "proof");
 	ok := unhex(field("root"), root) && unhex(field("signing_pub"), pub);
-	update, update_ok := base64_decode(field("log"),, temp);
+	update_text, update_ok := base64_decode(field("log"),, temp);
+	update := cast([]u8) update_text;
 	if !update.count {
 		ok = ok && p.kind == .List && p.list.count == 2
 			&& p.list[0].kind == .String && unhex(p.list[0].s, proof[0]) && p.list[1].kind == .String && unhex(p.list[1].s, proof[1]);
