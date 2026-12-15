@@ -18,7 +18,12 @@ check :: (ok: bool, what: string) {
 
 DAY :: 24 * 3600 * 1000;
 
+FIXTURE_DIR :: "tests/data/authority/v1";
+FIXTURE_NOW :: 1_800_000_000_000; // Unix ms: the fixture's clock, so it never expires.
+
 main :: () {
+	args := get_command_line_arguments();
+	if args.count > 1 && args[1] == "make-fixture" { make_fixture(); return; }
 	now := to_milliseconds(current_time_consensus() - APOLLO_TIME_FOR_JAN_1_1970);
 	later := now + 30 * DAY;
 	k := keys.generate("Server");
@@ -130,6 +135,7 @@ main :: () {
 		reset_temporary_storage();
 	}
 
+	old_formats();
 	persistence_and_rotation(now);
 	policy(now);
 	device_certs(now);
@@ -376,4 +382,57 @@ node :: (a: [32]u8, b: [32]u8) -> [32]u8 {
 	memcpy(ab.data, a.data, 32);
 	memcpy(ab.data + 32, b.data, 32);
 	return crypto.blake3_derive(authority.NODE_CONTEXT, ab);
+}
+
+// old_formats: a log, a state root and a device certificate that the format wrote before suite v2 entries
+// existed (make_fixture, run once) still load, follow and verify byte for byte.
+old_formats :: () {
+	read :: (name: string) -> []u8 { d, ok := read_entire_file(tprint("%/%", FIXTURE_DIR, name)); check(ok, tprint("fixture % reads", name)); return cast([]u8) d; }
+	now := cast(s64) FIXTURE_NOW;
+	root: [32]u8;
+	hex := cast(string) read("root.hex");
+	for 0..31 root[it] = xx ((hex_digit(hex[2 * it]) << 4) | hex_digit(hex[2 * it + 1]));
+	update := read("update.bin");
+	f := authority.follow(root);
+	check(authority.accept(*f, update, now) == .Ok && f.current.checkpoint.sequence == 6, "an old log follows");
+	check(keys.root_hex(f.current.checkpoint.state) == cast(string) read("state.hex"), "an old log's state root is unchanged");
+	log, ok := authority.load(root, update);
+	check(ok && log.view.checkpoint.sequence == 6 && cast(string) authority.update(*log, 0) == cast(string) update, "an old log loads and writes the same bytes");
+	signing := read("signing.bin");
+	check(f.current.state.key[0][0] == signing[0] && memcmp(f.current.state.key[0].data, signing.data, 32) == 0, "its signing key is the fixture's");
+	c, r := authority.verify_device_cert(read("device_cert.bin"), root, f.current.state.key[0], now + 3600);
+	check(r == .Ok && c.device_alg == .ED25519, tprint("an old Ed25519 device certificate verifies (%)", r));
+}
+
+hex_digit :: (c: u8) -> u8 { return ifx c >= #char "a" then c - #char "a" + 10 else c - #char "0"; }
+
+// make_fixture writes a suite 1 log and device certificate made by the format as it shipped, once, so
+// old_formats keeps checking that what an earlier build wrote still verifies: never rerun it to change them.
+make_fixture :: () {
+	make_directory_if_it_does_not_exist(FIXTURE_DIR, recursive = true);
+	now := cast(s64) FIXTURE_NOW;
+	later := now + 300 * DAY;
+	k := keys.generate("Fixture");
+	log, ok := authority.create(k, later);
+	authority.add(*log, authority.address_entry(4, "203.0.113.7:4433"));
+	authority.add(*log, authority.address_entry(6, "[2001:db8::7]:4433"));
+	cert: [32]u8;
+	cert[0] = 0xCE;
+	authority.add(*log, authority.certificate_entry(cert));
+	ok &&= authority.sign(*log, k.signing, .Signing, later);
+	ok &&= authority.rotate(*k, *log, .Signing, later);
+	authority.add(*log, authority.address_entry(4, "203.0.113.8:4433"));
+	ok &&= authority.sign(*log, k.signing, .Signing, later);
+	ok &&= authority.rotate(*k, *log, .Exchange, later);
+	_, extra_pub := crypto.slhdsa_generate();
+	ok &&= authority.tighten_policy(*k, *log, 2, .[extra_pub], later);
+	dev, dev_pub := crypto.ed25519_generate();
+	dc := authority.issue_device_cert(k, .ED25519, dev_pub, authority.CAP_ALLOWED, now);
+	ok &&= dc.count > 0;
+	write_entire_file(tprint("%/root.hex", FIXTURE_DIR), keys.root_hex(k.root));
+	write_entire_file(tprint("%/update.bin", FIXTURE_DIR), cast(string) authority.update(*log, 0));
+	write_entire_file(tprint("%/state.hex", FIXTURE_DIR), keys.root_hex(log.view.checkpoint.state));
+	write_entire_file(tprint("%/signing.bin", FIXTURE_DIR), k.signing_pub.data, 32);
+	write_entire_file(tprint("%/device_cert.bin", FIXTURE_DIR), cast(string) dc);
+	print("authority fixture: % (sequence %)\n", ifx ok then "written" else "FAILED", log.view.checkpoint.sequence);
 }
