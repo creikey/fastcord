@@ -1,6 +1,8 @@
 /// Authority logs (FEDERATED.md §6, TODO.md "Federation 1"): an identity's append-only history of its key rotations, addresses and certificate, its current state, and the checkpoints it signs over both.
 #import "Basic";
 #import "String";
+#import "File";
+#import "File_Utilities";
 crypto :: #import "crypto";
 keys :: #import "keys";
 
@@ -13,6 +15,15 @@ keys :: #import "keys";
 //                  checkpoint the recovery key signs (FEDERATED.md §26.4): a stolen everyday key rotates nothing.
 //     Address:     family (4 or 6), then "host:port" (u8 length, printable ASCII); empty removes it.
 //     Certificate: the TLS certificate's hash, 32 bytes; zeros remove it.
+//     Policy:      a policy document: version 1, the threshold m, the key count n, then n recovery public keys
+//                  (32 bytes each). Only in a recovery-signed checkpoint, and only a stricter one (below).
+//
+// The policy leaf is 32 zero bytes (the v1 policy: the one recovery key alone signs rotations) or the hash
+// derive_key(POLICY_CONTEXT, document) of the policy the last Policy entry set. A policy entry must have
+// 2 <= m <= n <= MAX_POLICY_KEYS, name the current recovery key among its keys and have a threshold above the
+// policy in force (the v1 policy counts as 1). Nothing can loosen a policy: no entry lowers m, and a genesis
+// that already carries a hash can't be tightened further, since its document isn't known. Checking m
+// recovery signatures per checkpoint is a later step; the format is what's frozen here.
 //
 // The history is a Merkle Mountain Range: leaf = derive_key(LEAF_CONTEXT, entry), node =
 // derive_key(NODE_CONTEXT, left || right), each peak a perfect tree, and its root
@@ -35,8 +46,11 @@ STATE_LEAF_CONTEXT :: "fastcord 2026-10-30 authority state leaf v1";
 STATE_NODE_CONTEXT :: "fastcord 2026-10-30 authority state node v1";
 CHECKPOINT_CONTEXT :: "fastcord 2026-10-30 authority checkpoint v1";
 SIGNATURE_CONTEXT :: "fastcord 2026-10-30 authority checkpoint signature v1";
+POLICY_CONTEXT :: "fastcord 2026-12-15 authority policy v1";
+DEVICE_CONTEXT :: "fastcord 2026-12-15 device certificate v1";
 
-Kind :: enum u8 { Genesis :: 0; Rotate :: 1; Address :: 2; Certificate :: 3; }
+Kind :: enum u8 { Genesis :: 0; Rotate :: 1; Address :: 2; Certificate :: 3; Policy :: 4; }
+MAX_POLICY_KEYS :: 16;
 Signer :: enum u8 { Signing :: 0; Recovery :: 1; }
 
 MAX_ADDRESS :: 128;
@@ -52,6 +66,7 @@ State :: struct {
 	address: [2][MAX_ADDRESS]u8; // IPv4, IPv6.
 	address_count: [2]u8;
 	certificate: [32]u8;
+	policy_m: u8; // The threshold of the policy in force, from the history: it isn't in the state root.
 }
 
 Checkpoint :: struct {
@@ -274,6 +289,254 @@ free_log :: (log: *Log) {
 	log.* = .{};
 }
 
+// rotate replaces one of k's keys (Signing, Exchange or Recovery) with a new one: a Rotate entry in a
+// checkpoint the old recovery key signs, which k must still hold. On success k holds the new key and is
+// marked rotated; on any failure k and the log are unchanged. Signing takes hundreds of milliseconds.
+rotate :: (k: *keys.Keypair, log: *Log, leaf: keys.Leaf, expiry: s64) -> bool {
+	if !k.has_recovery || leaf == .Policy return false;
+	n := k.*;
+	pub: [32]u8;
+	if leaf == {
+		case .Signing;  n.signing, n.signing_pub = crypto.slhdsa_generate(); pub = n.signing_pub;
+		case .Exchange; n.exchange, n.exchange_pub = crypto.x25519_generate(); pub = n.exchange_pub;
+		case .Recovery; n.recovery, n.recovery_pub = crypto.slhdsa_generate(); pub = n.recovery_pub;
+	}
+	add(log, rotate_entry(leaf, pub));
+	if !sign(log, k.recovery, .Recovery, expiry) {
+		crypto.zero(*n);
+		return false;
+	}
+	n.rotated = true;
+	crypto.zero(*k.signing); crypto.zero(*k.exchange); crypto.zero(*k.recovery);
+	k.* = n;
+	return true;
+}
+
+// policy_entry is the document of a Policy entry: threshold m of the given recovery keys.
+policy_entry :: (m: int, recovery_keys: [][32]u8) -> []u8 {
+	e := NewArray(4 + 32 * recovery_keys.count, u8,, temp);
+	e[0], e[1], e[2] = xx Kind.Policy, 1, xx m;
+	e[3] = xx recovery_keys.count;
+	for recovery_keys memcpy(e.data + 4 + 32 * it_index, it.data, 32);
+	return e;
+}
+
+// tighten_policy moves k to a stricter policy: m of its recovery key and `others`, signed by the recovery key.
+// false, with k and the log unchanged, if the policy isn't stricter than the one in force or k has no
+// recovery key. It doesn't change what signs checkpoints yet (see the format notes at the top).
+tighten_policy :: (k: *keys.Keypair, log: *Log, m: int, others: [][32]u8, expiry: s64) -> bool {
+	if !k.has_recovery || others.count + 1 > MAX_POLICY_KEYS return false;
+	all: [..][32]u8;
+	all.allocator = temp;
+	array_add(*all, k.recovery_pub);
+	for others array_add(*all, it);
+	add(log, policy_entry(m, all));
+	if !sign(log, k.recovery, .Recovery, expiry) return false;
+	k.policy = log.view.state.key[keys.Leaf.Policy];
+	k.rotated = true;
+	return true;
+}
+
+// Persistence. An identity's log lives beside its key file as <dir>/<root>.log and <dir>/copy/<root>.log:
+//     "fclogv1\n", update(log, 0), then BLAKE3 of everything before it.
+// It holds only public data, so it isn't wrapped. The log of an identity that has never rotated can be
+// remade from its keys; one that has rotated can't, so a missing or damaged one is an error, not a repair.
+LOG_MAGIC :: "fclogv1\n";
+DAY_MS :: 24 * 3600 * 1000;
+LOG_LIFETIME :: 400 * DAY_MS;
+LOG_RENEW_WITHIN :: 60 * DAY_MS;
+
+Log_Status :: enum u8 { Ok; Missing; Damaged; }
+
+save_log :: (dir: string, root: [32]u8, log: *Log) -> bool {
+	body := update(log, 0);
+	data := NewArray(8 + body.count + 32, u8,, temp);
+	memcpy(data.data, LOG_MAGIC.data, 8);
+	memcpy(data.data + 8, body.data, body.count);
+	h := crypto.blake3(array_view(data, 0, 8 + body.count));
+	memcpy(data.data + 8 + body.count, h.data, 32);
+	ok := true;
+	for sub: string.["", "/copy"] {
+		d := tprint("%1%2", dir, sub);
+		make_directory_if_it_does_not_exist(d, recursive = true);
+		ok &&= keys.write_durable(tprint("%/%.log", d, keys.root_hex(root)), data);
+	}
+	return ok;
+}
+
+// read_log loads the log from either copy and repairs the other one.
+read_log :: (dir: string, root: [32]u8) -> Log, Log_Status {
+	name := tprint("%.log", keys.root_hex(root));
+	main, copy := tprint("%/%", dir, name), tprint("%/copy/%", dir, name);
+	a, sa := read_log_file(main, root);
+	b, sb := read_log_file(copy, root);
+	if sa == .Missing && sb == .Missing return a, .Missing;
+	if sa == .Ok && sb == .Ok { free_log(*b); return a, .Ok; }
+	if sa != .Ok && sb != .Ok { free_log(*a); free_log(*b); return .{}, .Damaged; }
+	good := ifx sa == .Ok then *a else *b;
+	if sa == .Damaged || sb == .Damaged {
+		bad := ifx sa == .Ok then copy else main;
+		make_directory_if_it_does_not_exist(tprint("%/trash", dir), recursive = true);
+		file_move(bad, tprint("%/trash/%-damaged-%", dir, current_ms(), name));
+	}
+	save_log(dir, root, good);
+	log := good.*;
+	free_log(ifx sa == .Ok then *b else *a);
+	return log, .Ok;
+}
+
+// open_log is an identity's log at startup: loaded and checked against k, renewed when its latest
+// checkpoint nears expiry, or made for an identity that has none and never rotated. "" or why not.
+open_log :: (dir: string, k: keys.Keypair, now_ms: s64) -> Log, string {
+	log, st := read_log(dir, k.root);
+	if st != .Ok {
+		if st == .Damaged {
+			make_directory_if_it_does_not_exist(tprint("%/trash", dir), recursive = true);
+			for sub: string.["", "/copy"] {
+				path := tprint("%1%2/%3.log", dir, sub, keys.root_hex(k.root));
+				if file_exists(path) file_move(path, tprint("%/trash/%-damaged-%.log", dir, current_ms(), sub));
+			}
+		}
+		if k.rotated return .{}, "This identity's authority log is missing or damaged, and it can't be remade after a key rotation.";
+		ok: bool;
+		log, ok = create(k, now_ms + LOG_LIFETIME);
+		if !ok || !save_log(dir, k.root, *log) {
+			free_log(*log);
+			return .{}, "The authority log couldn't be made or saved.";
+		}
+		return log, "";
+	}
+	s := *log.view.state;
+	if memcmp(s.key[keys.Leaf.Signing].data, k.signing_pub.data, 32) || memcmp(s.key[keys.Leaf.Exchange].data, k.exchange_pub.data, 32)
+		|| memcmp(s.key[keys.Leaf.Recovery].data, k.recovery_pub.data, 32) || memcmp(s.key[keys.Leaf.Policy].data, k.policy.data, 32) {
+		free_log(*log);
+		return .{}, "This identity's authority log doesn't match its keys.";
+	}
+	if log.view.checkpoint.expiry < now_ms + LOG_RENEW_WITHIN && sign(*log, k.signing, .Signing, now_ms + LOG_LIFETIME) save_log(dir, k.root, *log);
+	return log, "";
+}
+
+// A device certificate (FEDERATED.md §5 capability rules): the identity's signing key vouches for one device
+// key for a few weeks. It adds a device, and rotates nothing: capabilities are a bit set that never has
+// the add-device, rotate or transfer bits, and every verifier refuses a certificate that does. There are no
+// revoke records, so a lost device dies at its expiry; the issuer renews certificates of devices it still
+// trusts before then. Algorithm IDs say how a key and a signature are made, so a new suite adds an ID
+// without changing this format. The format, frozen:
+//     version 1, root[32], signature algorithm, device key algorithm, device key length (u8), device key,
+//     capabilities (u32 LE), issued (s64 LE ms), expiry (s64 LE ms), then the signature over those bytes
+//     under DEVICE_CONTEXT, as long as the signature algorithm says.
+Alg :: enum u8 {
+	None :: 0;
+	SLH_DSA_SHA2_128S :: 1; // 32-byte public keys, 7856-byte signatures: the identity's signing key today.
+	// 2 is reserved for BLINCS-144 (suite v2).
+	ED25519 :: 3; // A device's own signing key (E2E 8).
+}
+
+CAP_LOGIN :: 1 << 0;         // Log in to servers as the identity.
+CAP_SIGN_MESSAGES :: 1 << 1;
+CAP_READ_DMS :: 1 << 2;      // Hold the identity's E2E sessions.
+CAP_ALLOWED :: CAP_LOGIN | CAP_SIGN_MESSAGES | CAP_READ_DMS;
+CAP_ADD_DEVICES :: 1 << 29;  // Never granted: these three are named so no one assigns them.
+CAP_ROTATE :: 1 << 30;
+CAP_TRANSFER :: 1 << 31;
+
+DEVICE_DEFAULT_LIFETIME :: 28 * DAY_MS;
+DEVICE_MAX_LIFETIME :: 56 * DAY_MS;
+DEVICE_RENEW_WITHIN :: 10 * DAY_MS;
+DEVICE_SKEW :: 5 * 60 * 1000;
+MAX_DEVICE_KEY :: 64;
+
+Device_Cert :: struct {
+	root: [32]u8;
+	signature_alg: Alg;
+	device_alg: Alg;
+	device_key: [MAX_DEVICE_KEY]u8;
+	device_key_count: int;
+	capabilities: u32;
+	issued: s64;
+	expiry: s64;
+}
+
+Cert_Result :: enum u8 { Ok; Malformed; Unknown_Algorithm; Forbidden; Too_Long; Wrong_Identity; Not_Yet; Expired; Bad_Signature; }
+
+signature_bytes :: (alg: Alg) -> int {
+	if alg == .SLH_DSA_SHA2_128S return crypto.SLHDSA_SIGNATURE_BYTES;
+	return 0;
+}
+
+// issue_device_cert signs a certificate in context.allocator with k's signing key, which takes hundreds of
+// milliseconds. Empty if the capabilities aren't all allowed, the lifetime is out of range, or the key
+// doesn't fit.
+issue_device_cert :: (k: keys.Keypair, device_alg: Alg, device_key: []u8, capabilities: u32, now_ms: s64, lifetime_ms := DEVICE_DEFAULT_LIFETIME) -> []u8 {
+	if capabilities & ~cast(u32) CAP_ALLOWED || !capabilities || lifetime_ms <= 0 || lifetime_ms > DEVICE_MAX_LIFETIME return .[];
+	if (device_alg != .SLH_DSA_SHA2_128S && device_alg != .ED25519) || device_key.count == 0 || device_key.count > MAX_DEVICE_KEY return .[];
+	n := device_key.count;
+	body_n := 36 + n + 4 + 8 + 8;
+	out := NewArray(body_n + crypto.SLHDSA_SIGNATURE_BYTES, u8, false);
+	out[0] = 1;
+	memcpy(out.data + 1, k.root.data, 32);
+	out[33], out[34], out[35] = xx Alg.SLH_DSA_SHA2_128S, xx device_alg, xx n;
+	memcpy(out.data + 36, device_key.data, n);
+	issued, expiry := now_ms, now_ms + lifetime_ms;
+	memcpy(out.data + 36 + n, *capabilities, 4);
+	memcpy(out.data + 40 + n, *issued, 8);
+	memcpy(out.data + 48 + n, *expiry, 8);
+	sig := crypto.slhdsa_sign(k.signing, DEVICE_CONTEXT, array_view(out, 0, body_n),, temp);
+	if sig.count != crypto.SLHDSA_SIGNATURE_BYTES {
+		array_free(out);
+		return .[];
+	}
+	memcpy(out.data + body_n, sig.data, sig.count);
+	return out;
+}
+
+// parse_device_cert reads a certificate without checking its signature; body is the signed prefix.
+parse_device_cert :: (data: []u8) -> Device_Cert, []u8, []u8, Cert_Result {
+	c: Device_Cert;
+	if data.count < 1 + 32 + 3 || data[0] != 1 return c, .[], .[], .Malformed;
+	memcpy(c.root.data, data.data + 1, 32);
+	c.signature_alg, c.device_alg = xx data[33], xx data[34];
+	n := cast(int) data[35];
+	if n == 0 || n > MAX_DEVICE_KEY return c, .[], .[], .Malformed;
+	body_n := 36 + n + 4 + 8 + 8;
+	if data.count < body_n return c, .[], .[], .Malformed;
+	if c.signature_alg != .SLH_DSA_SHA2_128S || c.device_alg != .SLH_DSA_SHA2_128S && c.device_alg != .ED25519 return c, .[], .[], .Unknown_Algorithm;
+	if data.count != body_n + signature_bytes(c.signature_alg) return c, .[], .[], .Malformed;
+	memcpy(c.device_key.data, data.data + 36, n);
+	c.device_key_count = n;
+	memcpy(*c.capabilities, data.data + 36 + n, 4);
+	memcpy(*c.issued, data.data + 40 + n, 8);
+	memcpy(*c.expiry, data.data + 48 + n, 8);
+	return c, array_view(data, 0, body_n), array_view(data, body_n, data.count - body_n), .Ok;
+}
+
+// verify_device_cert checks a certificate against the signing key the identity's state holds (the log's
+// View.state.key for Signing) at now_ms.
+verify_device_cert :: (data: []u8, root: [32]u8, signing_pub: [32]u8, now_ms: s64) -> Device_Cert, Cert_Result {
+	c, body, sig, r := parse_device_cert(data);
+	if r != .Ok return c, r;
+	if !same32(c.root, root) return c, .Wrong_Identity;
+	if c.capabilities & ~cast(u32) CAP_ALLOWED || !c.capabilities return c, .Forbidden;
+	if c.expiry <= c.issued || c.expiry - c.issued > DEVICE_MAX_LIFETIME return c, .Too_Long;
+	if !crypto.slhdsa_verify(signing_pub, DEVICE_CONTEXT, body, sig) return c, .Bad_Signature;
+	if c.issued > now_ms + DEVICE_SKEW return c, .Not_Yet;
+	if c.expiry <= now_ms return c, .Expired;
+	return c, .Ok;
+}
+
+device_cert_needs_renewal :: (c: Device_Cert, now_ms: s64) -> bool {
+	return c.expiry - now_ms < DEVICE_RENEW_WITHIN;
+}
+
+// renew_device_cert re-issues a certificate that is near expiry, for the same device and capabilities (never
+// more), and returns the old bytes unchanged when it isn't due. Empty if the old one isn't valid.
+renew_device_cert :: (k: keys.Keypair, cert: []u8, now_ms: s64) -> []u8 {
+	c, r := verify_device_cert(cert, k.root, k.signing_pub, now_ms);
+	if r != .Ok return .[];
+	if !device_cert_needs_renewal(c, now_ms) return cert;
+	return issue_device_cert(k, c.device_alg, array_view(c.device_key, 0, c.device_key_count), c.capabilities, now_ms);
+}
+
 // update is what a follower holding sequence `after` (0: nothing) lacks: every later checkpoint, each with
 // its entries, in temp. The format: a u16 count, then each signed checkpoint, a u16 entry count and each
 // entry (u16 length). load reads update(log, 0) back.
@@ -369,6 +632,8 @@ step :: (n: *View, entries: [][]u8, signer: Signer, first: bool) -> bool {
 			case .Genesis;
 				if !first || it_index != 0 return false;
 				for 0..3 memcpy(n.state.key[it].data, e.data + 1 + 32 * it, 32);
+				none: [32]u8;
+				n.state.policy_m = ifx same32(n.state.key[keys.Leaf.Policy], none) then cast(u8) 1 else cast(u8) 255;
 			case .Rotate;
 				if e.count != 34 || e[1] > xx keys.Leaf.Recovery || signer != .Recovery || first return false;
 				memcpy(n.state.key[e[1]].data, e.data + 2, 32);
@@ -381,6 +646,15 @@ step :: (n: *View, entries: [][]u8, signer: Signer, first: bool) -> bool {
 			case .Certificate;
 				if e.count != 33 return false;
 				memcpy(n.state.certificate.data, e.data + 1, 32);
+			case .Policy;
+				if first || signer != .Recovery || e.count < 4 || e[1] != 1 return false;
+				m, count := cast(int) e[2], cast(int) e[3];
+				if count > MAX_POLICY_KEYS || e.count != 4 + 32 * count || m < 2 || m > count || m <= cast(int) n.state.policy_m return false;
+				mine := false;
+				for 0..count - 1 if memcmp(e.data + 4 + 32 * it, n.state.key[keys.Leaf.Recovery].data, 32) == 0 mine = true;
+				if !mine return false;
+				n.state.key[keys.Leaf.Policy] = crypto.blake3_derive(POLICY_CONTEXT, array_view(e, 1, e.count - 1));
+				n.state.policy_m = xx m;
 			case;
 				return false;
 		}
@@ -510,6 +784,20 @@ node :: (ctx: string, a: [32]u8, b: [32]u8) -> [32]u8 {
 }
 
 same32 :: (a: [32]u8, b: [32]u8) -> bool { return memcmp(a.data, b.data, 32) == 0; }
+
+current_ms :: () -> s64 { return to_milliseconds(current_time_consensus() - APOLLO_TIME_FOR_JAN_1_1970); }
+
+read_log_file :: (path: string, root: [32]u8) -> Log, Log_Status {
+	if !file_exists(path) return .{}, .Missing;
+	data, ok := read_entire_file(path, log_errors = false);
+	defer free(data);
+	b := cast([]u8) data;
+	if !ok || b.count < 8 + 32 || to_string(b.data, 8) != LOG_MAGIC return .{}, .Damaged;
+	h := crypto.blake3(array_view(b, 0, b.count - 32));
+	if memcmp(h.data, b.data + b.count - 32, 32) return .{}, .Damaged;
+	log, lok := load(root, array_view(b, 8, b.count - 40));
+	return log, ifx lok then Log_Status.Ok else .Damaged;
+}
 
 popcount :: (x: u64) -> int {
 	n := 0;

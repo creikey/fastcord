@@ -1,6 +1,8 @@
 // Authority log check (Federation 1): jai build.jai - run src/tests/authority.jai, then build/authority.exe.
 #import "Basic";
 #import "Random";
+#import "File";
+#import "File_Utilities";
 authority :: #import "authority";
 crypto :: #import "crypto";
 keys :: #import "keys";
@@ -128,11 +130,182 @@ main :: () {
 		reset_temporary_storage();
 	}
 
+	persistence_and_rotation(now);
+	policy(now);
+	device_certs(now);
+
 	if failed { print("authority: % failed\n", failed); exit(1); }
 	print("authority: ok\n");
 }
 
 same :: (a: [32]u8, b: [32]u8) -> bool { return memcmp(a.data, b.data, 32) == 0; }
+
+// An identity's log kept beside its key file survives a restart; Rotate through the Keypair changes the
+// keys and the log together, and only with the recovery key.
+persistence_and_rotation :: (now: s64) {
+	later := now + 30 * DAY;
+	dir := "build/authority_test";
+	delete_directory(dir);
+	k := keys.generate("Rot");
+	check(keys.save(dir, k), "key saved");
+	log, err := authority.open_log(dir, k, now);
+	check(!err && log.view.checkpoint.sequence == 1, tprint("first open makes the log (%)", err));
+	first_hash := log.view.hash;
+	authority.free_log(*log);
+	log, err = authority.open_log(dir, k, now);
+	check(!err && log.view.checkpoint.sequence == 1 && same(log.view.hash, first_hash), "a restart loads the same log, not a new one");
+	f := authority.follow(k.root);
+	check(authority.accept(*f, authority.update(*log, 0), now) == .Ok, "a follower takes the stored log");
+
+	// One damaged copy is repaired from the other.
+	log_path := tprint("%/%.log", dir, keys.root_hex(k.root));
+	write_entire_file(log_path, "garbage");
+	authority.free_log(*log);
+	log, err = authority.open_log(dir, k, now);
+	check(!err && same(log.view.hash, first_hash), "a damaged main log is read from the copy");
+	data, rok := read_entire_file(log_path);
+	check(rok && data.count > 100, "and rewritten");
+
+	// A log that expires soon is renewed with a new checkpoint.
+	soon, _ := authority.open_log(dir, k, now + 380 * DAY);
+	check(soon.view.checkpoint.sequence == 2 && soon.view.checkpoint.signer == .Signing && soon.view.checkpoint.size == 1, "a log near expiry is renewed");
+	authority.free_log(*soon);
+	authority.free_log(*log);
+	log, err = authority.open_log(dir, k, now);
+
+	before := k;
+	check(authority.rotate(*k, *log, .Signing, later), "the signing key rotates");
+	check(k.rotated && !same(k.signing_pub, before.signing_pub) && same(k.recovery_pub, before.recovery_pub) && same(k.root, before.root), "new signing key, same root");
+	check(log.view.checkpoint.sequence == 3 && log.view.checkpoint.signer == .Recovery && same(log.view.state.key[0], k.signing_pub), "recorded in a recovery-signed checkpoint");
+	check(authority.rotate(*k, *log, .Exchange, later), "the exchange key rotates");
+	check(authority.rotate(*k, *log, .Recovery, later) && !same(k.recovery_pub, before.recovery_pub), "the recovery key rotates");
+	check(keys.save(dir, k) && authority.save_log(dir, k.root, *log), "saved");
+	authority.free_log(*log);
+
+	// A restart: the key file reads back (it no longer makes the root by itself) and the log matches it.
+	list := keys.load(dir);
+	check(list.count == 1 && list[0].rotated && same(list[0].signing_pub, k.signing_pub), "a rotated key loads");
+	log, err = authority.open_log(dir, list[0], now);
+	check(!err && log.view.checkpoint.sequence >= 5, tprint("the rotated log loads (%)", err));
+	f = authority.follow(k.root);
+	check(authority.accept(*f, authority.update(*log, 0), now) == .Ok && same(f.current.state.key[2], k.recovery_pub), "a follower sees the rotations");
+	_, err = authority.open_log(dir, before, now);
+	check(err != "", "a log that doesn't match the keys is refused");
+
+	// Without the recovery key nothing rotates; the log stays as it was.
+	nr := list[0];
+	nr.has_recovery = false;
+	seq := log.view.checkpoint.sequence;
+	check(!authority.rotate(*nr, *log, .Signing, later) && log.view.checkpoint.sequence == seq, "no recovery key, no rotation");
+	check(!authority.rotate(*k, *log, .Policy, later), "the policy leaf isn't rotated that way");
+	authority.free_log(*log);
+
+	// A rotated identity's missing or damaged log is an error, never made again; an unrotated one is remade.
+	write_entire_file(log_path, "garbage");
+	write_entire_file(tprint("%/copy/%.log", dir, keys.root_hex(k.root)), "garbage");
+	_, err = authority.open_log(dir, list[0], now);
+	check(err != "", "a rotated identity's damaged log is an error");
+	plain := keys.generate("Plain");
+	remade, err2 := authority.open_log(dir, plain, now);
+	check(!err2 && remade.view.checkpoint.sequence == 1, "an unrotated identity's missing log is made");
+}
+
+// The policy leaf: zero is v1; the recovery key can only move to a stricter policy.
+policy :: (now: s64) {
+	later := now + 30 * DAY;
+	k := keys.generate("Pol");
+	log, ok := authority.create(k, later);
+	_, a := crypto.slhdsa_generate();
+	_, b := crypto.slhdsa_generate();
+	none: [32]u8;
+	check(same(log.view.state.key[3], none) && log.view.state.policy_m == 1, "genesis holds the v1 policy");
+	check(authority.tighten_policy(*k, *log, 2, .[a, b], later) && !same(k.policy, none) && log.view.state.policy_m == 2, "2-of-3 is stricter than v1");
+	seq := log.view.checkpoint.sequence;
+	check(!authority.tighten_policy(*k, *log, 2, .[a, b], later) && log.view.checkpoint.sequence == seq, "the same policy again isn't stricter");
+	check(!authority.tighten_policy(*k, *log, 1, .[a, b], later), "a lower threshold is refused");
+	check(!authority.tighten_policy(*k, *log, 4, .[a, b], later), "more required than keys is refused");
+	check(authority.tighten_policy(*k, *log, 3, .[a, b], later) && log.view.state.policy_m == 3, "3-of-3 is stricter again");
+	f := authority.follow(k.root);
+	check(authority.accept(*f, authority.update(*log, 0), now) == .Ok && same(f.current.state.key[3], k.policy), "a follower takes the policy");
+
+	// The everyday key can't set one, and a policy must keep the current recovery key in it.
+	k2 := keys.generate("Pol2");
+	l2, _ := authority.create(k2, later);
+	authority.add(*l2, authority.policy_entry(2, .[k2.recovery_pub, a]));
+	check(!authority.sign(*l2, k2.signing, .Signing, later) && l2.entries.count == 1, "the everyday key can't tighten the policy");
+	authority.add(*l2, authority.policy_entry(2, .[a, b]));
+	check(!authority.sign(*l2, k2.recovery, .Recovery, later), "a policy without the recovery key is refused");
+	authority.add(*l2, authority.policy_entry(2, .[k2.recovery_pub, a]));
+	check(authority.sign(*l2, k2.recovery, .Recovery, later) && l2.view.state.policy_m == 2, "the recovery key tightens it");
+
+	// A genesis that already carries a policy hash can't be tightened: its document isn't known.
+	k3 := keys.generate("Pol3");
+	k3.policy[0] = 0x42;
+	k3.root = keys.root_of(keys.leaves(k3));
+	l3, ok3 := authority.create(k3, later);
+	check(ok3 && l3.view.state.policy_m == 255 && !authority.tighten_policy(*k3, *l3, 2, .[a, b], later), "an opaque genesis policy stays as it is");
+}
+
+device_certs :: (now: s64) {
+	k := keys.generate("Dev");
+	dev_priv, dev_pub := crypto.slhdsa_generate();
+	caps: u32 = authority.CAP_LOGIN | authority.CAP_SIGN_MESSAGES;
+	cert := authority.issue_device_cert(k, .SLH_DSA_SHA2_128S, dev_pub, caps, now);
+	c, r := authority.verify_device_cert(cert, k.root, k.signing_pub, now);
+	check(r == .Ok && c.capabilities == caps && c.expiry == now + authority.DEVICE_DEFAULT_LIFETIME && memcmp(c.device_key.data, dev_pub.data, 32) == 0, tprint("a certificate verifies (%)", r));
+	_, r = authority.verify_device_cert(cert, k.root, k.signing_pub, now + 29 * DAY);
+	check(r == .Expired, "it expires");
+	_, r = authority.verify_device_cert(cert, k.root, k.signing_pub, now - 3600 * 1000);
+	check(r == .Not_Yet, "not before it is issued");
+	_, r = authority.verify_device_cert(cert, keys.generate("X").root, k.signing_pub, now);
+	check(r == .Wrong_Identity, "another identity's root is refused");
+	_, r = authority.verify_device_cert(cert, k.root, keys.generate("X").signing_pub, now);
+	check(r == .Bad_Signature, "another signing key is refused");
+
+	for forbidden: int.[authority.CAP_ADD_DEVICES, authority.CAP_ROTATE, authority.CAP_TRANSFER, 0, 1 << 3, authority.CAP_LOGIN | authority.CAP_ROTATE] {
+		check(authority.issue_device_cert(k, .SLH_DSA_SHA2_128S, dev_pub, cast(u32) forbidden, now).count == 0, tprint("capabilities % aren't issued", forbidden));
+	}
+	check(authority.issue_device_cert(k, .SLH_DSA_SHA2_128S, dev_pub, caps, now, authority.DEVICE_MAX_LIFETIME + 1).count == 0, "no more than 56 days");
+	check(authority.issue_device_cert(k, .None, dev_pub, caps, now).count == 0, "an unknown algorithm isn't issued");
+
+	// A certificate someone edited to carry a forbidden capability, or another algorithm, is refused.
+	t := array_copy(cert,, temp);
+	t[36 + 32 + 3] |= 0x20; // The top byte of the capabilities holds bit 29.
+	_, r = authority.verify_device_cert(t, k.root, k.signing_pub, now);
+	check(r == .Forbidden, tprint("an added forbidden capability (%)", r));
+	t = array_copy(cert,, temp);
+	t[33] = 2;
+	_, r = authority.verify_device_cert(t, k.root, k.signing_pub, now);
+	check(r == .Unknown_Algorithm, "an algorithm this client doesn't know");
+	random_seed(11);
+	for 1..40 {
+		t = array_copy(cert,, temp);
+		t[random_get() % cast(u64) t.count] ^= cast(u8) (1 + random_get() % 255);
+		_, r = authority.verify_device_cert(t, k.root, k.signing_pub, now);
+		check(r != .Ok, "a flipped byte is refused");
+	}
+	for n: int.[0, 1, 35, 36, 100, cert.count - 1] {
+		_, r = authority.verify_device_cert(array_view(cert, 0, n), k.root, k.signing_pub, now);
+		check(r != .Ok, tprint("a truncated certificate is refused (%)", n));
+	}
+
+	// Renewal: not before it is due, then the same device and capabilities for a new term.
+	check(authority.renew_device_cert(k, cert, now + 10 * DAY).data == cert.data, "not due yet: unchanged");
+	late := now + 20 * DAY;
+	renewed := authority.renew_device_cert(k, cert, late);
+	c2, r2 := authority.verify_device_cert(renewed, k.root, k.signing_pub, late);
+	check(r2 == .Ok && c2.expiry == late + authority.DEVICE_DEFAULT_LIFETIME && c2.capabilities == caps && memcmp(c2.device_key.data, dev_pub.data, 32) == 0, "renewed for the same device and capabilities");
+	check(authority.renew_device_cert(k, cert, now + 30 * DAY).count == 0, "an expired certificate isn't renewed");
+
+	// A rotated signing key: certificates the old one signed no longer verify, and are reissued by the owner.
+	log, _ := authority.create(k, now + 30 * DAY);
+	old_pub := k.signing_pub;
+	check(authority.rotate(*k, *log, .Signing, now + 30 * DAY), "rotated");
+	_, r = authority.verify_device_cert(cert, k.root, k.signing_pub, now);
+	check(r == .Bad_Signature, "the old signing key's certificate is dead after a rotation");
+	_, r = authority.verify_device_cert(cert, k.root, old_pub, now);
+	check(r == .Ok, "but verifies against the key it was signed under");
+}
 
 // copy_update is update(log, after) cut to `count` checkpoints.
 copy_update :: (log: authority.Log, after: u64, count: int) -> []u8 {
