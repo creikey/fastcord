@@ -232,6 +232,56 @@ blincs_verify :: (pub: []u8, msg: []u8, sig: []u8) -> bool {
     return fc_blincs_verify(pub.data, msg.data, xx msg.count, sig.data, xx sig.count) == 1;
 }
 
+// LMS (RFC 8554, LMS_SHA256_M32_H10 with LMOTS_SHA256_N32_W8), the signature of a group chain's messages (FEDERATED.md
+// 16.5), from Cisco's hash-sigs in vendor/hash-sigs. A key signs at most LMS_LEAVES messages and must never sign
+// two under one leaf, so a chain's key lives in a state file that holds the leaf counter on disk before each
+// signature exists: lms_sign returns false, and no signature, when that write fails. A restart resumes at the
+// last reservation (up to 15 leaves skipped).
+LMS_PUBLIC_BYTES :: 56;
+LMS_SIGNATURE_BYTES :: 1452;
+LMS_LEAVES :: 1024;
+Lms_Error :: enum s32 { Ok :: 0; Missing :: 1; Unreadable :: 2; Other_Install :: 3; Other_Chain :: 4; Used_Up :: 5; }
+Lms :: struct { handle: *void; }
+// lms_generate makes a chain's key and its state file at path, which holds install (this installation's random ID) and
+// chain. Takes seconds: never on the UI thread. install and chain are what lms_open must be given again.
+lms_generate :: (path: string, install: [32]u8, chain: [16]u8) -> Lms, pub: [LMS_PUBLIC_BYTES]u8, ok: bool {
+    pub: [LMS_PUBLIC_BYTES]u8;
+    h := fc_lms_generate(temp_c_string(path), install.data, chain.data, pub.data);
+    return .{h}, pub, h != null;
+}
+// lms_open resumes a chain from its state file; it never resets one it can't use.
+lms_open :: (path: string, install: [32]u8, chain: [16]u8) -> Lms, Lms_Error {
+    err: s32;
+    h := fc_lms_open(temp_c_string(path), install.data, chain.data, *err);
+    return .{h}, xx err;
+}
+lms_close :: (l: *Lms) { fc_lms_close(l.handle); l.handle = null; }
+// lms_next is the leaf the next signature will use.
+lms_next :: (l: Lms) -> int { return xx fc_lms_next(l.handle); }
+lms_sign :: (l: Lms, msg: []u8) -> sig: [LMS_SIGNATURE_BYTES]u8, ok: bool {
+    sig: [LMS_SIGNATURE_BYTES]u8;
+    ok := fc_lms_sign(l.handle, msg.data, xx msg.count, sig.data) == 1;
+    return sig, ok;
+}
+// lms_verify takes untrusted input: any other length or parameter set is false.
+lms_verify :: (pub: []u8, msg: []u8, sig: []u8) -> bool {
+    if pub.count != LMS_PUBLIC_BYTES || sig.count != LMS_SIGNATURE_BYTES return false;
+    return fc_lms_verify(pub.data, msg.data, xx msg.count, sig.data, xx sig.count) == 1;
+}
+// lms_leaf is the leaf a signature says it used (its first four bytes), for a receiver's reuse check.
+lms_leaf :: (sig: []u8) -> int {
+    if sig.count != LMS_SIGNATURE_BYTES return -1;
+    return ((cast(int) sig[0]) << 24) | ((cast(int) sig[1]) << 16) | ((cast(int) sig[2]) << 8) | cast(int) sig[3];
+}
+// hss_verify is hash-sigs's own verifier, for RFC 8554's test vectors (HSS-framed keys and signatures).
+hss_verify :: (pub: []u8, msg: []u8, sig: []u8) -> bool {
+    return fc_hss_verify(pub.data, msg.data, xx msg.count, sig.data, xx sig.count) == 1;
+}
+// For the crash tests: the n-th step of the next state writes fails, as if the machine died there (0 is off). The
+// step count of what has run since is lms_steps.
+lms_set_fault :: (fail_at: int) { fc_lms_set_fault(xx fail_at); }
+lms_steps :: () -> int { return xx fc_lms_steps(); }
+
 // HQC-256 (HQC-5), the code-based key exchange of suite v2 (FEDERATED.md 16.3), from the HQC team's v5.1.0
 // reference in vendor/hqc. NIST has selected HQC but FIPS 207 is unpublished, so this is the team's own
 // specification, not a standard. The private key is a 32-byte seed. A wrong ciphertext doesn't fail: it
@@ -382,7 +432,16 @@ fc_hkdf_sha512 :: (salt: *u8, slen: u64, ikm: *u8, ilen: u64, info: *u8, infolen
 fc_blincs_public :: (seed: *u8, pk: *u8, cache: *u8) -> s32 #foreign bssl;
 fc_blincs_sign :: (seed: *u8, pk: *u8, cache: *u8, opt_rand: *u8, msg: *u8, mlen: u64, sig: *u8) -> s32 #foreign bssl;
 fc_blincs_verify :: (pk: *u8, msg: *u8, mlen: u64, sig: *u8, slen: u64) -> s32 #foreign bssl;
-fc_hqc256_keygen_seeded :: (ek: *u8, seed: *u8) -> s32 #foreign bssl;
+fc_lms_generate :: (path: *u8, install: *u8, chain: *u8, pub: *u8) -> *void #foreign bssl;
+fc_lms_open :: (path: *u8, install: *u8, chain: *u8, err: *s32) -> *void #foreign bssl;
+fc_lms_close :: (h: *void) #foreign bssl;
+fc_lms_next :: (h: *void) -> u32 #foreign bssl;
+fc_lms_sign :: (h: *void, msg: *u8, n: u64, sig: *u8) -> s32 #foreign bssl;
+fc_lms_verify :: (pub: *u8, msg: *u8, n: u64, sig: *u8, slen: u64) -> s32 #foreign bssl;
+fc_hss_verify :: (pub: *u8, msg: *u8, n: u64, sig: *u8, slen: u64) -> s32 #foreign bssl;
+fc_lms_set_fault :: (fail_at: s32) #foreign bssl;
+fc_lms_steps :: () -> s32 #foreign bssl;
+fc_hqc256_keygen_seeded ::(ek: *u8, seed: *u8) -> s32 #foreign bssl;
 fc_hqc256_encaps :: (ss: *u8, ct: *u8, ek: *u8) -> s32 #foreign bssl;
 fc_hqc256_decaps :: (ss: *u8, dk: *u8, ct: *u8) -> s32 #foreign bssl;
 fc_hqc256_encaps_seeded :: (ss: *u8, ct: *u8, ek: *u8, m: *u8, salt: *u8) -> s32 #foreign bssl;
