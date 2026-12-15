@@ -387,6 +387,12 @@ upgrade :: (dir: string) {
 	check(talk(*c1, *e1, what = "old"), "and works");
 	l := load(*c1, *e1);
 	check(l.suite == 1, "it is suite 1");
+	verify := e2e.request(.Set_Verified, .{CARRIER, CONV, c1.party, e1.party, limit});
+	verify.peer_root, verify.verified = v1_e.root, true;
+	e2e.submit(c1.d, verify);
+	wait(verify);
+	lv := load(*c1, *e1);
+	check(lv.verified && !lv.key_rotated && !lv.key_changed, "the peer is verified before it rotates");
 	in_flight := send(*e1, *c1, "sent on the old session, not yet delivered");
 	old_hello := ask(*e1, .Hello, peer = *c1, id = "conv\x00other");
 
@@ -401,6 +407,18 @@ upgrade :: (dir: string) {
 	check(init.result == .Ok, "answering it");
 	check(receive(*e2, init.packet, *c2).result == .Ok, "the Init opens");
 	check(load(*c2, *e2).suite == 2, "the conversation is now suite 2");
+	// The peer rotated under its own root: "keys rotated", not the root-changed warning, and still verified.
+	check(seen.key_rotated && !seen.key_changed, "its Hello says the peer's keys rotated, not that its root changed");
+	lr := load(*c2, *e2);
+	check(lr.key_rotated && !lr.key_changed && lr.verified && same(lr.peer_root, v1_e.root), "the conversation shows rotated keys, still verified");
+	check(load(*e2, *c2).key_rotated, "and so does the other side, whose peer rotated too");
+	dismiss := e2e.request(.Set_Verified, .{CARRIER, CONV, c2.party, e2.party, limit});
+	dismiss.peer_root, dismiss.verified = lr.peer_root, lr.verified;
+	e2e.submit(c2.d, dismiss);
+	wait(dismiss);
+	lr = load(*c2, *e2);
+	check(!lr.key_rotated && lr.verified, "dismissing the notice keeps the verification");
+	check(talk(*c2, *e2, what = "rotated"), "and the session works");
 	check(talk(*c2, *e2, what = "new"), "new messages work");
 	nm := send(*c2, *e2, "after");
 	check(nm.packet[0] == e2e.VERSION, "a message keeps version 4 framing whichever suite made its session");

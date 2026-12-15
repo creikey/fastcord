@@ -21,6 +21,7 @@ Shown :: struct {
 	accepted: bool;
 	sent: bool; // Our pending copy, by its nonce: the message that lands must still be opened, to claim it.
 	key_changed: bool; // A Hello whose root isn't the one this peer had.
+	key_rotated: bool; // A Hello of the peer's root with another signing key.
 	pending: bool;
 	generation: int; // ee.generation when a No_Session result came back.
 	kind: u8; // The packet's (e2e.Kind), once opened or not.
@@ -44,6 +45,7 @@ Encrypted_Channel :: struct {
 	peer_root: [32]u8;
 	verified: bool;
 	key_changed: bool;
+	key_rotated: bool; // The peer rotated its keys under the same root: still verified, until dismissed.
 	hello_asked: bool; // A hosted DM sent its Hello by itself.
 	peers: [..]dc.Snowflake; // Who we have a session with: in a group, who gets our sender key.
 	asked: [..]dc.Snowflake; // A hosted group: whose bundles were asked for (this run).
@@ -140,7 +142,7 @@ encrypted_frame :: () {
 		if r.op == {
 			case .Load;
 				ch.encrypted, ch.has_session, ch.loaded, ch.pending = r.encrypted, r.has_session, true, false;
-				ch.has_peer, ch.peer_root, ch.verified, ch.key_changed = r.has_peer, r.peer_root, r.verified, r.key_changed;
+				ch.has_peer, ch.peer_root, ch.verified, ch.key_changed, ch.key_rotated = r.has_peer, r.peer_root, r.verified, r.key_changed, r.key_rotated;
 				ch.peers.count = 0;
 				for r.peers array_add(*ch.peers, dc.parse_snowflake(it));
 			case .Receive;
@@ -149,7 +151,7 @@ encrypted_frame :: () {
 				edited := sh.edited;
 				sh.edited = "";
 				shown_free(sh);
-				sh.* = .{result = r.result, content = r.content, text = copy_string(r.out_text), silent = r.silent, accepted = r.accepted, key_changed = r.key_changed, generation = ee.generation,
+				sh.* = .{result = r.result, content = r.content, text = copy_string(r.out_text), silent = r.silent, accepted = r.accepted, key_changed = r.key_changed, key_rotated = r.key_rotated, generation = ee.generation,
 					edited = edited, reply = dc.parse_snowflake(r.reply), files = files_copy(r.files), packet = ifx r.result == .Hello then copy_string(r.packet),
 					stickers = stickers_of(r.stickers), kind = ifx r.packet.count > 1 then r.packet[1], forward_author = dc.parse_snowflake(r.forward_author), forward_at = copy_string(r.forward_at)};
 				if r.result == .Ok && r.content == .Sender_Key && r.from != r.conv.me ee.generation += 1; // a group's messages waiting for this chain retry
@@ -739,6 +741,8 @@ encrypted_body :: (m: *dc.Message) -> handled: bool, plaintext: string {
 		icon("warn", "warning", 16, T("--status-warning"));
 		spacer(.X, 6);
 		label(tprint(L("% wants to encrypt this DM with a new key. Compare safety numbers after accepting."), name), .Normal, MSG_FONT, T("--text-default"), MSG_LINE_H);
+	} else if sh.key_rotated {
+		label(tprint(L("% rotated their keys and wants to encrypt this DM."), name), .Normal, MSG_FONT, T("--text-default"), MSG_LINE_H);
 	} else {
 		label(tprint(L("% wants to encrypt this DM."), name), .Normal, MSG_FONT, T("--text-default"), MSG_LINE_H);
 	}
@@ -766,7 +770,7 @@ encrypted_verify :: (dm_id: dc.Snowflake, verified: bool) {
 	if !ch.has_peer || !e2e_db return;
 	r := e2e.request(.Set_Verified, conversation(dm_id));
 	r.peer_root, r.verified = ch.peer_root, verified;
-	ch.verified, ch.key_changed = verified, false;
+	ch.verified, ch.key_changed, ch.key_rotated = verified, false, false;
 	e2e_submit(r);
 }
 
@@ -850,7 +854,8 @@ encrypted_unreached_bar :: (dm: *dc.Channel) {
 encrypted_warning :: (dm: *dc.Channel) {
 	if !encrypted_dm(dm) || dm.kind != .DM return;
 	ch := encrypted_channel(dm.id);
-	if !ch.key_changed return;
+	if !ch.key_changed && !ch.key_rotated return;
+	rotated := !ch.key_changed;
 	bar := row("keychanged");
 	bar.semantic_size = .[ui.pct(1), ui.px(54)];
 	bar.cross_align = .Center;

@@ -157,6 +157,7 @@ Request :: struct {
 	accepted: bool;
 	has_peer: bool;
 	key_changed: bool; // Load: the peer's root replaced an earlier one. Receive: a Hello with a root other than the peer's.
+	key_rotated: bool; // Load: the peer's keys changed under the same root, which keeps its verification. Receive: a Hello of the peer's root with another signing key.
 	outbox: [..]Outbox_Item;
 	hits: [..]Hit;
 	peers: [..]string; // Load: every party we have a session with in conv (in a group, who gets our sender key).
@@ -290,6 +291,9 @@ ALTER TABLE sessions ADD COLUMN suite INTEGER NOT NULL DEFAULT 1;
 ALTER TABLE sessions ADD COLUMN peer_key BLOB;
 CREATE INDEX sessions_peer ON sessions(peer, suite);
 SQL,
+	// A peer that rotated its keys under the same root (an identity moved to suite 2 keys): the signing key of its
+	// newest session, and a flag until the person dismisses it. The safety number is the root's, so it stays verified.
+	"ALTER TABLE peers ADD COLUMN signer BLOB; ALTER TABLE peers ADD COLUMN rotated INTEGER NOT NULL DEFAULT 0;",
 ];
 
 // The entries that wiped users' sessions and history, before E2E shipped in v0.6.2. Never add to this:
@@ -369,11 +373,11 @@ run_request :: (d: *Db, r: *Request) {
 			r.encrypted = query_int(db, "SELECT encrypted FROM conversations WHERE id = ?;", conv) == 1;
 			r.has_session = query_int(db, "SELECT 1 FROM sessions WHERE conversation = ? LIMIT 1;", conv) == 1;
 			if r.has_session r.suite = xx query_int(db, "SELECT suite FROM sessions WHERE conversation = ? ORDER BY updated DESC LIMIT 1;", conv);
-			st :=sqlite.prepare(db, "SELECT p.root, p.verified, p.changed FROM sessions s JOIN peers p ON p.party = s.peer WHERE s.conversation = ? ORDER BY s.updated DESC LIMIT 1;");
+			st :=sqlite.prepare(db, "SELECT p.root, p.verified, p.changed, p.rotated FROM sessions s JOIN peers p ON p.party = s.peer WHERE s.conversation = ? ORDER BY s.updated DESC LIMIT 1;");
 			if sqlite.bind_all(st, conv) && sqlite.step(st) == .Row && sqlite.col_blob(st, 0).count == 32 {
 				r.has_peer = true;
 				memcpy(r.peer_root.data, sqlite.col_blob(st, 0).data, 32);
-				r.verified, r.key_changed = sqlite.col_int(st, 1) != 0, sqlite.col_int(st, 2) != 0;
+				r.verified, r.key_changed, r.key_rotated = sqlite.col_int(st, 1) != 0, sqlite.col_int(st, 2) != 0, sqlite.col_int(st, 3) != 0;
 			}
 			sqlite.finalize(st);
 			st = sqlite.prepare(db, "SELECT DISTINCT peer FROM sessions WHERE conversation = ? LIMIT 64;");
@@ -388,7 +392,7 @@ run_request :: (d: *Db, r: *Request) {
 			if !set_encrypted(db, conv, r.encrypted) r.result = .Failed;
 		case .Set_Verified;
 			// Only the root the person compared: one that changed meanwhile stays unverified and flagged.
-			if !sqlite.run(db, "UPDATE peers SET verified = ?, changed = 0 WHERE party = ? AND root = ?;", r.verified, key(r.conv.carrier, r.conv.peer), cast([]u8) r.peer_root)
+			if !sqlite.run(db, "UPDATE peers SET verified = ?, changed = 0, rotated = 0 WHERE party = ? AND root = ?;", r.verified, key(r.conv.carrier, r.conv.peer), cast([]u8) r.peer_root)
 				r.result = .Failed;
 		case .Hello; #through;
 		case .Bundle;
@@ -605,7 +609,7 @@ commit_sent :: (d: *Db, r: *Request, conv: []u8, s: *Session, new: bool, peer_ro
 		&& store_plaintext(d, hash, in_place_target(r), body, conv, r.conv.me)
 		&& sqlite.run(db, "INSERT INTO outbox(hash, conversation, packet, replaces, silent) VALUES(?, ?, ?, nullif(?, X''), ?);", cast([]u8) hash, conv, cast([]u8) r.packet, cast([]u8) in_place_target(r), r.silent || r.detached)
 		&& outbox_files(db, hash, r.uploads)
-		&& (!new || ((r.quiet || set_encrypted(db, conv, true)) && note_peer(db, peer, peer_root) && forget_own_sender_key(db, r, conv)))
+		&& (!new || ((r.quiet || set_encrypted(db, conv, true)) && note_peer(db, peer, peer_root, peer_key) && forget_own_sender_key(db, r, conv)))
 		&& (r.content != .Bottle_Key || sqlite.run(db, "DELETE FROM bottle_gifts WHERE digest = ? AND conversation = ?;", cast([]u8) r.text, conv))
 		&& sqlite.exec(db, "COMMIT;");
 	if !ok { log_error("e2e: cannot save a sent message: %", sqlite.errmsg(db)); sqlite.exec(db, "ROLLBACK;"); }
@@ -705,7 +709,7 @@ receive_init_v2 :: (d: *Db, r: *Request, conv: []u8, from: []u8, hash: [32]u8) {
 		&& store_skipped(d, s.id, skipped)
 		&& store_plaintext(d, hash, r.delivery, body, conv, r.from, r.order, r)
 		&& (r.quiet || set_encrypted(db, conv, true))
-		&& note_peer(db, from, i.root)
+		&& note_peer(db, from, i.root, cast([]u8) i.signer)
 		&& forget_own_sender_key(db, r, conv)
 		&& (ifx reusable then true else sqlite.run(db, "DELETE FROM prekeys WHERE hello_id = ?;", cast([]u8) i.hello_id))
 		&& sqlite.exec(db, "COMMIT;");
@@ -788,6 +792,7 @@ receive :: (d: *Db, r: *Request, conv: []u8) {
 				hello2, ok := parse_hello2(packet, 0);
 				if !ok { r.result = .Undecryptable; return; }
 				hello_id, hello_root, r.suite = hello2.id, hello2.root, 2;
+				r.key_rotated = query_int(db, "SELECT 1 FROM peers WHERE party = ?1 AND root = ?2 AND coalesce(signer, X'') != ?3;", from, cast([]u8) hello_root, cast([]u8) hello2.signer) == 1;
 			} else {
 				hello, ok := parse_hello(packet);
 				if !ok { r.result = .Undecryptable; return; }
@@ -1157,9 +1162,12 @@ store_skipped :: (d: *Db, session: [16]u8, skipped: []Skipped) -> bool {
 
 // note_peer records the root a new session was made with. A root other than the peer's last one loses
 // any verification and is flagged until the person verifies or dismisses it.
-note_peer :: (db: *sqlite.DB, party: []u8, root: [32]u8) -> bool {
-	return sqlite.run(db, "INSERT INTO peers(party, root) VALUES(?, ?) ON CONFLICT(party) DO UPDATE SET root = excluded.root, verified = 0, changed = 1 WHERE peers.root != excluded.root;",
-		party, cast([]u8) root);
+// A session whose signing key differs from the one before under the same root means the peer rotated its keys:
+// flagged "rotated", with verification kept. A session with no signing key (suite 1) records none.
+note_peer :: (db: *sqlite.DB, party: []u8, root: [32]u8, signer: []u8 = .[]) -> bool {
+	return sqlite.run(db, "INSERT INTO peers(party, root, signer) VALUES(?, ?, nullif(?, X'')) ON CONFLICT(party) DO UPDATE SET root = excluded.root, verified = 0, changed = 1, rotated = 0, signer = excluded.signer WHERE peers.root != excluded.root;",
+		party, cast([]u8) root, signer)
+		&& (!signer.count || sqlite.run(db, "UPDATE peers SET rotated = 1, signer = ?1 WHERE party = ?2 AND root = ?3 AND coalesce(signer, X'') != ?1;", signer, party, cast([]u8) root));
 }
 
 set_encrypted :: (db: *sqlite.DB, conv: []u8, on: bool) -> bool {
