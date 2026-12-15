@@ -10,6 +10,7 @@
 crypto :: #import "crypto";
 discord :: #import "discord";
 keys :: #import "keys";
+auth :: #import "authority";
 locks :: #import "locks";
 etf :: #import "etf";
 http :: #import "http";
@@ -643,6 +644,50 @@ main :: () {
 	check(ostatus == 404, tprint("an expired invite is refused: % %", ostatus, omessage));
 	status, body = rest("POST", tprint("/api/v9/guilds/%/channels", gid), "{\"name\": \"mine\"}", other_token);
 	check(status == 403, tprint("only the owner makes channels: % %", status, body));
+
+	// A rotated identity's keys no longer hash to its root: it logs in through its authority log. The server
+	// keeps the longest history it verified, so a rollback and a fork are refused.
+	{
+		now := to_milliseconds(current_time_consensus() - APOLLO_TIME_FOR_JAN_1_1970);
+		later := now + 30 * 24 * 3600 * 1000;
+		rk := keys.generate("Rotated");
+		rlog, rok := auth.create(rk, later);
+		_, rs, rm := serve.member_login(member_invite, rk, "Rotated");
+		check(rok && rs == 200, tprint("an unrotated identity still joins by key proof: % %", rs, rm));
+		before, bok := auth.load(rk.root, auth.update(*rlog, 0));
+		stolen := rk; // What a thief of the everyday key holds, and the old servers' view of it.
+		check(bok && auth.rotate(*rk, *rlog, .Signing, later), "rotate the everyday key");
+		_, rs, rm = serve.member_login(member_invite, rk, "");
+		check(rs == 401, tprint("a rotated key with no log is refused: % %", rs, rm));
+		t: string;
+		t, rs, rm = serve.member_login(member_invite, rk, "", auth.update(*rlog, 0));
+		check(rs == 200 && t.count == 64, tprint("a rotated identity logs in with its log: % %", rs, rm));
+		_, rs, rm = serve.member_login(member_invite, rk, "", auth.update(*rlog, 0));
+		check(rs == 200, tprint("and again: % %", rs, rm));
+		_, rs, rm = serve.member_login(member_invite, stolen, "");
+		check(rs == 401, tprint("the old everyday key's proof is refused once the server knows the rotation: % %", rs, rm));
+		_, rs, rm = serve.member_login(member_invite, stolen, "", auth.update(*before, 0));
+		check(rs == 401, tprint("a rollback to the old history is refused: % %", rs, rm));
+		fork, fok := auth.load(rk.root, auth.update(*before, 0));
+		auth.add(*fork, auth.address_entry(4, "203.0.113.9:4433"));
+		check(fok && auth.sign(*fork, stolen.signing, .Signing, later), "the thief signs a fork with the old key");
+		_, rs, rm = serve.member_login(member_invite, stolen, "", auth.update(*fork, 0));
+		check(rs == 401, tprint("a fork from the old key is refused: % %", rs, rm));
+		auth.add(*before, auth.rotate_entry(.Signing, rk.signing_pub));
+		check(!auth.sign(*before, stolen.signing, .Signing, later), "the old key can't sign a rotation");
+		_, rs, rm = serve.member_login(member_invite, rk, "", auth.update(*rlog, 0));
+		check(rs == 200, tprint("the real identity still logs in after the attacks: % %", rs, rm));
+
+		// A rotated identity's first login to a server.
+		nk := keys.generate("Newcomer");
+		nlog, nok := auth.create(nk, later);
+		check(nok && auth.rotate(*nk, *nlog, .Signing, later), "rotate before ever joining");
+		_, rs, rm = serve.member_login(member_invite, nk, "Newcomer", auth.update(*nlog, 0));
+		check(rs == 200, tprint("a rotated identity joins with its log: % %", rs, rm));
+		other_log, _ := auth.create(keys.generate("Impostor"), later);
+		_, rs, rm = serve.member_login(member_invite, nk, "Newcomer", auth.update(*other_log, 0));
+		check(rs == 401, tprint("a log of another identity is refused: % %", rs, rm));
+	}
 
 	// Mentions: Other's ID from a message of theirs, then the owner pings them and @everyone.
 	status, body = rest("POST", messages, "{\"content\": \"hi all\"}", other_token);

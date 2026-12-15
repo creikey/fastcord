@@ -12,6 +12,7 @@ http :: #import "http";
 imagefmt :: #import "imagefmt";
 media :: #import "media";
 keys :: #import "keys";
+auth :: #import "authority";
 locks :: #import "locks";
 netio :: #import "netio";
 sqlite :: #import "sqlite";
@@ -319,7 +320,9 @@ parse_invite :: (url: string) -> Invite, bool {
 // over this connection's exporter, and get a session token (context.allocator). On failure the token is
 // empty and status and message say why (status 0: the server couldn't be reached). Blocks for the
 // round trip and about half a second of SLH-DSA signing, so never call it on the UI thread.
-member_login :: (inv: Invite, k: keys.Keypair, name: string) -> token: string, status: int, message: string {
+// A rotated identity's keys no longer hash to its root, so it passes authority.update(log, 0) as log_update
+// and the server checks the keys through that history; an unrotated one sends a key proof as before.
+member_login :: (inv: Invite, k: keys.Keypair, name: string, log_update: []u8 = .[]) -> token: string, status: int, message: string {
 	tcp, derr := netio.dial_tcp(inv.host, inv.port);
 	if derr != .None return "", 0, "Couldn't reach the server.";
 	under := netio.tcp_stream(tcp);
@@ -332,13 +335,17 @@ member_login :: (inv: Invite, k: keys.Keypair, name: string) -> token: string, s
 	msg, ok := login_message(session, inv.id);
 	if !ok return "", 0, "Couldn't reach the server.";
 	sig := crypto.slhdsa_sign(k.signing, LOGIN_CONTEXT, msg,, temp);
-	p := keys.proof(k, .Signing);
-	proof := NewArray(2, etf.Value,, temp);
-	proof[0], proof[1] = etf.vstring(hex(p[0],, temp)), etf.vstring(hex(p[1],, temp));
-	b := etf.map_builder(6,, temp);
+	b := etf.map_builder(7,, temp);
 	etf.map_put(*b, "root", etf.vstring(hex(k.root,, temp)));
 	etf.map_put(*b, "signing_pub", etf.vstring(hex(k.signing_pub,, temp)));
-	etf.map_put(*b, "proof", etf.vlist(proof));
+	if log_update.count {
+		etf.map_put(*b, "log", etf.vstring(base64_encode(cast(string) log_update,, temp)));
+	} else {
+		p := keys.proof(k, .Signing);
+		proof := NewArray(2, etf.Value,, temp);
+		proof[0], proof[1] = etf.vstring(hex(p[0],, temp)), etf.vstring(hex(p[1],, temp));
+		etf.map_put(*b, "proof", etf.vlist(proof));
+	}
 	etf.map_put(*b, "sig", etf.vstring(base64_encode(cast(string) sig,, temp)));
 	etf.map_put(*b, "code", etf.vstring(inv.code));
 	etf.map_put(*b, "name", etf.vstring(name));
@@ -561,8 +568,11 @@ flush_reply :: (c: *Conn) -> bool {
 
 JSON_HEADERS :: http.Header.[.{"Content-Type", "application/json"}];
 
-// POST /api/v9/fc/login {root, signing_pub, proof: [2 hex], sig (base64), code?, name?}. A known root
-// logs in; a new one needs an invite code with uses left, which makes it a member named name.
+// POST /api/v9/fc/login {root, signing_pub, proof: [2 hex] or log (base64 authority.update), sig (base64),
+// code?, name?}. A known root logs in; a new one needs an invite code with uses left, which makes it a member
+// named name. With a log, the signing key must be the one the identity's authority history names. The server
+// keeps the longest history it verified per root (meta "authority/<root>"), so a rollback to older keys, and
+// a proof-only login with a key since rotated away, are refused.
 login :: (c: *Conn, session: *tls.Session, req: http.Request) -> bool {
 	s := c.server;
 	if c.login_tried || limited(c, .Login) return rate_limited(c);
@@ -576,14 +586,34 @@ login :: (c: *Conn, session: *tls.Session, req: http.Request) -> bool {
 	root, pub: [32]u8;
 	proof: [2][32]u8;
 	p, _ := etf.map_get(v.map, "proof");
-	ok := unhex(field("root"), root) && unhex(field("signing_pub"), pub) && p.kind == .List && p.list.count == 2
-		&& p.list[0].kind == .String && unhex(p.list[0].s, proof[0]) && p.list[1].kind == .String && unhex(p.list[1].s, proof[1]);
+	ok := unhex(field("root"), root) && unhex(field("signing_pub"), pub);
+	update, update_ok := base64_decode(field("log"),, temp);
+	if !update.count {
+		ok = ok && p.kind == .List && p.list.count == 2
+			&& p.list[0].kind == .String && unhex(p.list[0].s, proof[0]) && p.list[1].kind == .String && unhex(p.list[1].s, proof[1]);
+	}
 	sig, sig_ok := base64_decode(field("sig"),, temp);
-	if !ok || !sig_ok return json_error(c, 400, 50035, "Invalid Form Body");
+	if !ok || !sig_ok || !update_ok return json_error(c, 400, 50035, "Invalid Form Body");
 	msg, has_msg := login_message(session, s.id);
-	if !has_msg || !keys.verify_proof(root, .Signing, pub, proof) || !crypto.slhdsa_verify(pub, LOGIN_CONTEXT, msg, cast([]u8) sig) {
+	if !has_msg || !crypto.slhdsa_verify(pub, LOGIN_CONTEXT, msg, cast([]u8) sig) return json_error(c, 401, 0, "401: Unauthorized");
+	// A history is checked outside the database lock: every checkpoint costs a signature check.
+	authority_key := tprint("authority/%", hex(root,, temp));
+	stored: []u8;
+	{
+		locks.guard(*s.db_mu);
+		stored = meta_get(s, authority_key);
+	}
+	follower := auth.follow(root);
+	if stored.count && auth.accept(*follower, stored, 0) != .Ok return json_error(c, 500, 0, "500: Internal Server Error");
+	keep_update := false;
+	if update.count {
+		r := auth.accept(*follower, update, to_milliseconds(current_time_consensus() - APOLLO_TIME_FOR_JAN_1_1970));
+		if r != .Ok && r != .Overridden return json_error(c, 401, 0, "401: Unauthorized");
+		keep_update = r == .Overridden || update.count > stored.count;
+	} else if !keys.verify_proof(root, .Signing, pub, proof) {
 		return json_error(c, 401, 0, "401: Unauthorized");
 	}
+	if follower.current.checkpoint.sequence && memcmp(follower.current.state.key[keys.Leaf.Signing].data, pub.data, 32) return json_error(c, 401, 0, "401: Unauthorized");
 
 	token: [32]u8;
 	crypto.random_bytes(token);
@@ -639,6 +669,9 @@ login :: (c: *Conn, session: *tls.Session, req: http.Request) -> bool {
 			if !ok user = 0;
 			else if sqlite.changes(s.db) hello = message_locked(s, welcome, nested = false);
 		}
+		// A returning member's key may have been rotated since: later checks (owner transfer) use the current one.
+		if user && !joined && !sqlite.run(s.db, "UPDATE users SET signing_pub = ? WHERE id = ?;", cast([]u8) pub, user) user = 0;
+		if user && keep_update && !meta_put(s, authority_key, update) user = 0;
 		token_hash := crypto.blake3(token);
 		if user && !sqlite.run(s.db, "INSERT INTO sessions(token_hash, user) VALUES(?, ?);", cast([]u8) token_hash, user) user = 0;
 		// Every start of a client logs in afresh and never reuses its token, so only a member's newest

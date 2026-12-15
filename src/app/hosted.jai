@@ -381,8 +381,20 @@ hosted_login :: (h: *Hosted_Server) {
 	while !atomic_load(*idk.done) sleep_milliseconds(50);
 	i := identity_for(h.key_root);
 	if i >= 0 {
-		token, status, message := serve.member_login(h.inv, idk.list[i], h.name);
-		h.token, h.status, h.error = token, status, copy_string(message);
+		k := idk.list[i];
+		update: []u8;
+		if k.rotated {
+			// Read from disk: a key job may be replacing idk.logs on the UI thread.
+			log, st := auth.read_log(app_data_dir("keys"), k.root);
+			if st == .Ok update = auth.update(*log, 0);
+			auth.free_log(*log);
+		}
+		if k.rotated && !update.count {
+			h.error = copy_string(L("This identity's authority log can't be read. See Settings > Keys."));
+		} else {
+			token, status, message := serve.member_login(h.inv, k, h.name, update);
+			h.token, h.status, h.error = token, status, copy_string(message);
+		}
 	} else if idk.problems.count {
 		h.error = copy_string(L("Your keys can't be opened. See Settings > Keys."));
 	} else {
