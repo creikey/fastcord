@@ -110,6 +110,16 @@ cert_verify :: (cert: []u8) -> Cert_Info, bool {
 	return info, true;
 }
 
+// rotated_parts reads a rotated certificate's new keys and their possession signatures, which the authority log's
+// Move2 entry carries too. It doesn't verify anything: cert_verify does.
+rotated_parts :: (cert: []u8) -> signing_pub: []u8, recovery_pub: []u8, signing_sig: []u8, recovery_sig: []u8, ok: bool {
+	if cert.count != CERT_ROTATED_BYTES || cert[0] != CERT_ROTATED return .[], .[], .[], .[], false;
+	at := 1 + 32 + 64;
+	k := crypto.BLINCS_PUBLIC_BYTES;
+	s := crypto.BLINCS_SIGNATURE_BYTES;
+	return array_view(cert, at, k), array_view(cert, at + k, k), array_view(cert, at + 2 * k + crypto.SLHDSA_SIGNATURE_BYTES, s), array_view(cert, at + 2 * k + crypto.SLHDSA_SIGNATURE_BYTES + s, s), true;
+}
+
 // A Keys2 is one identity's suite v2 key material. A native identity has only this; a rotated one keeps its
 // suite v1 Keypair beside it, under the same root.
 Keys2 :: struct {
@@ -156,10 +166,21 @@ identity_generate :: () -> Keys2 {
 // key (a v1 identity whose recovery key was exported must bring it back first) and the v1 policy. It makes two
 // BLINCS keys and signs three times, so it takes tens of seconds: run it off the UI thread. v1 is not changed,
 // and none of its keys is deleted. The error is a plain sentence.
-identity_rotate :: (v1: keys.Keypair) -> Keys2, string {
+//
+// An identity whose everyday or exchange key was rotated in Settings > Keys (v1.rotated) no longer has keys that make
+// its root, so it passes original, the four public keys its authority log's genesis entry holds. Moving still needs the
+// recovery key to be the root's own: one rotated away can't prove the root yet.
+identity_rotate :: (v1: keys.Keypair, original: *[4][32]u8 = null) -> Keys2, string {
 	if !v1.has_recovery return .{}, "This identity's recovery key is stored elsewhere: bring it back to move to the new keys.";
 	zero: [32]u8;
-	if v1.rotated || !crypto.constant_time_equal(v1.policy, zero) return .{}, "This identity's keys or policy were changed before: it can't move to the new keys yet.";
+	if !crypto.constant_time_equal(v1.policy, zero) return .{}, "This identity's policy was tightened: it can't move to the new keys yet.";
+	proven := v1;
+	if v1.rotated {
+		if !original || !crypto.constant_time_equal(original.*[keys.Leaf.Recovery], v1.recovery_pub) || !crypto.constant_time_equal(original.*[keys.Leaf.Policy], zero)
+			return .{}, "This identity's recovery key was changed before: it can't move to the new keys yet.";
+		proven.signing_pub, proven.exchange_pub = original.*[keys.Leaf.Signing], original.*[keys.Leaf.Exchange];
+		proven.recovery_pub, proven.policy = original.*[keys.Leaf.Recovery], original.*[keys.Leaf.Policy];
+	}
 	k: Keys2;
 	k.rotated = true;
 	k.has_recovery = true;
@@ -175,7 +196,7 @@ identity_rotate :: (v1: keys.Keypair) -> Keys2, string {
 	signing_sig, ok1 := crypto.blincs_sign(k.signing, k.signing_pub, m, k.cache);
 	recovery_sig, ok2 := crypto.blincs_sign(k.recovery, k.recovery_pub, m, recovery_cache);
 	if !slh.count || !ok1 || !ok2 { free_keys2(*k); return .{}, "Signing the move failed."; }
-	p := keys.proof(v1, .Recovery);
+	p := keys.proof(proven, .Recovery);
 	cert := NewArray(CERT_ROTATED_BYTES, u8, false);
 	at := 0;
 	put :: (b: []u8) #expand { memcpy(`cert.data + `at, b.data, b.count); `at += b.count; }

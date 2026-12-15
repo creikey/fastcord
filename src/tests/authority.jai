@@ -6,6 +6,7 @@
 authority :: #import "authority";
 crypto :: #import "crypto";
 keys :: #import "keys";
+suite2 :: #import "suite2";
 #if OS == .WINDOWS {
 	msvcprt :: #library,system,no_dll,link_always "msvcprt";
 	ws2_32 :: #library,system,link_always "ws2_32";
@@ -136,6 +137,7 @@ main :: () {
 	}
 
 	old_formats();
+	suite2_logs(now);
 	persistence_and_rotation(now);
 	policy(now);
 	device_certs(now);
@@ -281,9 +283,12 @@ device_certs :: (now: s64) {
 	_, r = authority.verify_device_cert(t, k.root, k.signing_pub, now);
 	check(r == .Forbidden, tprint("an added forbidden capability (%)", r));
 	t = array_copy(cert,, temp);
-	t[33] = 2;
+	t[33] = 9;
 	_, r = authority.verify_device_cert(t, k.root, k.signing_pub, now);
 	check(r == .Unknown_Algorithm, "an algorithm this client doesn't know");
+	t[33] = 2;
+	_, r = authority.verify_device_cert(t, k.root, k.signing_pub, now);
+	check(r == .Malformed || r == .Bad_Signature, tprint("a BLINCS algorithm byte on an SLH-DSA certificate (%)", r));
 	random_seed(11);
 	for 1..40 {
 		t = array_copy(cert,, temp);
@@ -403,6 +408,138 @@ old_formats :: () {
 	c, r := authority.verify_device_cert(read("device_cert.bin"), root, f.current.state.key[0], now + 3600);
 	check(r == .Ok && c.device_alg == .ED25519, tprint("an old Ed25519 device certificate verifies (%)", r));
 }
+
+// suite2_logs: BLINCS keys in the log. A native identity's genesis, a suite v1 identity (already rotated in Settings)
+// moving to BLINCS keys through the log, who may sign when, a recovery rotation, tampered entries, persistence, and
+// device certificates under a BLINCS key beside old Ed25519 ones.
+suite2_logs :: (now: s64) {
+	later := now + 30 * DAY;
+	// A native identity.
+	k2 := suite2.identity_generate();
+	log, ok := authority.create2(*k2, later);
+	check(ok && log.view.checkpoint.sequence == 1 && log.view.checkpoint.signer == .Signing2 && log.view.state.native && log.view.state.has2, "a native log's genesis, signed by a BLINCS key");
+	f := authority.follow(k2.root);
+	check(authority.accept(*f, authority.update(*log, 0), now) == .Ok && memcmp(f.current.state.key2[0].data, k2.signing_pub.data, 48) == 0, "a follower takes a native log");
+	authority.add(*log, authority.address_entry(4, "203.0.113.7:4433"));
+	check(authority.sign2(*log, k2.signing, k2.signing_pub, k2.cache, .Signing2, later) && authority.accept(*f, authority.update(*log, 1), now) == .Ok, "the BLINCS signing key signs an address");
+	p := authority.state_proof(*f.current.state, "key2/signing");
+	v: [49]u8;
+	v[0] = xx authority.Alg.BLINCS_128;
+	memcpy(v.data + 1, k2.signing_pub.data, 48);
+	check(authority.verify_state(f.current.checkpoint.state, "key2/signing", v, p), "a BLINCS key proves from the state root");
+	p = authority.state_proof(*f.current.state, "key/signing");
+	check(authority.verify_state(f.current.checkpoint.state, "key/signing", .[], p), "a native identity has no suite v1 key");
+	slh, slh_pub := crypto.slhdsa_generate();
+	authority.add(*log, authority.address_entry(4, "203.0.113.9:4433"));
+	check(!authority.sign(*log, slh, .Signing, later), "an SLH-DSA key can't sign a native log");
+	authority.add(*log, authority.rotate2_entry(true, k2.recovery_pub));
+	check(!authority.sign2(*log, k2.signing, k2.signing_pub, k2.cache, .Signing2, later), "the everyday key can't rotate");
+	new_priv, new_pub := crypto.blincs_generate();
+	authority.add(*log, authority.rotate2_entry(true, new_pub));
+	check(authority.sign2(*log, k2.recovery, k2.recovery_pub, .[], .Recovery2, later) && authority.accept(*f, authority.update(*log, 2), now) == .Ok && memcmp(f.current.state.key2[1].data, new_pub.data, 48) == 0, "the BLINCS recovery key rotates itself");
+	authority.add(*log, authority.rotate2_entry(true, k2.recovery_pub));
+	check(!authority.sign2(*log, k2.recovery, k2.recovery_pub, .[], .Recovery2, later), "the old recovery key signs nothing");
+	other := keys.generate("Other");
+	g := authority.follow(other.root);
+	check(authority.accept(*g, authority.update(*log, 0), now) == .Not_Extending, "a native log under another root is refused");
+	bad_root := suite2.identity_generate();
+	foreign, _ := authority.create2(*bad_root, later);
+	h := authority.follow(k2.root);
+	check(authority.accept(*h, authority.update(*foreign, 0), now) == .Not_Extending, "another native identity's genesis isn't this root's");
+	suite2.free_keys2(*bad_root);
+	authority.free_log(*foreign);
+	authority.free_log(*log);
+	suite2.free_keys2(*k2);
+
+	// A suite v1 identity, rotated in Settings, moves through its log.
+	k := keys.generate("Mover");
+	log, ok = authority.create(k, later);
+	genesis_signing := k.signing_pub;
+	check(ok && authority.rotate(*k, *log, .Signing, later) && authority.rotate(*k, *log, .Exchange, later), "a v1 identity rotated twice");
+	leaves, lok := authority.genesis_leaves(*log);
+	check(lok && memcmp(leaves[0].data, genesis_signing.data, 32) == 0, "its genesis keys are in its log");
+	_, err := suite2.identity_rotate(k);
+	check(err != "", "a rotated identity can't move without its genesis keys");
+	k2, err = suite2.identity_rotate(k, *leaves);
+	check(err == "" && k2.rotated && same(k2.root, k.root), tprint("it moves with them (%)", err));
+	info, cok := suite2.cert_verify(k2.cert);
+	check(cok && same(info.root, k.root), "its certificate proves the root");
+	check(authority.move_to_suite2(*log, k, k2, later) && log.view.state.has2 && !log.view.state.native && log.view.checkpoint.signer == .Recovery, "the move is logged, signed by the SLH-DSA recovery key");
+	f = authority.follow(k.root);
+	r := authority.accept(*f, authority.update(*log, 0), now);
+	check(r == .Ok && memcmp(f.current.state.key2[0].data, k2.signing_pub.data, 48) == 0 && f.current.state.has2, tprint("a follower takes it (%)", r));
+	authority.add(*log, authority.address_entry(4, "203.0.113.10:4433"));
+	check(!authority.sign(*log, k.signing, .Signing, later), "the SLH-DSA signing key signs nothing after the move");
+	authority.add(*log, authority.address_entry(4, "203.0.113.10:4433"));
+	check(authority.sign2(*log, k2.signing, k2.signing_pub, k2.cache, .Signing2, later) && authority.accept(*f, authority.update(*log, 3), now) == .Ok, "the new signing key carries on");
+	authority.add(*log, authority.rotate_entry(.Signing, genesis_signing));
+	check(!authority.sign(*log, k.recovery, .Recovery, later) && !authority.rotate(*k, *log, .Signing, later), "a v1 rotation is refused after the move");
+	authority.add(*log, authority.move2_entry(k2.signing_pub, k2.recovery_pub, authority_zero_sig(), authority_zero_sig()));
+	check(!authority.sign2(*log, k2.recovery, k2.recovery_pub, .[], .Recovery2, later), "a second move is refused");
+	check(authority.move_to_suite2(*log, k, k2, later) == false, "and so is moving twice");
+
+	// Persistence, and sync_log2 making the move from a stored v1 log.
+	dir := "build/authority_suite2_test";
+	delete_directory(dir);
+	k3 := keys.generate("Syncer");
+	check(keys.save(dir, k3), "key saved");
+	slog, serr := authority.open_log(dir, k3, now);
+	check(serr == "", "a v1 log opens");
+	k3b, err3 := suite2.identity_rotate(k3);
+	check(err3 == "", tprint("a plain v1 identity moves (%)", err3));
+	serr = authority.sync_log2(dir, *slog, k3, *k3b, now);
+	check(serr == "" && slog.view.state.has2, tprint("sync_log2 logs the move (%)", serr));
+	authority.free_log(*slog);
+	rlog, st := authority.read_log(dir, k3.root);
+	check(st == .Ok && rlog.view.state.has2 && rlog.view.checkpoint.sequence == 2, "the moved log reads back");
+	slog2, serr2 := authority.open_log(dir, k3, now);
+	check(serr2 == "" && slog2.view.state.has2, "open_log opens a moved log and doesn't sign it with the old key");
+	check(authority.sync_log2(dir, *slog2, k3, *k3b, now + 400 * DAY - 10 * DAY) == "" && slog2.view.checkpoint.sequence == 3 && slog2.view.checkpoint.signer == .Signing2, "a moved log renews with the BLINCS key");
+	fresh_log := authority.follow(k3.root);
+	check(authority.accept(*fresh_log, authority.update(*slog2, 0), now) == .Ok, "a follower takes the renewed log");
+
+	// Tampering with the move: every region of the Move2 entry matters.
+	u := authority.update(*log, 0);
+	moved_at := -1;
+	for i: 0..u.count - 60 if u[i] == xx authority.Kind.Move2 && u[i + 1] == xx authority.Alg.BLINCS_128 && memcmp(u.data + i + 2, k2.signing_pub.data, 48) == 0 { moved_at = i; break; }
+	check(moved_at > 0, "the move entry is in the update");
+	if moved_at > 0 for off: int.[0, 1, 2, 60, 100, 2 + 96 + 10, 2 + 96 + 6656 + 10, 2 + 96 + 2 * 6656 - 1] {
+		t := array_copy(u,, temp);
+		t[moved_at + off] ^= 0x40;
+		tg := authority.follow(k.root);
+		check(authority.accept(*tg, t, now) != .Ok, tprint("a changed byte % of the move entry is refused", off));
+	}
+
+	// Device certificates under a BLINCS key, beside old ones.
+	ddir := "build/authority_device2_test";
+	delete_directory(ddir);
+	dc, derr := authority.open_device(ddir, k3, now);
+	check(derr == "" && dc.device_alg == .ED25519, "an old-style device certificate is made without BLINCS keys");
+	dc2, derr2 := authority.open_device(ddir, k3, now, *k3b);
+	check(derr2 == "" && dc2.device_alg == .BLINCS_128 && dc2.signature_alg == .BLINCS_128 && dc2.device_key_count == 48, tprint("with BLINCS keys a new device is BLINCS (%)", derr2));
+	path := tprint("%/device/%.dev", ddir, keys.root_hex(k3.root));
+	before, _ := read_entire_file(path);
+	dc3, derr3 := authority.open_device(ddir, k3, now + DAY, *k3b);
+	after, _ := read_entire_file(path);
+	check(derr3 == "" && before == after && memcmp(dc3.device_key.data, dc2.device_key.data, 48) == 0, "a fresh BLINCS certificate is left alone");
+	dc4, derr4 := authority.open_device(ddir, k3, now + 20 * DAY, *k3b);
+	check(derr4 == "" && dc4.issued == now + 20 * DAY && memcmp(dc4.device_key.data, dc2.device_key.data, 48) == 0, tprint("and renewed for the same device key (%)", derr4));
+	dc5, derr5 := authority.open_device(ddir, k3, now + 21 * DAY);
+	check(derr5 == "" && dc5.device_alg == .BLINCS_128, "without the keys a BLINCS device is returned as it is");
+	cert_bytes := authority.issue_device_cert2(*k3b, .BLINCS_128, array_view(dc2.device_key, 0, 48), authority.CAP_ALLOWED, now);
+	_, cr := authority.verify_device_cert_state(cert_bytes, k3.root, *slog2.view.state, now + 60);
+	check(cr == .Ok, tprint("a BLINCS certificate verifies against the log's state (%)", cr));
+	cert_bytes[200] ^= 1;
+	_, cr = authority.verify_device_cert_state(cert_bytes, k3.root, *slog2.view.state, now + 60);
+	check(cr != .Ok, "a changed one doesn't");
+	old_dc := authority.issue_device_cert(k3, .ED25519, array_view(dc.device_key, 0, 32), authority.CAP_ALLOWED, now);
+	_, cr = authority.verify_device_cert_state(old_dc, k3.root, *slog2.view.state, now + 60);
+	check(cr == .Ok, "an Ed25519 certificate signed by the SLH-DSA key still verifies against a moved log");
+	suite2.free_keys2(*k2);
+	suite2.free_keys2(*k3b);
+}
+
+authority_zero_sig :: () -> []u8 { return NewArray(6656, u8,, temp); }
 
 hex_digit :: (c: u8) -> u8 { return ifx c >= #char "a" then c - #char "a" + 10 else c - #char "0"; }
 

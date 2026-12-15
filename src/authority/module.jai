@@ -5,9 +5,25 @@
 #import "File_Utilities";
 crypto :: #import "crypto";
 keys :: #import "keys";
+suite2 :: #import "suite2";
 
 // Every format here is frozen once shipped: changing one makes every stored log and checkpoint unreadable.
 //
+// Suite v2 (FEDERATED.md 16.2) only adds. Every log written before it parses, checks and hashes as it did;
+// tests/data/authority/v1 keeps one as a fixture. What is new:
+//     Genesis2:    algorithm (Alg.BLINCS_128), the BLINCS-128 signing and recovery public keys (48 bytes each),
+//                  then the policy value (32 bytes). The first entry of a native suite v2 identity, whose root is
+//                  suite2.native_root of them. Its checkpoint is signed by a BLINCS key.
+//     Move2:       algorithm, the new BLINCS signing and recovery public keys, then each key's signature over
+//                  suite2.rotate_message(root, signing, recovery) to prove possession (6656 bytes each). Moves a
+//                  suite v1 identity under the v1 policy to BLINCS keys. Only in a checkpoint the SLH-DSA recovery
+//                  key signs, and the last one: from then on every checkpoint is signed by a BLINCS key.
+//     Rotate2:     a leaf (0 Signing, 1 Recovery), the algorithm, then the new BLINCS public key. Only in a
+//                  checkpoint the BLINCS recovery key signs.
+// A BLINCS checkpoint's signer byte is Signing2 or Recovery2, its signature is 6656 bytes instead of 7856, and
+// it signs SIGNATURE_CONTEXT2 followed by the checkpoint bytes. The state root gains "key2/signing" and
+// "key2/recovery" (algorithm byte, then the key) once an identity has them, and a native identity has no
+// "key/signing", "key/exchange" or "key/recovery"; a suite v1 identity's state root is unchanged.
 // An entry is its Kind byte, then:
 //     Genesis:     the identity's four leaf keys (signing, exchange, recovery, policy), 32 bytes each. The
 //                  first entry, and only there: they must hash to the identity's root (keys.root_of).
@@ -46,12 +62,22 @@ STATE_LEAF_CONTEXT :: "fastcord 2026-10-30 authority state leaf v1";
 STATE_NODE_CONTEXT :: "fastcord 2026-10-30 authority state node v1";
 CHECKPOINT_CONTEXT :: "fastcord 2026-10-30 authority checkpoint v1";
 SIGNATURE_CONTEXT :: "fastcord 2026-10-30 authority checkpoint signature v1";
+SIGNATURE_CONTEXT2 :: "fastcord 2026-12-16 authority checkpoint signature v2";
 POLICY_CONTEXT :: "fastcord 2026-12-15 authority policy v1";
 DEVICE_CONTEXT :: "fastcord 2026-12-15 device certificate v1";
 
-Kind :: enum u8 { Genesis :: 0; Rotate :: 1; Address :: 2; Certificate :: 3; Policy :: 4; }
+Kind :: enum u8 { Genesis :: 0; Rotate :: 1; Address :: 2; Certificate :: 3; Policy :: 4; Genesis2 :: 5; Move2 :: 6; Rotate2 :: 7; }
 MAX_POLICY_KEYS :: 16;
-Signer :: enum u8 { Signing :: 0; Recovery :: 1; }
+Signer :: enum u8 { Signing :: 0; Recovery :: 1; Signing2 :: 2; Recovery2 :: 3; }
+
+BLINCS_KEY :: crypto.BLINCS_PUBLIC_BYTES;
+BLINCS_SIG :: crypto.BLINCS_SIGNATURE_BYTES;
+GENESIS2_BYTES :: 2 + 2 * BLINCS_KEY + 32;
+MOVE2_BYTES :: 2 + 2 * BLINCS_KEY + 2 * BLINCS_SIG;
+ROTATE2_BYTES :: 3 + BLINCS_KEY;
+
+// signer_signature_bytes is the size of a checkpoint's signature, by who signs it.
+signer_signature_bytes :: (s: Signer) -> int { return ifx s >= .Signing2 then BLINCS_SIG else crypto.SLHDSA_SIGNATURE_BYTES; }
 
 MAX_ADDRESS :: 128;
 MAX_BATCH :: 256;       // Entries in one checkpoint.
@@ -62,11 +88,14 @@ CHECKPOINT_BYTES :: 32 + 8 + 8 + 32 + 32 + 32 + 8 + 1;
 SIGNED_BYTES :: CHECKPOINT_BYTES + crypto.SLHDSA_SIGNATURE_BYTES;
 
 State :: struct {
-	key: [4][32]u8; // By keys.Leaf.
+	key: [4][32]u8; // By keys.Leaf. A native suite v2 identity has only the Policy one.
 	address: [2][MAX_ADDRESS]u8; // IPv4, IPv6.
 	address_count: [2]u8;
 	certificate: [32]u8;
 	policy_m: u8; // The threshold of the policy in force, from the history: it isn't in the state root.
+	key2: [2][BLINCS_KEY]u8; // BLINCS-128 signing and recovery, once has2.
+	has2: bool;   // Checkpoints are signed by BLINCS keys.
+	native: bool; // Born suite v2 (Genesis2): there are no suite v1 keys.
 }
 
 Checkpoint :: struct {
@@ -123,6 +152,32 @@ certificate_entry :: (hash: [32]u8) -> []u8 {
 	return e;
 }
 
+genesis2_entry :: (signing_pub: []u8, recovery_pub: []u8, policy: [32]u8) -> []u8 {
+	e := NewArray(GENESIS2_BYTES, u8,, temp);
+	e[0], e[1] = xx Kind.Genesis2, xx Alg.BLINCS_128;
+	memcpy(e.data + 2, signing_pub.data, BLINCS_KEY);
+	memcpy(e.data + 2 + BLINCS_KEY, recovery_pub.data, BLINCS_KEY);
+	memcpy(e.data + 2 + 2 * BLINCS_KEY, policy.data, 32);
+	return e;
+}
+
+move2_entry :: (signing_pub: []u8, recovery_pub: []u8, signing_sig: []u8, recovery_sig: []u8) -> []u8 {
+	e := NewArray(MOVE2_BYTES, u8,, temp);
+	e[0], e[1] = xx Kind.Move2, xx Alg.BLINCS_128;
+	memcpy(e.data + 2, signing_pub.data, BLINCS_KEY);
+	memcpy(e.data + 2 + BLINCS_KEY, recovery_pub.data, BLINCS_KEY);
+	memcpy(e.data + 2 + 2 * BLINCS_KEY, signing_sig.data, BLINCS_SIG);
+	memcpy(e.data + 2 + 2 * BLINCS_KEY + BLINCS_SIG, recovery_sig.data, BLINCS_SIG);
+	return e;
+}
+
+rotate2_entry :: (recovery: bool, pub: []u8) -> []u8 {
+	e := NewArray(ROTATE2_BYTES, u8,, temp);
+	e[0], e[1], e[2] = xx Kind.Rotate2, ifx recovery then cast(u8) 1 else cast(u8) 0, xx Alg.BLINCS_128;
+	memcpy(e.data + 3, pub.data, BLINCS_KEY);
+	return e;
+}
+
 encode_checkpoint :: (checkpoint: Checkpoint) -> [CHECKPOINT_BYTES]u8 {
 	c := checkpoint;
 	b: [CHECKPOINT_BYTES]u8;
@@ -140,12 +195,21 @@ decode_checkpoint :: (b: []u8) -> Checkpoint, bool {
 	get :: (p: *void, n: int) #expand { memcpy(p, `b.data + `at, n); `at += n; }
 	get(c.root.data, 32); get(*c.sequence, 8); get(*c.size, 8); get(c.history.data, 32); get(c.state.data, 32);
 	get(c.previous.data, 32); get(*c.expiry, 8); get(*c.signer, 1);
-	return c, c.signer <= .Recovery && c.size <= MAX_ENTRIES;
+	return c, c.signer <= .Recovery2 && c.size <= MAX_ENTRIES;
 }
 
 checkpoint_hash :: (c: Checkpoint) -> [32]u8 {
 	b := encode_checkpoint(c);
 	return crypto.blake3_derive(CHECKPOINT_CONTEXT, b);
+}
+
+// checkpoint_message is what a BLINCS key signs: the checkpoint's bytes under SIGNATURE_CONTEXT2 (BLINCS takes no context).
+checkpoint_message :: (c: Checkpoint) -> []u8 {
+	b := encode_checkpoint(c);
+	m := NewArray(SIGNATURE_CONTEXT2.count + CHECKPOINT_BYTES, u8, false,, temp);
+	memcpy(m.data, SIGNATURE_CONTEXT2.data, SIGNATURE_CONTEXT2.count);
+	memcpy(m.data + SIGNATURE_CONTEXT2.count, b.data, CHECKPOINT_BYTES);
+	return m;
 }
 
 history_root :: (peaks: [32][32]u8, size: u64) -> [32]u8 {
@@ -216,14 +280,24 @@ apply :: (v: *View, c: Checkpoint, sig: []u8, entries: [][]u8) -> Result {
 	first := v.checkpoint.sequence == 0;
 	n := v.*;
 	if !step(*n, entries, c.signer, first) return .Malformed;
-	if first {
+	if first && n.state.native {
+		if !same32(suite2.native_root(n.state.key2[0], suite2.identity_leaf(.Recovery, n.state.key2[1]), suite2.identity_leaf(.Policy, n.state.key[keys.Leaf.Policy])), c.root) return .Malformed;
+	} else if first {
 		l: [4][32]u8;
 		for 0..3 l[it] = keys.leaf_hash(xx it, n.state.key[it]);
 		if !same32(keys.root_of(l), c.root) return .Malformed;
 	}
 	before := ifx first then *n.state else *v.state; // The genesis checkpoint rotates nothing.
-	signer := before.key[ifx c.signer == .Recovery then keys.Leaf.Recovery else .Signing];
-	if !crypto.slhdsa_verify(signer, SIGNATURE_CONTEXT, encode_checkpoint(c), sig) return .Bad_Signature;
+	// Once an identity has BLINCS keys only they sign, and until then only SLH-DSA keys do.
+	blincs := c.signer >= .Signing2;
+	if blincs != before.has2 || sig.count != signer_signature_bytes(c.signer) return .Bad_Signature;
+	if blincs {
+		m := checkpoint_message(c);
+		if !crypto.blincs_verify(before.key2[ifx c.signer == .Recovery2 then 1 else 0], m, sig) return .Bad_Signature;
+	} else {
+		signer := before.key[ifx c.signer == .Recovery then keys.Leaf.Recovery else .Signing];
+		if !crypto.slhdsa_verify(signer, SIGNATURE_CONTEXT, encode_checkpoint(c), sig) return .Bad_Signature;
+	}
 	if !same32(history_root(n.peaks, n.checkpoint.size), c.history) || !same32(state_root(*n.state), c.state) return .Malformed;
 	n.checkpoint, n.hash = c, checkpoint_hash(c);
 	v.* = n;
@@ -252,11 +326,74 @@ create :: (k: keys.Keypair, expiry: s64) -> Log, bool {
 	return log, ok;
 }
 
+// genesis_leaves are the four public keys a suite v1 identity's root was made from (its log's first entry), which
+// a rotated identity needs to prove its root. false for a log with no suite v1 genesis.
+genesis_leaves :: (log: *Log) -> [4][32]u8, bool {
+	l: [4][32]u8;
+	if !log.entries.count || log.entries[0].count != GENESIS_BYTES || log.entries[0][0] != xx Kind.Genesis return l, false;
+	for 0..3 memcpy(l[it].data, log.entries[0].data + 1 + 32 * it, 32);
+	return l, true;
+}
+
+// create2 starts a native suite v2 identity's log with its genesis checkpoint, signed by its BLINCS signing key
+// (k2.cache must be filled: suite2.identity_generate or identity_open does it).
+create2 :: (k2: *suite2.Keys2, expiry: s64) -> Log, bool {
+	log: Log;
+	if k2.rotated return log, false;
+	log.view.checkpoint.root = k2.root;
+	zero: [32]u8;
+	add(*log, genesis2_entry(k2.signing_pub, k2.recovery_pub, zero));
+	ok := sign2(*log, k2.signing, k2.signing_pub, k2.cache, .Signing2, expiry);
+	return log, ok;
+}
+
+// move_to_suite2 logs a suite v1 identity's move to the BLINCS keys of k2 (suite2.identity_rotate): a Move2 entry in
+// a checkpoint k's SLH-DSA recovery key signs, which must be the log's current one. false, with the log unchanged,
+// if it isn't allowed. From then on the log is extended with sign2.
+move_to_suite2 :: (log: *Log, k: keys.Keypair, k2: suite2.Keys2, expiry: s64) -> bool {
+	signing_pub, recovery_pub, signing_sig, recovery_sig, ok := suite2.rotated_parts(k2.cert);
+	if !ok || !k.has_recovery || !same32(k2.root, log.view.checkpoint.root) return false;
+	add(log, move2_entry(signing_pub, recovery_pub, signing_sig, recovery_sig));
+	return sign(log, k.recovery, .Recovery, expiry);
+}
+
+// sync_log2 brings an identity's log in line with its BLINCS keys at startup: moves a suite v1 log to them when k2 is
+// a rotation of it (k is that identity's suite v1 keys; unused for a native k2), checks the log names k2's keys, and
+// renews a checkpoint near expiry with the BLINCS signing key, whose tree k2.cache must hold. "" or why not.
+sync_log2 :: (dir: string, log: *Log, k: keys.Keypair, k2: *suite2.Keys2, now_ms: s64) -> string {
+	if !same32(k2.root, log.view.checkpoint.root) return "The log is of another identity.";
+	if !log.view.state.has2 {
+		if !k2.rotated || !move_to_suite2(log, k, k2.*, now_ms + LOG_LIFETIME) return "The move to the new keys couldn't be logged.";
+		if !save_log(dir, k2.root, log) return "The authority log couldn't be saved.";
+	}
+	s := *log.view.state;
+	if memcmp(s.key2[0].data, k2.signing_pub.data, BLINCS_KEY) return "This identity's authority log names other new keys.";
+	if log.view.checkpoint.expiry < now_ms + LOG_RENEW_WITHIN {
+		if k2.cache.count != crypto.BLINCS_CACHE_BYTES || !sign2(log, k2.signing, k2.signing_pub, k2.cache, .Signing2, now_ms + LOG_LIFETIME) return "The authority log couldn't be renewed.";
+		if !save_log(dir, k2.root, log) return "The authority log couldn't be saved.";
+	}
+	return "";
+}
+
 add :: (log: *Log, entry: []u8) { array_add(*log.entries, array_copy(entry)); }
 
 // sign puts every entry added since the last checkpoint into a new one. SLH-DSA signing takes hundreds of
 // milliseconds: batch changes, and keep it off the UI thread. false drops those entries.
 sign :: (log: *Log, priv: [crypto.SLHDSA_PRIVATE_BYTES]u8, signer: Signer, expiry: s64) -> bool {
+	if signer >= .Signing2 return false;
+	none: [crypto.BLINCS_PRIVATE_BYTES]u8;
+	return sign_with(log, signer, expiry, priv, none, .[], .[]);
+}
+
+// sign2 is sign for a BLINCS key (signer Signing2 or Recovery2), with its public key and, to make signing fast, the
+// cached tree (BLINCS_CACHE_BYTES; empty works and takes seconds).
+sign2 :: (log: *Log, priv: [crypto.BLINCS_PRIVATE_BYTES]u8, pub: []u8, cache: []u8, signer: Signer, expiry: s64) -> bool {
+	if signer < .Signing2 return false;
+	slh: [crypto.SLHDSA_PRIVATE_BYTES]u8;
+	return sign_with(log, signer, expiry, slh, priv, pub, cache);
+}
+
+sign_with :: (log: *Log, signer: Signer, expiry: s64, priv: [crypto.SLHDSA_PRIVATE_BYTES]u8, priv2: [crypto.BLINCS_PRIVATE_BYTES]u8, pub2: []u8, cache: []u8) -> bool {
 	from := cast(int) log.view.checkpoint.size;
 	batch := array_view(log.entries, from, log.entries.count - from);
 	v := log.view;
@@ -265,8 +402,15 @@ sign :: (log: *Log, priv: [crypto.SLHDSA_PRIVATE_BYTES]u8, signer: Signer, expir
 	sig: []u8;
 	if ok {
 		c.size, c.history, c.state = v.checkpoint.size, history_root(v.peaks, v.checkpoint.size), state_root(*v.state);
-		sig = crypto.slhdsa_sign(priv, SIGNATURE_CONTEXT, encode_checkpoint(c),, temp);
-		ok = apply(*log.view, c, sig, batch) == .Ok;
+		if signer >= .Signing2 {
+			s, sok := crypto.blincs_sign(priv2, pub2, checkpoint_message(c), cache);
+			sig = NewArray(BLINCS_SIG, u8,, temp);
+			memcpy(sig.data, s.data, BLINCS_SIG);
+			ok = sok;
+		} else {
+			sig = crypto.slhdsa_sign(priv, SIGNATURE_CONTEXT, encode_checkpoint(c),, temp);
+		}
+		ok = ok && apply(*log.view, c, sig, batch) == .Ok;
 	}
 	if !ok {
 		for log.entries if it_index >= from array_free(it);
@@ -274,7 +418,7 @@ sign :: (log: *Log, priv: [crypto.SLHDSA_PRIVATE_BYTES]u8, signer: Signer, expir
 		return false;
 	}
 	b := encode_checkpoint(c);
-	s := NewArray(SIGNED_BYTES, u8);
+	s := NewArray(CHECKPOINT_BYTES + sig.count, u8);
 	memcpy(s.data, b.data, CHECKPOINT_BYTES);
 	memcpy(s.data + CHECKPOINT_BYTES, sig.data, sig.count);
 	array_add(*log.signed, s);
@@ -412,7 +556,7 @@ open_log :: (dir: string, k: keys.Keypair, now_ms: s64) -> Log, string {
 		free_log(*log);
 		return .{}, "This identity's authority log doesn't match its keys.";
 	}
-	if log.view.checkpoint.expiry < now_ms + LOG_RENEW_WITHIN && sign(*log, k.signing, .Signing, now_ms + LOG_LIFETIME) save_log(dir, k.root, *log);
+	if !s.has2 && log.view.checkpoint.expiry < now_ms + LOG_RENEW_WITHIN && sign(*log, k.signing, .Signing, now_ms + LOG_LIFETIME) save_log(dir, k.root, *log);
 	return log, "";
 }
 
@@ -428,8 +572,8 @@ open_log :: (dir: string, k: keys.Keypair, now_ms: s64) -> Log, string {
 Alg :: enum u8 {
 	None :: 0;
 	SLH_DSA_SHA2_128S :: 1; // 32-byte public keys, 7856-byte signatures: the identity's signing key today.
-	// 2 is reserved for BLINCS-128 (suite v2).
-	ED25519 :: 3; // A device's own signing key (E2E 8).
+	BLINCS_128 :: 2; // 48-byte public keys, 6656-byte signatures: suite v2's signing key, and a new device's own key. Signs DEVICE_CONTEXT then the body, as BLINCS has no context.
+	ED25519 :: 3; // A device's own signing key (E2E 8), before suite v2: those certificates stay valid.
 }
 
 CAP_LOGIN :: 1 << 0;         // Log in to servers as the identity.
@@ -461,6 +605,7 @@ Cert_Result :: enum u8 { Ok; Malformed; Unknown_Algorithm; Forbidden; Too_Long; 
 
 signature_bytes :: (alg: Alg) -> int {
 	if alg == .SLH_DSA_SHA2_128S return crypto.SLHDSA_SIGNATURE_BYTES;
+	if alg == .BLINCS_128 return BLINCS_SIG;
 	return 0;
 }
 
@@ -468,19 +613,8 @@ signature_bytes :: (alg: Alg) -> int {
 // milliseconds. Empty if the capabilities aren't all allowed, the lifetime is out of range, or the key
 // doesn't fit.
 issue_device_cert :: (k: keys.Keypair, device_alg: Alg, device_key: []u8, capabilities: u32, now_ms: s64, lifetime_ms := DEVICE_DEFAULT_LIFETIME) -> []u8 {
-	if capabilities & ~cast(u32) CAP_ALLOWED || !capabilities || lifetime_ms <= 0 || lifetime_ms > DEVICE_MAX_LIFETIME return .[];
-	if (device_alg != .SLH_DSA_SHA2_128S && device_alg != .ED25519) || device_key.count == 0 || device_key.count > MAX_DEVICE_KEY return .[];
-	n := device_key.count;
-	body_n := 36 + n + 4 + 8 + 8;
-	out := NewArray(body_n + crypto.SLHDSA_SIGNATURE_BYTES, u8, false);
-	out[0] = 1;
-	memcpy(out.data + 1, k.root.data, 32);
-	out[33], out[34], out[35] = xx Alg.SLH_DSA_SHA2_128S, xx device_alg, xx n;
-	memcpy(out.data + 36, device_key.data, n);
-	issued, expiry := now_ms, now_ms + lifetime_ms;
-	memcpy(out.data + 36 + n, *capabilities, 4);
-	memcpy(out.data + 40 + n, *issued, 8);
-	memcpy(out.data + 48 + n, *expiry, 8);
+	out, body_n := device_cert_body(k.root, .SLH_DSA_SHA2_128S, device_alg, device_key, capabilities, now_ms, lifetime_ms);
+	if !out.count return .[];
 	sig := crypto.slhdsa_sign(k.signing, DEVICE_CONTEXT, array_view(out, 0, body_n),, temp);
 	if sig.count != crypto.SLHDSA_SIGNATURE_BYTES {
 		array_free(out);
@@ -488,6 +622,46 @@ issue_device_cert :: (k: keys.Keypair, device_alg: Alg, device_key: []u8, capabi
 	}
 	memcpy(out.data + body_n, sig.data, sig.count);
 	return out;
+}
+
+// issue_device_cert2 is issue_device_cert for an identity with BLINCS keys (k2's tree must be filled: suite2.identity_open).
+// A device's own key may be BLINCS-128 too, for new devices.
+issue_device_cert2 :: (k2: *suite2.Keys2, device_alg: Alg, device_key: []u8, capabilities: u32, now_ms: s64, lifetime_ms := DEVICE_DEFAULT_LIFETIME) -> []u8 {
+	out, body_n := device_cert_body(k2.root, .BLINCS_128, device_alg, device_key, capabilities, now_ms, lifetime_ms);
+	if !out.count return .[];
+	sig, ok := crypto.blincs_sign(k2.signing, k2.signing_pub, device_message(array_view(out, 0, body_n)), k2.cache);
+	if !ok {
+		array_free(out);
+		return .[];
+	}
+	memcpy(out.data + body_n, sig.data, BLINCS_SIG);
+	return out;
+}
+
+// device_message is what a BLINCS key signs in a device certificate: DEVICE_CONTEXT, then the body.
+device_message :: (body: []u8) -> []u8 {
+	m := NewArray(DEVICE_CONTEXT.count + body.count, u8, false,, temp);
+	memcpy(m.data, DEVICE_CONTEXT.data, DEVICE_CONTEXT.count);
+	memcpy(m.data + DEVICE_CONTEXT.count, body.data, body.count);
+	return m;
+}
+
+// device_cert_body makes a certificate's bytes with room for its signature, in context.allocator, and its signed length.
+device_cert_body :: (root: [32]u8, sig_alg: Alg, device_alg: Alg, device_key: []u8, capabilities: u32, now_ms: s64, lifetime_ms: s64) -> []u8, int {
+	if capabilities & ~cast(u32) CAP_ALLOWED || !capabilities || lifetime_ms <= 0 || lifetime_ms > DEVICE_MAX_LIFETIME return .[], 0;
+	if (device_alg != .SLH_DSA_SHA2_128S && device_alg != .ED25519 && device_alg != .BLINCS_128) || device_key.count == 0 || device_key.count > MAX_DEVICE_KEY return .[], 0;
+	n := device_key.count;
+	body_n := 36 + n + 4 + 8 + 8;
+	out := NewArray(body_n + signature_bytes(sig_alg), u8, false);
+	out[0] = 1;
+	memcpy(out.data + 1, root.data, 32);
+	out[33], out[34], out[35] = xx sig_alg, xx device_alg, xx n;
+	memcpy(out.data + 36, device_key.data, n);
+	issued, expiry := now_ms, now_ms + lifetime_ms;
+	memcpy(out.data + 36 + n, *capabilities, 4);
+	memcpy(out.data + 40 + n, *issued, 8);
+	memcpy(out.data + 48 + n, *expiry, 8);
+	return out, body_n;
 }
 
 // parse_device_cert reads a certificate without checking its signature; body is the signed prefix.
@@ -500,7 +674,8 @@ parse_device_cert :: (data: []u8) -> Device_Cert, []u8, []u8, Cert_Result {
 	if n == 0 || n > MAX_DEVICE_KEY return c, .[], .[], .Malformed;
 	body_n := 36 + n + 4 + 8 + 8;
 	if data.count < body_n return c, .[], .[], .Malformed;
-	if c.signature_alg != .SLH_DSA_SHA2_128S || c.device_alg != .SLH_DSA_SHA2_128S && c.device_alg != .ED25519 return c, .[], .[], .Unknown_Algorithm;
+	if c.signature_alg != .SLH_DSA_SHA2_128S && c.signature_alg != .BLINCS_128 return c, .[], .[], .Unknown_Algorithm;
+	if c.device_alg != .SLH_DSA_SHA2_128S && c.device_alg != .ED25519 && c.device_alg != .BLINCS_128 return c, .[], .[], .Unknown_Algorithm;
 	if data.count != body_n + signature_bytes(c.signature_alg) return c, .[], .[], .Malformed;
 	memcpy(c.device_key.data, data.data + 36, n);
 	c.device_key_count = n;
@@ -513,12 +688,31 @@ parse_device_cert :: (data: []u8) -> Device_Cert, []u8, []u8, Cert_Result {
 // verify_device_cert checks a certificate against the signing key the identity's state holds (the log's
 // View.state.key for Signing) at now_ms.
 verify_device_cert :: (data: []u8, root: [32]u8, signing_pub: [32]u8, now_ms: s64) -> Device_Cert, Cert_Result {
+	c, r := verify_device_cert_key(data, root, signing_pub, now_ms);
+	return c, r;
+}
+
+// verify_device_cert_state checks a certificate against the signing key its own algorithm names in an identity's
+// state: the SLH-DSA one, or the BLINCS one once the identity has moved.
+verify_device_cert_state :: (data: []u8, root: [32]u8, s: *State, now_ms: s64) -> Device_Cert, Cert_Result {
+	key: []u8 = s.key[keys.Leaf.Signing];
+	if data.count > 33 && data[33] == xx Alg.BLINCS_128 key = s.key2[0];
+	c, r := verify_device_cert_key(data, root, key, now_ms);
+	return c, r;
+}
+
+// verify_device_cert_key is verify_device_cert for a signing key of either algorithm; its length must fit the certificate's.
+verify_device_cert_key :: (data: []u8, root: [32]u8, signing_pub: []u8, now_ms: s64) -> Device_Cert, Cert_Result {
 	c, body, sig, r := parse_device_cert(data);
 	if r != .Ok return c, r;
 	if !same32(c.root, root) return c, .Wrong_Identity;
 	if c.capabilities & ~cast(u32) CAP_ALLOWED || !c.capabilities return c, .Forbidden;
 	if c.expiry <= c.issued || c.expiry - c.issued > DEVICE_MAX_LIFETIME return c, .Too_Long;
-	if !crypto.slhdsa_verify(signing_pub, DEVICE_CONTEXT, body, sig) return c, .Bad_Signature;
+	if c.signature_alg == .BLINCS_128 {
+		if signing_pub.count != BLINCS_KEY || !crypto.blincs_verify(signing_pub, device_message(body), sig) return c, .Bad_Signature;
+	} else if signing_pub.count != 32 || !crypto.slhdsa_verify(signing_pub, DEVICE_CONTEXT, body, sig) {
+		return c, .Bad_Signature;
+	}
 	if c.issued > now_ms + DEVICE_SKEW return c, .Not_Yet;
 	if c.expiry <= now_ms return c, .Expired;
 	return c, .Ok;
@@ -537,20 +731,31 @@ renew_device_cert :: (k: keys.Keypair, cert: []u8, now_ms: s64) -> []u8 {
 	return issue_device_cert(k, c.device_alg, array_view(c.device_key, 0, c.device_key_count), c.capabilities, now_ms);
 }
 
-// A computer's own device state for one identity: an Ed25519 device key and the certificate the identity's
-// signing key issued for it, kept as <dir>/device/<root>.dev: "fcdevv1\n", the 64-byte private key, a u16
-// certificate length, the certificate, then BLAKE3 of everything before it; wrapped like a key file. Only the
-// certificate is public. It isn't precious (a new device key does as well), so a damaged file is set aside and
-// remade.
+// A computer's own device state for one identity: a device key and the certificate the identity's signing key
+// issued for it, kept as <dir>/device/<root>.dev and wrapped like a key file. Only the certificate is public. It
+// isn't precious (a new device key does as well), so a damaged file is set aside and remade. Two layouts, each
+// ending with BLAKE3 of everything before it:
+//     "fcdevv1\n", the Ed25519 key (64 bytes), a u16 certificate length, the certificate.
+//     "fcdevv2\n", the BLINCS-128 private key (64 bytes), its public key (u8 length, then it), a u16 certificate
+//     length, the certificate. New devices use it once their identity has BLINCS keys; a v1 file stays readable.
 DEVICE_MAGIC :: "fcdevv1\n";
+DEVICE_MAGIC2 :: "fcdevv2\n";
 
 // open_device makes the device key and certificate on first use and renews the certificate when fewer than
 // DEVICE_RENEW_WITHIN remain, or remakes it when it no longer verifies (expired, or the identity's signing key
 // rotated). It returns the current certificate, and "" or why not. Signing takes hundreds of milliseconds, so
 // call it off the UI thread, and not twice at once for one identity.
-open_device :: (dir: string, k: keys.Keypair, now_ms: s64) -> Device_Cert, string {
+//
+// With k2 (an identity's BLINCS keys, its tree filled) a new device key is BLINCS-128 and its certificate is signed
+// by the BLINCS signing key; a device made before, with an Ed25519 key, is set aside beside its file (still
+// verifiable, since nothing is deleted) and replaced, as an old signing key signs nothing new. Without k2 a
+// BLINCS device is left alone and returned as it is.
+open_device :: (dir: string, k: keys.Keypair, now_ms: s64, k2: *suite2.Keys2 = null) -> Device_Cert, string {
 	path := tprint("%/device/%.dev", dir, keys.root_hex(k.root));
 	priv: [64]u8;
+	pub: [64]u8;
+	pub_n := 0;
+	dev_alg := Alg.None;
 	defer crypto.zero(*priv);
 	cert: []u8;
 	defer array_free(cert);
@@ -562,29 +767,67 @@ open_device :: (dir: string, k: keys.Keypair, now_ms: s64) -> Device_Cert, strin
 		plain, uok := keys.unwrap_secret(cast([]u8) data);
 		defer if plain.data != data.data { crypto.zero(plain); array_free(plain); }
 		if !uok return .{}, "This computer user can't unlock the device file.";
-		n := cast(int) 0;
-		if plain.count >= 8 + 64 + 2 + 32 {
+		n, cert_at := 0, 0;
+		if plain.count >= 8 + 64 + 2 + 32 && to_string(plain.data, 8) == DEVICE_MAGIC {
 			n = (cast(int) plain[72]) | ((cast(int) plain[73]) << 8);
-			have = to_string(plain.data, 8) == DEVICE_MAGIC && plain.count == 74 + n + 32 && same32(crypto.blake3(array_view(plain, 0, plain.count - 32)), (cast(*[32]u8) (plain.data + plain.count - 32)).*);
+			cert_at = 74;
+			have = plain.count == 74 + n + 32;
+			if have { dev_alg = .ED25519; pub_n = 32; memcpy(pub.data, plain.data + 40, 32); }
+		} else if plain.count >= 8 + 64 + 1 + 2 + 32 && to_string(plain.data, 8) == DEVICE_MAGIC2 {
+			pub_n = cast(int) plain[72];
+			if pub_n == BLINCS_KEY && plain.count >= 8 + 64 + 1 + pub_n + 2 + 32 {
+				n = (cast(int) plain[73 + pub_n]) | ((cast(int) plain[74 + pub_n]) << 8);
+				cert_at = 75 + pub_n;
+				have = plain.count == cert_at + n + 32;
+				if have { dev_alg = .BLINCS_128; memcpy(pub.data, plain.data + 73, pub_n); }
+			}
 		}
+		have = have && same32(crypto.blake3(array_view(plain, 0, plain.count - 32)), (cast(*[32]u8) (plain.data + plain.count - 32)).*);
 		if have {
 			memcpy(priv.data, plain.data + 8, 64);
-			cert = array_copy(array_view(plain, 74, n));
+			cert = array_copy(array_view(plain, cert_at, n));
 		} else {
 			file_move(path, tprint("%.damaged-%", path, now_ms));
 		}
 	}
+	use2 := k2 != null && k2.cache.count == crypto.BLINCS_CACHE_BYTES && k2.cert.count > 0;
+	if have && dev_alg == .BLINCS_128 && !use2 {
+		c, _, _, r := parse_device_cert(cert);
+		return c, ifx r == .Ok then "" else "The device certificate doesn't verify.";
+	}
+	if have && use2 && dev_alg != .BLINCS_128 {
+		file_move(path, tprint("%.ed25519-%", path, now_ms));
+		have = false;
+	}
 	fresh := !have;
-	pub: [32]u8;
-	if have memcpy(pub.data, priv.data + 32, 32);
-	else priv, pub = crypto.ed25519_generate();
-	c, r := verify_device_cert(cert, k.root, k.signing_pub, now_ms);
-	if r != .Ok || !have || memcmp(c.device_key.data, pub.data, 32) || c.device_key_count != 32 {
+	if !have {
+		if use2 {
+			bpriv, bpub := crypto.blincs_generate();
+			priv = bpriv;
+			dev_alg = .BLINCS_128;
+			pub_n = BLINCS_KEY;
+			memcpy(pub.data, bpub.data, BLINCS_KEY);
+		} else {
+			epriv, epub := crypto.ed25519_generate();
+			priv = epriv;
+			dev_alg = .ED25519;
+			pub_n = 32;
+			memcpy(pub.data, epub.data, 32);
+		}
+	}
+	verify :: (cert: []u8) -> Device_Cert, Cert_Result #expand {
+		key: []u8 = `k.signing_pub;
+		if `use2 key = `k2.signing_pub;
+		c, r := verify_device_cert_key(cert, `k.root, key, `now_ms);
+		return c, r;
+	}
+	c, r := verify(cert);
+	if r != .Ok || !have || memcmp(c.device_key.data, pub.data, pub_n) || c.device_key_count != pub_n {
 		array_free(cert);
-		cert = issue_device_cert(k, .ED25519, pub, CAP_ALLOWED, now_ms);
+		cert = ifx use2 then issue_device_cert2(k2, dev_alg, array_view(pub, 0, pub_n), CAP_ALLOWED, now_ms) else issue_device_cert(k, dev_alg, array_view(pub, 0, pub_n), CAP_ALLOWED, now_ms);
 		fresh = true;
 	} else if device_cert_needs_renewal(c, now_ms) {
-		renewed := renew_device_cert(k, cert, now_ms);
+		renewed := ifx use2 then issue_device_cert2(k2, dev_alg, array_view(pub, 0, pub_n), c.capabilities, now_ms) else renew_device_cert(k, cert, now_ms);
 		if renewed.count {
 			array_free(cert);
 			cert = renewed;
@@ -593,12 +836,16 @@ open_device :: (dir: string, k: keys.Keypair, now_ms: s64) -> Device_Cert, strin
 	}
 	if !cert.count return .{}, "The device certificate couldn't be made.";
 	if fresh {
-		plain := NewArray(74 + cert.count + 32, u8, false);
+		v2 := dev_alg == .BLINCS_128;
+		head := ifx v2 then 8 + 64 + 1 + pub_n + 2 else 74;
+		plain := NewArray(head + cert.count + 32, u8, false);
 		defer { crypto.zero(plain); array_free(plain); }
-		memcpy(plain.data, DEVICE_MAGIC.data, 8);
+		memcpy(plain.data, (ifx v2 then DEVICE_MAGIC2 else DEVICE_MAGIC).data, 8);
 		memcpy(plain.data + 8, priv.data, 64);
-		plain[72], plain[73] = xx (cert.count & 0xFF), xx (cert.count >> 8);
-		memcpy(plain.data + 74, cert.data, cert.count);
+		at := 72;
+		if v2 { plain[at] = xx pub_n; memcpy(plain.data + at + 1, pub.data, pub_n); at += 1 + pub_n; }
+		plain[at], plain[at + 1] = xx (cert.count & 0xFF), xx (cert.count >> 8);
+		memcpy(plain.data + at + 2, cert.data, cert.count);
 		h := crypto.blake3(array_view(plain, 0, plain.count - 32));
 		memcpy(plain.data + plain.count - 32, h.data, 32);
 		wrapped, wok := keys.wrap_secret(plain);
@@ -606,7 +853,7 @@ open_device :: (dir: string, k: keys.Keypair, now_ms: s64) -> Device_Cert, strin
 		make_directory_if_it_does_not_exist(tprint("%/device", dir), recursive = true);
 		if !wok || !keys.write_durable(path, wrapped) return .{}, "The device key couldn't be written to disk.";
 	}
-	c, r = verify_device_cert(cert, k.root, k.signing_pub, now_ms);
+	c, r = verify(cert);
 	return c, ifx r == .Ok then "" else "The device certificate doesn't verify.";
 }
 
@@ -643,7 +890,7 @@ load :: (root: [32]u8, data: []u8) -> Log, bool {
 		if apply(*log.view, it.checkpoint, it.signature, it.entries) != .Ok { free_log(*log); return log, false; }
 		for e: it.entries add(*log, e);
 		b := encode_checkpoint(it.checkpoint);
-		s := NewArray(SIGNED_BYTES, u8);
+		s := NewArray(CHECKPOINT_BYTES + it.signature.count, u8);
 		memcpy(s.data, b.data, CHECKPOINT_BYTES);
 		memcpy(s.data + CHECKPOINT_BYTES, it.signature.data, it.signature.count);
 		array_add(*log.signed, s);
@@ -698,17 +945,41 @@ Update_Item :: struct {
 // step applies entries to n: the state they set and the history they grow. false on any entry that is
 // malformed or not allowed where it is.
 step :: (n: *View, entries: [][]u8, signer: Signer, first: bool) -> bool {
-	if first && (!entries.count || entries[0].count != GENESIS_BYTES || entries[0][0] != xx Kind.Genesis) return false;
+	if first {
+		if !entries.count || !entries[0].count return false;
+		g := entries[0];
+		if !(g[0] == xx Kind.Genesis && g.count == GENESIS_BYTES) && !(g[0] == xx Kind.Genesis2 && g.count == GENESIS2_BYTES) return false;
+	}
+	none: [32]u8;
 	for e: entries {
 		if !e.count return false;
 		if cast(Kind) e[0] == {
 			case .Genesis;
 				if !first || it_index != 0 return false;
 				for 0..3 memcpy(n.state.key[it].data, e.data + 1 + 32 * it, 32);
-				none: [32]u8;
 				n.state.policy_m = ifx same32(n.state.key[keys.Leaf.Policy], none) then cast(u8) 1 else cast(u8) 255;
+			case .Genesis2;
+				if !first || it_index != 0 || e[1] != xx Alg.BLINCS_128 return false;
+				memcpy(n.state.key2[0].data, e.data + 2, BLINCS_KEY);
+				memcpy(n.state.key2[1].data, e.data + 2 + BLINCS_KEY, BLINCS_KEY);
+				memcpy(n.state.key[keys.Leaf.Policy].data, e.data + 2 + 2 * BLINCS_KEY, 32);
+				n.state.policy_m = ifx same32(n.state.key[keys.Leaf.Policy], none) then cast(u8) 1 else cast(u8) 255;
+				n.state.has2, n.state.native = true, true;
+			case .Move2;
+				if e.count != MOVE2_BYTES || e[1] != xx Alg.BLINCS_128 || signer != .Recovery || first || n.state.has2 || !same32(n.state.key[keys.Leaf.Policy], none) return false;
+				signing_pub := array_view(e, 2, BLINCS_KEY);
+				recovery_pub := array_view(e, 2 + BLINCS_KEY, BLINCS_KEY);
+				m := suite2.rotate_message(n.checkpoint.root, signing_pub, recovery_pub);
+				if !crypto.blincs_verify(signing_pub, m, array_view(e, 2 + 2 * BLINCS_KEY, BLINCS_SIG)) return false;
+				if !crypto.blincs_verify(recovery_pub, m, array_view(e, 2 + 2 * BLINCS_KEY + BLINCS_SIG, BLINCS_SIG)) return false;
+				memcpy(n.state.key2[0].data, signing_pub.data, BLINCS_KEY);
+				memcpy(n.state.key2[1].data, recovery_pub.data, BLINCS_KEY);
+				n.state.has2 = true;
+			case .Rotate2;
+				if e.count != ROTATE2_BYTES || e[1] > 1 || e[2] != xx Alg.BLINCS_128 || signer != .Recovery2 || first || !n.state.has2 return false;
+				memcpy(n.state.key2[e[1]].data, e.data + 3, BLINCS_KEY);
 			case .Rotate;
-				if e.count != 34 || e[1] > xx keys.Leaf.Recovery || signer != .Recovery || first return false;
+				if e.count != 34 || e[1] > xx keys.Leaf.Recovery || signer != .Recovery || first || n.state.has2 return false;
 				memcpy(n.state.key[e[1]].data, e.data + 2, 32);
 			case .Address;
 				if e.count < 3 || (e[1] != 4 && e[1] != 6) || e[2] > MAX_ADDRESS || e.count != 3 + cast(int) e[2] return false;
@@ -720,7 +991,7 @@ step :: (n: *View, entries: [][]u8, signer: Signer, first: bool) -> bool {
 				if e.count != 33 return false;
 				memcpy(n.state.certificate.data, e.data + 1, 32);
 			case .Policy;
-				if first || signer != .Recovery || e.count < 4 || e[1] != 1 return false;
+				if first || signer != .Recovery || n.state.has2 || e.count < 4 || e[1] != 1 return false;
 				m, count := cast(int) e[2], cast(int) e[3];
 				if count > MAX_POLICY_KEYS || e.count != 4 + 32 * count || m < 2 || m > count || m <= cast(int) n.state.policy_m return false;
 				mine := false;
@@ -787,7 +1058,7 @@ parse_update :: (data: []u8) -> []Update_Item, bool {
 	for * items {
 		c: bool;
 		it.checkpoint, c = decode_checkpoint(bytes(CHECKPOINT_BYTES));
-		it.signature = bytes(crypto.SLHDSA_SIGNATURE_BYTES);
+		it.signature = bytes(signer_signature_bytes(it.checkpoint.signer));
 		m := get_u16();
 		if !ok || !c || m > MAX_BATCH return .[], false;
 		it.entries = NewArray(m, []u8,, temp);
@@ -804,10 +1075,20 @@ state_items :: (s: *State) -> []Item {
 		k := crypto.blake3_derive(STATE_KEY_CONTEXT, xx name);
 		array_add(*`items, .{k, state_leaf(k, value)});
 	}
-	put("key/signing", s.key[0]);
-	put("key/exchange", s.key[1]);
-	put("key/recovery", s.key[2]);
+	if !s.native {
+		put("key/signing", s.key[0]);
+		put("key/exchange", s.key[1]);
+		put("key/recovery", s.key[2]);
+	}
 	put("key/policy", s.key[3]);
+	if s.has2 {
+		v: [1 + BLINCS_KEY]u8;
+		v[0] = xx Alg.BLINCS_128;
+		memcpy(v.data + 1, s.key2[0].data, BLINCS_KEY);
+		put("key2/signing", v);
+		memcpy(v.data + 1, s.key2[1].data, BLINCS_KEY);
+		put("key2/recovery", v);
+	}
 	if s.address_count[0] put("address/4", array_view(s.address[0], 0, s.address_count[0]));
 	if s.address_count[1] put("address/6", array_view(s.address[1], 0, s.address_count[1]));
 	none: [32]u8;
