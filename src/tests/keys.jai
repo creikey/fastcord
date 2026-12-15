@@ -65,6 +65,102 @@ main :: () {
 	check(keys.trash(dir, k.root), "trash");
 	check(keys.load(dir).count == 0 && file_list(tprint("%/trash", dir)).count == 3, "trashed, nothing deleted");
 
+	// Startup never replaces keys it can't open. Only a folder with no .key file gets a new identity.
+	d2 := "build/keys_test_start";
+	delete_directory(d2);
+	problems: [..]keys.Problem;
+	first, made, saved := keys.start(d2, *problems);
+	check(made && saved && first.count == 1 && problems.count == 0 && keys.key_file_count(d2) == 2, "an empty folder gets a new identity");
+	again, made2, _ := keys.start(d2, *problems);
+	check(!made2 && again.count == 1 && same(again[0].root, first[0].root) && problems.count == 0, "a restart loads it and makes no other");
+	f2 := tprint("%/%.key", d2, keys.root_hex(first[0].root));
+	c2 := tprint("%/copy/%.key", d2, keys.root_hex(first[0].root));
+	write_entire_file(f2, "garbage");
+	oneleft, made3, _ := keys.start(d2, *problems);
+	check(!made3 && oneleft.count == 1 && problems.count == 0, "one damaged copy still loads from the other");
+	write_entire_file(f2, "garbage");
+	write_entire_file(c2, "also garbage");
+	problems.count = 0;
+	none, made4, _ := keys.start(d2, *problems);
+	check(!made4 && none.count == 0 && problems.count == 1 && problems[0].reason != "", "keys that exist but can't be opened are reported");
+	n_after, _ := read_entire_file(f2);
+	check(n_after == "garbage" && keys.key_file_count(d2) == 2, "and are left alone, with no new identity beside them");
+	// Rewrite the folder as a newer build would and see the file kept: an unknown magic isn't a key.
+	write_entire_file(f2, "fckeyv9\n0123456789");
+	problems.count = 0;
+	_, made5, _ := keys.start(d2, *problems);
+	check(!made5 && problems.count == 1, "a newer format is refused, not replaced");
+	// A folder holding only a stray .key in the copy folder counts too.
+	d3 := "build/keys_test_copy_only";
+	delete_directory(d3);
+	make_directory_if_it_does_not_exist(tprint("%/copy", d3), recursive = true);
+	write_entire_file(tprint("%/copy/abc.key", d3), "x");
+	problems.count = 0;
+	_, made6, _ := keys.start(d3, *problems);
+	check(!made6 && problems.count == 1, "a .key only in the copy folder still blocks a new identity");
+
+	// Portable export and import.
+	xk := keys.generate("Export me");
+	extra := cast([]u8) "the authority log, as the caller keeps it";
+	x := keys.export_keypair(xk, extra, "correct horse", 10);
+	xroot, xok := keys.export_root(x);
+	check(xok && same(xroot, xk.root), "an export names its root");
+	imp, got_extra, err := keys.import_keypair(x, "correct horse");
+	check(!err && same(imp.root, xk.root) && same(imp.signing, xk.signing) && same(imp.recovery, xk.recovery) && imp.name == "Export me" && cast(string) got_extra == "the authority log, as the caller keeps it", tprint("export and import round trip (%)", err));
+	_, _, err = keys.import_keypair(x, "wrong");
+	check(err != "", "a wrong passphrase fails");
+	for i: int.[0, 9, 20, 39, 40, 50, 70, x.count - 1] {
+		x[i] ^= 1;
+		_, _, err = keys.import_keypair(x, "correct horse");
+		check(err != "", tprint("an export with byte % changed fails", i));
+		x[i] ^= 1;
+	}
+	_, _, err = keys.import_keypair(array_view(x, 0, x.count - 1), "correct horse");
+	check(err != "", "a truncated export fails");
+	// The root in the header is part of what's sealed: moving a valid payload under another root fails.
+	other := keys.generate("Other");
+	swapped := array_copy(x);
+	memcpy(swapped.data + 8, other.root.data, 32);
+	_, _, err = keys.import_keypair(swapped, "correct horse");
+	check(err != "", "an export relabelled with another root fails");
+	rec_file := keys.export_recovery(xk, "correct horse", 10);
+	_, _, err = keys.import_keypair(rec_file, "correct horse");
+	check(err != "", "a recovery export isn't a keypair export");
+
+	// A rotated key survives an export.
+	rk := keys.generate("Rotated");
+	rk.signing, rk.signing_pub = crypto.slhdsa_generate();
+	rk.rotated = true;
+	rimp, _, err3 := keys.import_keypair(keys.export_keypair(rk, .[], "pw", 10), "pw");
+	check(!err3 && rimp.rotated && same(rimp.signing_pub, rk.signing_pub), "a rotated key exports and imports");
+
+	// The recovery key's export, then removal from disk.
+	rdir := "build/keys_test_recovery";
+	delete_directory(rdir);
+	rpath := "build/keys_test_recovery_export.bin";
+	file_delete(rpath);
+	check(keys.save(rdir, xk), "saved");
+	rk2 := xk;
+	err = keys.remove_recovery(rdir, *rk2, rpath, "recovery pass", 10);
+	check(!err && !rk2.has_recovery && file_exists(rpath), tprint("recovery key exported and removed (%)", err));
+	disk := keys.load(rdir);
+	zeros: [64]u8;
+	check(disk.count == 1 && !disk[0].has_recovery && same(disk[0].recovery, zeros) && same(disk[0].root, xk.root) && same(disk[0].signing, xk.signing), "the file on disk has no recovery key");
+	err = keys.remove_recovery(rdir, *rk2, rpath, "recovery pass", 10);
+	check(err != "", "there is nothing left to remove");
+	rk3 := xk;
+	err = keys.remove_recovery(rdir, *rk3, rpath, "recovery pass", 10);
+	check(err != "" && rk3.has_recovery, "an existing file isn't replaced, and the key stays");
+	exported, eok := read_entire_file(rpath);
+	back := disk[0];
+	err = keys.import_recovery(*back, cast([]u8) exported, "wrong");
+	check(err != "" && !back.has_recovery, "the wrong passphrase doesn't restore it");
+	err = keys.import_recovery(*back, cast([]u8) exported, "recovery pass");
+	check(eok && !err && back.has_recovery && same(back.recovery, xk.recovery), "the exported recovery key restores");
+	nb := other;
+	err = keys.import_recovery(*nb, cast([]u8) exported, "recovery pass");
+	check(err != "", "it doesn't restore onto another identity");
+
 	// scrypt: RFC 7914's vectors, then DAVE's fingerprint shape (from Python's hashlib.scrypt).
 	hex :: (b: []u8) -> string {
 		s := talloc_string(b.count * 2);

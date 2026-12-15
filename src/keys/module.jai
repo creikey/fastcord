@@ -26,6 +26,7 @@ Keypair :: struct {
 	exchange: [32]u8;
 	recovery: [crypto.SLHDSA_PRIVATE_BYTES]u8; // Zero once exported and removed from disk.
 	has_recovery: bool;
+	rotated: bool; // A rotate record changed a key or the policy: the keys no longer make root, and the authority log vouches for them.
 	policy: [32]u8;
 	signing_pub: [32]u8;
 	exchange_pub: [32]u8;
@@ -94,7 +95,7 @@ free_keypair :: (k: *Keypair) {
 }
 
 // The file format, v1. Plain:
-//     "fckeyv1\n", flags (bit 0: recovery private key present), name length, name,
+//     "fckeyv1\n", flags (bit 0: recovery private key present, bit 1: rotated), name length, name,
 //     signing private key, X25519 private key, recovery public key, recovery private key (zeros when
 //     absent), policy, root, then BLAKE3 of everything before it.
 // At rest on Windows the whole plain file is wrapped with DPAPI behind "fckeyw1\n".
@@ -109,7 +110,7 @@ encode :: (k: Keypair) -> []u8 {
 	p := out.data;
 	put :: (src: *void, count: int) #expand { memcpy(`p, src, count); `p += count; }
 	put(PLAIN_MAGIC.data, 8);
-	p[0] = xx ifx k.has_recovery then 1 else 0;
+	p[0] = xx ((ifx k.has_recovery then 1 else 0) | (ifx k.rotated then 2 else 0));
 	p[1] = xx name.count;
 	p += 2;
 	put(name.data, name.count);
@@ -135,6 +136,7 @@ decode :: (b: []u8) -> Keypair, bool {
 	p := b.data + 10;
 	take :: (dst: *void, count: int) #expand { memcpy(dst, `p, count); `p += count; }
 	k.has_recovery = (b[8] & 1) != 0;
+	k.rotated = (b[8] & 2) != 0;
 	k.name = copy_string(.{name_len, p});
 	p += name_len;
 	take(k.signing.data, 64);
@@ -145,7 +147,7 @@ decode :: (b: []u8) -> Keypair, bool {
 	take(k.root.data, 32);
 	k.signing_pub = crypto.slhdsa_public(k.signing);
 	k.exchange_pub = crypto.x25519_public(k.exchange);
-	ok := same(root_of(leaves(k)), k.root);
+	ok := k.rotated || same(root_of(leaves(k)), k.root);
 	if k.has_recovery ok &&= same(crypto.slhdsa_public(k.recovery), k.recovery_pub);
 	if !ok free_keypair(*k);
 	return k, ok;
@@ -241,6 +243,108 @@ lp_join :: (label: string, parts: ..string) -> []u8 {
 	return out;
 }
 
+// Portable exports (TODO.md "Keys"): a file sealed under a passphrase, which another machine can import.
+// Format v1, frozen: the magic, the identity's root in the clear (so import says what the file holds and
+// checks that the keys inside make it), the password slot's params (SLOT_PARAMS_BYTES), then the slot's box.
+// An export's box holds a u32 LE key file length, the plain key file (encode) and then `extra`, which the
+// caller fills with the authority log (authority.update(log, 0)). A recovery export's box holds the recovery
+// private key then its public key. The slot's store name differs per kind and its id is the root, so
+// neither a changed root header nor the other kind of file will open.
+EXPORT_MAGIC :: "fckeyx1\n";
+RECOVERY_MAGIC :: "fcrecx1\n";
+EXPORT_MAX :: 1 << 26;
+EXPORT_HEAD :: 8 + 32 + SLOT_PARAMS_BYTES;
+
+// export_keypair is in context.allocator. It runs scrypt: never on the UI thread.
+export_keypair :: (k: Keypair, extra: []u8, password: string, log2_n := SCRYPT_LOG2_N) -> []u8 {
+	key := encode(k);
+	defer { crypto.zero(key); array_free(key); }
+	plain := NewArray(4 + key.count + extra.count, u8, false);
+	defer { crypto.zero(plain); array_free(plain); }
+	n := key.count;
+	for 0..3 plain[it] = xx ((n >> (8 * it)) & 0xFF);
+	memcpy(plain.data + 4, key.data, key.count);
+	if extra.count memcpy(plain.data + 4 + key.count, extra.data, extra.count);
+	return seal_export(EXPORT_MAGIC, k.root, plain, password, log2_n);
+}
+
+// export_root names the identity an export holds, without the passphrase.
+export_root :: (data: []u8, magic := EXPORT_MAGIC) -> [32]u8, bool {
+	root: [32]u8;
+	if data.count < EXPORT_HEAD + BOX_OVERHEAD || data.count > EXPORT_MAX || to_string(data.data, 8) != magic return root, false;
+	memcpy(root.data, data.data + 8, 32);
+	return root, true;
+}
+
+// import_keypair opens an export: the keypair, `extra` in context.allocator, and "" or why not.
+import_keypair :: (data: []u8, password: string) -> Keypair, []u8, string {
+	root, plain, err := open_export(EXPORT_MAGIC, data, password);
+	if err return .{}, .[], err;
+	defer { crypto.zero(plain); array_free(plain); }
+	n := 0;
+	if plain.count >= 4 for 0..3 n |= (cast(int) plain[it]) << (8 * it);
+	if plain.count < 4 || n > plain.count - 4 return .{}, .[], DAMAGED_EXPORT;
+	k, ok := decode(array_view(plain, 4, n));
+	if !ok || !same(k.root, root) {
+		if ok free_keypair(*k);
+		return .{}, .[], DAMAGED_EXPORT;
+	}
+	return k, array_copy(array_view(plain, 4 + n, plain.count - 4 - n)), "";
+}
+
+// export_recovery is in context.allocator; k must still hold its recovery key.
+export_recovery :: (k: Keypair, password: string, log2_n := SCRYPT_LOG2_N) -> []u8 {
+	plain: [96]u8;
+	defer crypto.zero(*plain);
+	memcpy(plain.data, k.recovery.data, 64);
+	memcpy(plain.data + 64, k.recovery_pub.data, 32);
+	return seal_export(RECOVERY_MAGIC, k.root, plain, password, log2_n);
+}
+
+// import_recovery gives k its recovery key back from an export of it, after checking the root and that the
+// key is the one k's identity holds. "" or why not.
+import_recovery :: (k: *Keypair, data: []u8, password: string) -> string {
+	root, plain, err := open_export(RECOVERY_MAGIC, data, password);
+	if err return err;
+	defer { crypto.zero(plain); array_free(plain); }
+	if plain.count != 96 || !same(root, k.root) return "That recovery key belongs to another identity.";
+	priv: [crypto.SLHDSA_PRIVATE_BYTES]u8;
+	defer crypto.zero(*priv);
+	memcpy(priv.data, plain.data, 64);
+	if !same(crypto.slhdsa_public(priv), k.recovery_pub) return "That recovery key belongs to another identity.";
+	k.recovery, k.has_recovery = priv, true;
+	return "";
+}
+
+// remove_recovery writes the recovery key to a new file at path, reads it back and opens it with the
+// passphrase, and only then drops it from k and from dir: the exported file is then its only copy.
+// Refuses to replace a file. "" or why not. Runs scrypt: never on the UI thread.
+remove_recovery :: (dir: string, k: *Keypair, path: string, password: string, log2_n := SCRYPT_LOG2_N) -> string {
+	if !k.has_recovery return "There is no recovery key on this computer.";
+	if file_exists(path) return "That file already exists.";
+	data := export_recovery(k.*, password, log2_n);
+	defer array_free(data);
+	if !write_durable(path, data) return "The file couldn't be written.";
+	back, rok := read_entire_file(path, log_errors = false);
+	defer free(back);
+	probe := k.*;
+	crypto.zero(*probe.recovery);
+	probe.has_recovery = false;
+	err := ifx rok then import_recovery(*probe, cast([]u8) back, password) else "The file couldn't be read back.";
+	good := !err && same(probe.recovery_pub, k.recovery_pub) && crypto.constant_time_equal(probe.recovery, k.recovery);
+	crypto.zero(*probe);
+	if !good return ifx err then err else "The exported file didn't check out.";
+	gone := k.*;
+	crypto.zero(*gone.recovery);
+	gone.has_recovery = false;
+	if !save(dir, gone) return "The key couldn't be saved without its recovery key.";
+	k.has_recovery = false;
+	crypto.zero(*k.recovery);
+	return "";
+}
+
+DAMAGED_EXPORT :: "The file is damaged, or its keys don't match its identity.";
+
 // Storage: <dir>/<root>.key, a second copy in <dir>/copy/, and <dir>/trash/ for removed keys.
 // fastcord never deletes a key file. dir lives beside <state>, never inside it, so resetting
 // settings or deleting <state> leaves the keys alone.
@@ -263,8 +367,40 @@ save :: (dir: string, k: Keypair) -> bool {
 	return ok;
 }
 
-// load reads every keypair under dir and repairs a missing or damaged copy from the other one.
+// Problem is a key file that couldn't be opened, and why. file is its name and reason a plain sentence.
+Problem :: struct { file: string; reason: string; }
+
+// key_file_count is how many .key files dir holds, counting its copy folder, whether or not they open. Only a
+// folder with none may get a new identity: any other means keys exist that fastcord can't read right now.
+key_file_count :: (dir: string) -> int {
+	n := 0;
+	for sub: string.["", "/copy"] for file_list(tprint("%1%2", dir, sub),, temp) if ends_with(it, ".key") n += 1;
+	return n;
+}
+
 load :: (dir: string) -> [..]Keypair {
+	return load_ex(dir, null);
+}
+
+// start is the startup load: every keypair in dir, and a new "Default" one only when dir holds no .key file at
+// all. Keys that exist but won't open (another Windows login, a damaged pair, a newer format) go to problems
+// and are left alone: a new identity beside them would look like a fresh start and could hide the loss.
+// saved is false when a keypair made here couldn't be written.
+start :: (dir: string, problems: *[..]Problem) -> list: [..]Keypair, made: bool, saved: bool {
+	list := load_ex(dir, problems);
+	if list.count || key_file_count(dir) != 0 {
+		if !list.count && !problems.count array_add(problems, .{.{}, copy_string("The key files are there but couldn't be listed.")});
+		return list, false, true;
+	}
+	k := generate("Default");
+	saved := save(dir, k);
+	array_add(*list, k);
+	return list, true, saved;
+}
+
+// load_ex reads every keypair under dir and repairs a missing or damaged copy from the other one. A file that
+// opens from neither copy is left alone, and goes to problems (heap strings) when it isn't null.
+load_ex :: (dir: string, problems: *[..]Problem) -> [..]Keypair {
 	names: [..]string;
 	names.allocator = temp;
 	for sub: string.["", "/copy"] {
@@ -277,17 +413,22 @@ load :: (dir: string) -> [..]Keypair {
 	for f: names {
 		main := tprint("%/%", dir, f);
 		copy := tprint("%/copy/%", dir, f);
-		k, ok := read_key(main);
+		k, why := read_key(main);
 		bad: string;
-		if ok {
-			k2, ok2 := read_key(copy);
-			if ok2 free_keypair(*k2);
+		if why == "" {
+			k2, why2 := read_key(copy);
+			if why2 == "" free_keypair(*k2);
 			else bad = copy;
 		} else {
-			k, ok = read_key(copy);
+			why_main := why;
+			k, why = read_key(copy);
 			bad = main;
+			if why != "" && why_main != MISSING why = why_main;
 		}
-		if !ok continue;
+		if why != "" {
+			if problems array_add(problems, .{copy_string(f), copy_string(why)});
+			continue;
+		}
 		if bad {
 			make_directory_if_it_does_not_exist(path_strip_filename(bad), recursive = true);
 			if file_exists(bad) {
@@ -304,6 +445,17 @@ load :: (dir: string) -> [..]Keypair {
 		array_add(*out, k);
 	}
 	return out;
+}
+
+// archive keeps a dated copy of a keypair's main file in <dir>/trash, as it stands now. Do it before a change
+// that replaces keys (a rotation), so the old file is never the only thing that's gone.
+archive :: (dir: string, root: [32]u8) -> bool {
+	src := tprint("%/%.key", dir, root_hex(root));
+	data, ok := read_entire_file(src, log_errors = false);
+	defer { crypto.zero(cast([]u8) data); free(data); }
+	if !ok return false;
+	make_directory_if_it_does_not_exist(tprint("%/trash", dir), recursive = true);
+	return write_durable(tprint("%/trash/%-archive-%.key", dir, current_unix_ms(), root_hex(root)), cast([]u8) data);
 }
 
 // trash moves both copies of a keypair to <dir>/trash.
@@ -342,17 +494,43 @@ write_durable :: (path: string, data: []u8) -> bool {
 
 same :: (a: [32]u8, b: [32]u8) -> bool { return crypto.constant_time_equal(a, b); }
 
+export_store :: (magic: string) -> string { return ifx magic == EXPORT_MAGIC then "key-export" else "recovery-export"; }
+
+seal_export :: (magic: string, root: [32]u8, plain: []u8, password: string, log2_n: int) -> []u8 {
+	params, wrapped := slot_password_make(plain, password, export_store(magic), .{32, root.data}, log2_n);
+	defer { array_free(params); array_free(wrapped); }
+	out := NewArray(EXPORT_HEAD + wrapped.count, u8, false);
+	memcpy(out.data, magic.data, 8);
+	memcpy(out.data + 8, root.data, 32);
+	memcpy(out.data + 40, params.data, SLOT_PARAMS_BYTES);
+	memcpy(out.data + EXPORT_HEAD, wrapped.data, wrapped.count);
+	return out;
+}
+
+open_export :: (magic: string, data: []u8, password: string) -> [32]u8, []u8, string {
+	root, ok := export_root(data, magic);
+	if !ok return root, .[], "That isn't a fastcord key export.";
+	plain, pok := slot_password_open(array_view(data, 40, SLOT_PARAMS_BYTES), array_view(data, EXPORT_HEAD, data.count - EXPORT_HEAD), password, export_store(magic), .{32, root.data});
+	if !pok return root, .[], "Wrong passphrase, or the file is damaged.";
+	return root, plain, "";
+}
+
 current_unix_ms :: () -> s64 { return to_milliseconds(current_time_consensus() - APOLLO_TIME_FOR_JAN_1_1970); }
 
-read_key :: (path: string) -> Keypair, bool {
+MISSING :: "The file isn't there.";
+
+// read_key returns the keypair and "", or why not.
+read_key :: (path: string) -> Keypair, string {
+	if !file_exists(path) return .{}, MISSING;
 	data, ok := read_entire_file(path, log_errors = false);
-	if !ok return .{}, false;
+	if !ok return .{}, "The file can't be read.";
 	defer { crypto.zero(cast([]u8) data); free(data); }
 	plain, uok := unwrap(cast([]u8) data);
-	if !uok return .{}, false;
+	if !uok return .{}, "This computer user can't unlock the file (it was made under another login, or Windows lost its key).";
 	defer if plain.data != data.data { crypto.zero(plain); array_free(plain); }
 	k, kok := decode(plain);
-	return k, kok;
+	if !kok return .{}, "The file is damaged, or a newer fastcord wrote it.";
+	return k, "";
 }
 
 
