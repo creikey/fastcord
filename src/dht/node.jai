@@ -9,8 +9,9 @@ CHECKPOINT_TAG :: "checkpoint/v1";
 
 DEFAULT_DIFFICULTY :: 12;             // Leading zero bits of the proof of work: about 4096 hashes to mint an identity.
 MAX_TTL_MS :: 7 * 24 * 3600 * 1000;   // A record is kept for at most this long, whatever it claims.
-MAX_ITEMS :: 4096;                    // Per-node storage caps: Federation 4 replaces these with quotas and eviction.
+MAX_ITEMS :: 4096;                    // Per-node storage caps; Limits holds the per-sender quotas inside them.
 MAX_STORE_BYTES :: 64 * 1024 * 1024;
+MAX_SENDERS :: 4096;                  // Publishers whose rate and quota the node tracks at once.
 MAX_RPCS :: 64;                       // Per lookup path.
 MAX_SHORTLIST :: 64;
 
@@ -28,15 +29,44 @@ Transport :: struct {
 Peer :: struct {
 	c: Contact;
 	id: [32]u8;
+	seen: s64;       // Unix ms of its last answer.
 }
 
 Bucket :: struct {
-	peers: [K]Peer;
+	peers: [K]Peer;  // Least recently seen first.
 	count: int;
+	cache: Peer;     // A newcomer waiting for a full bucket's oldest peer to fail a ping (test before evict).
+	has_cache: bool;
+	refreshed: s64;  // When a lookup last landed in this bucket's range; 0 until the first check.
+}
+
+// Limits are the knobs of Federation 4's hardening; start sets the defaults and a test may change them. A zero
+// cap means unlimited. None of them stops a Sybil on its own: a quota per sender or per key is dodged by an
+// attacker with many roots, each of which only costs a proof of work, so the caps per network group, the proof
+// itself and the disjoint lookup paths are what raise the price, and none removes it (FEDERATED.md 10).
+Limits :: struct {
+	bucket_group: int;        // Peers of one network group (addrman.jai) in one routing bucket.
+	table_group: int;         // Peers of one network group in the whole routing table.
+	sender_items: int;        // Items one sender may have stored here.
+	sender_bytes: int;
+	sender_burst: int;        // Stores a sender may send at once; then one per sender_refill_ms.
+	sender_refill_ms: s64;
+	stale_ms: s64;            // A full bucket's oldest peer is pinged once it hasn't answered for this long.
+	refresh_ms: s64;          // A bucket no lookup landed in for this long gets a lookup of its own.
+}
+
+default_limits :: () -> Limits {
+	return .{bucket_group = 2, table_group = 8, sender_items = 64, sender_bytes = 4 * 1024 * 1024, sender_burst = 32, sender_refill_ms = 2000, stale_ms = 15 * 60 * 1000, refresh_ms = 3600 * 1000};
+}
+
+Sender :: struct {
+	tokens: float64;
+	last: s64;
 }
 
 Item :: struct {
 	kind: Kind;
+	owner: [32]u8;   // The sender that stored it, for its quota; zero for a local publish.
 	root: [32]u8;
 	tag: string;     // Owned.
 	seq: u64;
@@ -57,6 +87,11 @@ Node :: struct {
 	identity: []u8;   // The node's own authority update(log, 0), which the QUIC transport serves to prove the certificate is its root's. The owner keeps it alive.
 	candidates: [16]Contact;
 	candidate_count: int;
+	limits: Limits;
+	addrman: Addrman;
+	blocked: Table(Key32, bool, hash_key, key_equal);   // Keys the node refuses to store or serve (block_key).
+	senders: Table(Key32, Sender, hash_key, key_equal);
+	last_purge, last_reseed: s64;
 }
 
 node_id :: (root: [32]u8, nonce: u64) -> [32]u8 {
@@ -125,15 +160,21 @@ chunk_key :: (data: []u8) -> [32]u8 { return crypto.blake3(data); }
 // none is refused everywhere. The built-in CHECKPOINT_TAG's value is src/authority's update(log, 0): the
 // follower must accept it from nothing, land on sequence seq, and the checkpoint must not have expired. A
 // log whose update outgrows MAX_VALUE can't be published yet (TODO.md Federation 3).
-Tag_Verifier :: struct { tag: string; verify: (r: *Record, now_ms: s64) -> s64; }
+Tag_Verifier :: struct { tag: string; verify: (r: *Record, now_ms: s64) -> s64; max_value: int; }
 verifiers: [..]Tag_Verifier;
 
-register_verifier :: (tag: string, verify: (r: *Record, now_ms: s64) -> s64) {
-	array_add(*verifiers, .{copy_string(tag), verify});
+register_verifier :: (tag: string, verify: (r: *Record, now_ms: s64) -> s64, max_value := 0) {
+	array_add(*verifiers, .{copy_string(tag), verify, max_value});
+}
+
+// value_cap is the largest value a tag's records may carry: its verifier's own cap, at most MAX_VALUE.
+value_cap :: (tag: string) -> int {
+	for verifiers if it.tag == tag && it.max_value > 0 return min(it.max_value, MAX_VALUE);
+	return MAX_VALUE;
 }
 
 verify_record :: (r: *Record, now_ms: s64) -> s64 {
-	if r.expiry <= now_ms return 0;
+	if r.expiry <= now_ms || r.value.count > value_cap(r.tag) return 0;
 	valid: s64;
 	if r.tag == CHECKPOINT_TAG valid = verify_checkpoint(r, now_ms);
 	else for verifiers if it.tag == r.tag { valid = it.verify(r, now_ms); break; }
@@ -159,6 +200,8 @@ start :: (n: *Node, root: [32]u8, nonce: u64, addr: Addr, transport: Transport, 
 	n.id = node_id(root, nonce);
 	n.difficulty = difficulty;
 	n.transport = transport;
+	n.limits = default_limits();
+	crypto.random_bytes(n.addrman.salt);
 	return true;
 }
 
@@ -173,31 +216,46 @@ valid_contact :: (n: *Node, c: Contact) -> bool {
 	return pow_ok(c.root, c.nonce, n.difficulty) && !same32(c.root, n.self.root);
 }
 
-// see notes a peer that just answered or asked something. A known one moves to the tail (most recent); a new one
-// joins a bucket with room, or replaces a peer that failed. A full bucket of good peers keeps them: Kademlia
-// prefers old contacts, which are likelier to stay up (Federation 4 adds testing before eviction).
+// see notes a peer that just answered. A known one moves to the tail (most recent). A new one joins a bucket
+// with room, unless that bucket or the whole table already holds the cap of peers from its network group
+// (limits.bucket_group, table_group). A full bucket keeps its old peers, which are likelier to stay up, and
+// parks the newcomer in the bucket's cache: maintain pings the oldest peer once it has been quiet for
+// limits.stale_ms and, if it fails, failed hands its slot to the cache (test before evict).
 see :: (n: *Node, c: Contact) {
 	if !valid_contact(n, c) return;
 	id := node_id(c.root, c.nonce);
+	now := now_ms(n);
 	locks.guard(*n.mu);
+	addr_good(n, c, now);
 	b := *n.buckets[bucket_of(n, id)];
 	for 0..b.count - 1 if same32(b.peers[it].id, id) {
 		p := b.peers[it];
 		p.c = c;
+		p.seen = now;
 		for j: it..b.count - 2 b.peers[j] = b.peers[j + 1];
 		b.peers[b.count - 1] = p;
 		return;
 	}
-	if b.count < K { b.peers[b.count] = .{c, id}; b.count += 1; }
+	g := group_of(c.addr);
+	in_bucket, in_table := 0, 0;
+	for 0..b.count - 1 if group_of(b.peers[it].c.addr) == g in_bucket += 1;
+	for *bk: n.buckets for 0..bk.count - 1 if group_of(bk.peers[it].c.addr) == g in_table += 1;
+	if n.limits.bucket_group && in_bucket >= n.limits.bucket_group return;
+	if n.limits.table_group && in_table >= n.limits.table_group return;
+	if b.count < K { b.peers[b.count] = .{c, id, now}; b.count += 1; }
+	else { b.cache = .{c, id, now}; b.has_cache = true; }
 }
 
 failed :: (n: *Node, c: Contact) {
 	id := node_id(c.root, c.nonce);
 	locks.guard(*n.mu);
+	addr_bad(n, c);
 	b := *n.buckets[bucket_of(n, id)];
+	if b.has_cache && same32(b.cache.id, id) b.has_cache = false;
 	for 0..b.count - 1 if same32(b.peers[it].id, id) {
 		for j: it..b.count - 2 b.peers[j] = b.peers[j + 1];
 		b.count -= 1;
+		if b.has_cache { b.peers[b.count] = b.cache; b.count += 1; b.has_cache = false; }
 		return;
 	}
 }
@@ -247,14 +305,76 @@ purge :: (n: *Node) {
 		item_free(v);
 		table_remove(*n.items, it);
 	}
+	idle: [..]Key32;
+	idle.allocator = temp;
+	for v, k: n.senders if now - v.last > 600 * 1000 array_add(*idle, k);
+	for idle table_remove(*n.senders, it);
 }
 
-// keep stores a verified item: status 0 stored (also an identical re-store), 1 refused, 2 stale or full. A
-// record replaces the one under its key only with a higher seq: a replay of an older value changes nothing.
-keep :: (n: *Node, key: [32]u8, kind: Kind, root: [32]u8, tag: string, seq: u64, expiry: s64, value: []u8) -> u8 {
-	if expiry <= now_ms(n) return 1;
+// block_key makes the node refuse and forget the item under key (a record's key or a chunk's hash): the
+// operator's answer to abuse reports. The list lives in memory; the owner reapplies it at start.
+block_key :: (n: *Node, key: [32]u8) {
 	locks.guard(*n.mu);
 	k := Key32.{key};
+	table_set(*n.blocked, k, true);
+	v := table_find_pointer(*n.items, k);
+	if !v return;
+	n.item_bytes -= v.value.count;
+	item_free(v);
+	table_remove(*n.items, k);
+}
+
+unblock_key :: (n: *Node, key: [32]u8) {
+	locks.guard(*n.mu);
+	table_remove(*n.blocked, Key32.{key});
+}
+
+// rate_allow charges one store to a sender's token bucket: sender_burst at once, then one per sender_refill_ms.
+// Called with the mutex held. At MAX_SENDERS the stalest sender's state is forgotten to make room.
+rate_allow :: (n: *Node, sender: [32]u8, now: s64) -> bool {
+	if n.limits.sender_burst <= 0 return true;
+	k := Key32.{sender};
+	p := table_find_pointer(*n.senders, k);
+	if !p {
+		if n.senders.count >= MAX_SENDERS {
+			stale: Key32;
+			oldest := S64_MAX;
+			for v, key: n.senders if v.last < oldest { oldest = v.last; stale = key; }
+			table_remove(*n.senders, stale);
+		}
+		table_set(*n.senders, k, Sender.{cast(float64) n.limits.sender_burst, now});
+		p = table_find_pointer(*n.senders, k);
+	}
+	if n.limits.sender_refill_ms > 0 p.tokens = min(cast(float64) n.limits.sender_burst, p.tokens + cast(float64) (now - p.last) / cast(float64) n.limits.sender_refill_ms);
+	p.last = now;
+	if p.tokens < 1 return false;
+	p.tokens -= 1;
+	return true;
+}
+
+// quota_ok says whether sender may add bytes more under key's slot (old, when it holds an item), counting what
+// it already stores. Called with the mutex held.
+quota_ok :: (n: *Node, sender: [32]u8, old: *Item, bytes: int) -> bool {
+	items, used := 0, 0;
+	for *v: n.items if same32(v.owner, sender) { items += 1; used += v.value.count; }
+	if old && same32(old.owner, sender) { items -= 1; used -= old.value.count; }
+	if n.limits.sender_items && items + 1 > n.limits.sender_items return false;
+	if n.limits.sender_bytes && used + bytes > n.limits.sender_bytes return false;
+	return true;
+}
+
+// keep stores a verified item: status 0 stored (also an identical re-store), 1 refused, 2 stale, full or over
+// the sender's rate or quota. A record replaces the one under its key only with a higher seq: a replay of an
+// older value changes nothing. sender is whoever asked for the store (null for the node's own publish, which
+// is unmetered); on the wire it is the request's claimed contact, which costs a proof of work per identity
+// and is only as good as the transport's authentication of it.
+keep :: (n: *Node, key: [32]u8, kind: Kind, root: [32]u8, tag: string, seq: u64, expiry: s64, value: []u8, sender: *[32]u8 = null) -> u8 {
+	now := now_ms(n);
+	if expiry <= now return 1;
+	locks.guard(*n.mu);
+	k := Key32.{key};
+	if table_find_pointer(*n.blocked, k) return 1;
+	if sender && !rate_allow(n, sender.*, now) return 2;
 	old := table_find_pointer(*n.items, k);
 	if old {
 		if kind != old.kind return 1;
@@ -262,7 +382,9 @@ keep :: (n: *Node, key: [32]u8, kind: Kind, root: [32]u8, tag: string, seq: u64,
 		if kind == .Record && seq == old.seq { old.expiry = max(old.expiry, expiry); return 0; }
 		if kind == .Chunk { old.expiry = max(old.expiry, expiry); return 0; }
 	} else if n.items.count >= MAX_ITEMS || n.item_bytes + value.count > MAX_STORE_BYTES return 2;
+	if sender && !quota_ok(n, sender.*, old, value.count) return 2;
 	item := Item.{kind = kind, root = root, tag = copy_string(tag), seq = seq, expiry = expiry, value = array_copy(value)};
+	if sender item.owner = sender.*;
 	if old {
 		n.item_bytes -= old.value.count;
 		item_free(old);
@@ -273,15 +395,15 @@ keep :: (n: *Node, key: [32]u8, kind: Kind, root: [32]u8, tag: string, seq: u64,
 }
 
 // store_record is keep behind verify_record and the key check; chunk bytes must hash to their key.
-store_record :: (n: *Node, r: *Record) -> u8 {
+store_record :: (n: *Node, r: *Record, sender: *[32]u8 = null) -> u8 {
 	valid := verify_record(r, now_ms(n));
 	if !valid return 1;
-	return keep(n, record_key(r.root, r.tag), .Record, r.root, r.tag, r.seq, valid, r.value);
+	return keep(n, record_key(r.root, r.tag), .Record, r.root, r.tag, r.seq, valid, r.value, sender);
 }
 
-store_chunk :: (n: *Node, data: []u8) -> u8 {
+store_chunk :: (n: *Node, data: []u8, sender: *[32]u8 = null) -> u8 {
 	no_root: [32]u8;
-	return keep(n, chunk_key(data), .Chunk, no_root, "", 0, now_ms(n) + MAX_TTL_MS, data);
+	return keep(n, chunk_key(data), .Chunk, no_root, "", 0, now_ms(n) + MAX_TTL_MS, data, sender);
 }
 
 // ---- The request handler. ----
@@ -325,6 +447,64 @@ maintain :: (n: *Node) {
 		n.candidate_count = 0;
 	}
 	for list ping(n, it);
+	now := now_ms(n);
+	if now - n.last_purge >= 60 * 1000 { n.last_purge = now; purge(n); }
+	test_pending(n);
+	test_stale(n, now);
+	refresh_buckets(n, now);
+	if peer_count(n) < K && now - n.last_reseed >= 10 * 1000 {
+		n.last_reseed = now;
+		seeds: [..]Contact;
+		seeds.allocator = temp;
+		for 1..3 { c, ok := addr_select(n); if ok array_add(*seeds, c); }
+		bootstrap(n, seeds);
+	}
+}
+
+// test_stale pings the oldest peer of each full bucket that has a newcomer waiting, once it has been quiet for
+// limits.stale_ms. An answer moves it to the bucket's tail; a failure lets failed promote the newcomer.
+test_stale :: (n: *Node, now: s64) {
+	list: [..]Contact;
+	list.allocator = temp;
+	{
+		locks.guard(*n.mu);
+		for *b: n.buckets if b.has_cache && b.count == K && now - b.peers[0].seen >= n.limits.stale_ms array_add(*list, b.peers[0].c);
+	}
+	for list ping(n, it);
+}
+
+// random_in_bucket returns an ID that falls in bucket `bit` of a node with ID id: the first `bit` bits equal,
+// the next one different, the rest random.
+random_in_bucket :: (id: [32]u8, bit: int) -> [32]u8 {
+	r: [32]u8;
+	crypto.random_bytes(r);
+	out := id;
+	for byte: 0..31 for b: 0..7 {
+		pos := byte * 8 + b;
+		mask := cast(u8) (0x80 >> b);
+		if pos == bit out[byte] ^= mask;
+		else if pos > bit && (r[byte] & mask) out[byte] ^= mask;
+	}
+	return out;
+}
+
+// refresh_buckets looks up a random ID in each bucket up to the deepest populated one that no lookup has
+// landed in for limits.refresh_ms, so the table keeps learning about the far side of the key space and about
+// peers that replaced the ones it lost. The first pass only starts each bucket's clock.
+refresh_buckets :: (n: *Node, now: s64) {
+	targets: [..][32]u8;
+	targets.allocator = temp;
+	{
+		locks.guard(*n.mu);
+		top := 0;
+		for i: 0..255 if n.buckets[i].count top = i;
+		for i: 0..min(top + 1, 255) {
+			b := *n.buckets[i];
+			if !b.refreshed { b.refreshed = now; continue; }
+			if now - b.refreshed >= n.limits.refresh_ms { b.refreshed = now; array_add(*targets, random_in_bucket(n.id, i)); }
+		}
+	}
+	for targets lookup_nodes(n, it);
 }
 
 // handle answers one request: the response bytes in temp, or empty when the request is malformed (the transport
@@ -365,8 +545,9 @@ handle :: (n: *Node, request: []u8) -> []u8 {
 			return encode(*r);
 		case .Store;
 			r := reply(n, .Stored);
-			if m.kind == .Record r.status = store_record(n, *m.record);
-			else r.status = store_chunk(n, m.chunk);
+			if !valid_contact(n, m.from) r.status = 1;
+			else if m.kind == .Record r.status = store_record(n, *m.record, *m.from.root);
+			else r.status = store_chunk(n, m.chunk, *m.from.root);
 			return encode(*r);
 	}
 	return .[];
@@ -476,6 +657,10 @@ iterative :: (n: *Node, target: [32]u8, want_value: bool, kind: Kind, seeds: []C
 		for 0..nb - 1 {
 			if !got[it] continue;
 			m := *replies[it];
+			{
+				locks.guard(*n.mu);
+				for 0..m.contact_count - 1 addr_learn(n, m.contacts[it], m.from.addr);
+			}
 			for 0..m.contact_count - 1 add(m.contacts[it]);
 			if want_value && accepts_value(n, m, kind, target) {
 				if kind == .Chunk {
@@ -500,6 +685,10 @@ iterative :: (n: *Node, target: [32]u8, want_value: bool, kind: Kind, seeds: []C
 
 // lookup_nodes finds the K peers nearest target.
 lookup_nodes :: (n: *Node, target: [32]u8) -> []Contact {
+	{
+		locks.guard(*n.mu);
+		n.buckets[bucket_of(n, target)].refreshed = now_ms(n);
+	}
 	found: Found;
 	return iterative(n, target, false, .Record, closest(n, target, ALPHA), null, 0, false, *found);
 }
@@ -581,9 +770,15 @@ find_record :: (n: *Node, root: [32]u8, tag: string, paths := 1) -> Record_Resul
 // ID to fill the table. It needs no DHT lookup first (FEDERATED.md 9.1). Returns the seeds that answered.
 bootstrap :: (n: *Node, seeds: []Contact) -> int {
 	up := 0;
-	for seeds {
-		c, ok := ping(n, it);
-		if ok up += 1;
+	for s: seeds {
+		_, ok := ping(n, s);
+		if !ok continue;
+		up += 1;
+		// Ask each seed directly for its neighbours of our ID and ping them all. A lookup alone asks only the
+		// nearest peers, and if the first contacts we met were an attacker's, it would never reach an honest seed.
+		req := Message.{type = .Find_Node, target = n.id};
+		m, got := rpc(n, s, *req);
+		if got for 0..m.contact_count - 1 ping(n, m.contacts[it]);
 	}
 	if up lookup_nodes(n, n.id);
 	return up;

@@ -3,6 +3,7 @@
 // lookups and verification all run, with no sockets.
 #import "Basic";
 #import "Random";
+#import "String";
 dht :: #import "dht";
 authority :: #import "authority";
 crypto :: #import "crypto";
@@ -28,36 +29,47 @@ Sim :: struct {
 	evil: [..](s: *Sim, i: int, request: []u8) -> []u8;
 	stale: dht.Record; // What a rolling-back node returns.
 	calls: int;
+	attackers: [..]int;
 }
 
+// A node is found by its address, so a test can put nodes in any network group.
 sim_call :: (user: *void, to: dht.Contact, request: []u8) -> []u8, bool {
 	s := cast(*Sim) user;
 	s.calls += 1;
-	i := cast(int) to.addr.ip[2] * 256 + to.addr.ip[3];
-	if i >= s.nodes.count || s.down[i] || memcmp(s.nodes[i].self.root.data, to.root.data, 32) != 0 return .[], false;
-	if s.evil[i] return s.evil[i](s, i, request), true;
-	return dht.handle(s.nodes[i], request), true;
+	for s.nodes if memcmp(it.self.addr.ip.data, to.addr.ip.data, 4) == 0 && it.self.addr.port == to.addr.port {
+		i := it_index;
+		if s.down[i] || memcmp(it.self.root.data, to.root.data, 32) != 0 return .[], false;
+		if s.evil[i] return s.evil[i](s, i, request), true;
+		return dht.handle(it, request), true;
+	}
+	return .[], false;
 }
 
+// Honest node i sits alone in the network group 10.(i % 200).
 addr_of :: (i: int) -> dht.Addr {
 	a: dht.Addr;
 	a.family = 4;
-	a.ip[0], a.ip[1], a.ip[2], a.ip[3] = 10, 0, xx (i / 256), xx (i % 256);
+	a.ip[0], a.ip[1], a.ip[2], a.ip[3] = 10, xx (i % 200), xx (i / 200), 1;
 	a.port = 4000;
 	return a;
 }
 
 random_root :: () -> [32]u8 { r: [32]u8; crypto.random_bytes(r); return r; }
 
+new_node :: (s: *Sim, addr: dht.Addr) -> *dht.Node {
+	node := New(dht.Node);
+	root := random_root();
+	ok := dht.start(node, root, dht.mine(root, BITS), addr, .{s, sim_call}, BITS);
+	check(ok, "a node starts with its mined proof");
+	array_add(*s.nodes, node);
+	array_add(*s.down, false);
+	array_add(*s.evil, null);
+	return node;
+}
+
 make_net :: (s: *Sim, n: int) {
 	for i: 0..n - 1 {
-		node := New(dht.Node);
-		root := random_root();
-		ok := dht.start(node, root, dht.mine(root, BITS), addr_of(i), .{s, sim_call}, BITS);
-		check(ok, "a node starts with its mined proof");
-		array_add(*s.nodes, node);
-		array_add(*s.down, false);
-		array_add(*s.evil, null);
+		node := new_node(s, addr_of(i));
 		if i == 0 continue;
 		seeds: [..]dht.Contact;
 		seeds.allocator = temp;
@@ -287,6 +299,219 @@ test_net :: (n: int) {
 	check(pok3 && c.addr.port == 80 && c.addr.ip[3] == 4 && c.root[1] == 0x11, "a manual address parses");
 }
 
+vnow: s64;
+vclock :: () -> s64 { return vnow; }
+
+evil_attacker :: (s: *Sim, i: int, request: []u8) -> []u8 {
+	m, ok := dht.parse(request);
+	if !ok return .[];
+	if m.type != .Find_Node && m.type != .Find_Value return dht.handle(s.nodes[i], request);
+	r: dht.Message;
+	if m.type == .Find_Node r = dht.reply(s.nodes[i], .Nodes);
+	else { r = dht.reply(s.nodes[i], .Value); r.kind = m.kind; }
+	while r.contact_count < dht.K {
+		j := s.attackers[random_get() % cast(u64) s.attackers.count];
+		if j == i continue;
+		r.contacts[r.contact_count] = s.nodes[j].self;
+		r.contact_count += 1;
+	}
+	return dht.encode(*r);
+}
+
+is_attacker :: (s: *Sim, c: dht.Contact) -> bool {
+	for s.attackers if memcmp(s.nodes[it].self.root.data, c.root.data, 32) == 0 return true;
+	return false;
+}
+
+// An attacker with 240 nodes in three network groups reaches the victim before any honest node does, then
+// answers every lookup with attackers only. Without the group caps the victim's table would fill with them.
+eclipse_run :: (capped: bool) -> int, int, bool {
+	s: Sim;
+	make_net(*s, 60);
+	rec := checkpoint_record(u1, S1);
+	check(dht.publish_record(s.nodes[7], *rec) >= 4, "eclipse: the honest record is published");
+	victim := new_node(*s, addr_of(150));
+	if !capped { victim.limits.bucket_group = 0; victim.limits.table_group = 0; }
+	for i: 0..239 {
+		a: dht.Addr;
+		a.family = 4;
+		a.ip[0], a.ip[1], a.ip[2], a.ip[3] = 66, xx (i % 3), xx (i / 3), 1;
+		a.port = 4000;
+		node := new_node(*s, a);
+		array_add(*s.attackers, s.nodes.count - 1);
+		s.evil[s.nodes.count - 1] = evil_attacker;
+	}
+	for s.attackers {
+		req := dht.Message.{type = .Ping, from = s.nodes[it].self};
+		dht.handle(victim, dht.encode(*req));
+		if it_index % 16 == 15 dht.maintain(victim);
+	}
+	dht.maintain(victim);
+	check(dht.peer_count(victim) > 0, "eclipse: the attackers reached the victim first");
+	seeds: [..]dht.Contact;
+	seeds.allocator = temp;
+	array_add(*seeds, s.nodes[0].self);
+	array_add(*seeds, s.nodes[1].self);
+	dht.bootstrap(victim, seeds);
+	for 0..2 { dht.maintain(victim); dht.lookup_nodes(victim, random_root()); }
+	honest, evil := 0, 0;
+	for *b: victim.buckets for k: 0..b.count - 1 {
+		if is_attacker(*s, b.peers[k].c) evil += 1; else honest += 1;
+	}
+	res := dht.find_record(victim, publisher.root, dht.CHECKPOINT_TAG, 3);
+	reset_temporary_storage();
+	return honest, evil, res.found && res.record.seq == S1;
+}
+
+test_eclipse :: () {
+	h0, e0, f0 := eclipse_run(false);
+	h1, e1, f1 := eclipse_run(true);
+	print("dht eclipse: uncapped % honest % attackers, record found %; capped % honest % attackers, record found %\n", h0, e0, f0, h1, e1, f1);
+	check(e1 <= 3 * dht.default_limits().table_group, tprint("the caps hold the attackers to their share (%)", e1));
+	check(h1 >= 6 && f1, "a victim that met the attackers first still reaches honest peers and finds the record");
+	check(e0 > e1, "without the caps the attackers hold more of the table");
+}
+
+test_limits :: () {
+	s: Sim;
+	make_net(*s, 3);
+	n := s.nodes[1];
+	vnow = to_milliseconds(current_time_consensus() - APOLLO_TIME_FOR_JAN_1_1970);
+	n.clock = vclock;
+	chunk :: (i: int) -> []u8 { return cast([]u8) tprint("chunk number %", i); }
+
+	// Quota: a sender's items, then its bytes.
+	n.limits.sender_burst = 0;
+	n.limits.sender_items = 5;
+	a, b := random_root(), random_root();
+	for i: 0..4 check(dht.store_chunk(n, chunk(i), *a) == 0, "a sender stores up to its item quota");
+	check(dht.store_chunk(n, chunk(5), *a) == 2, "the next item is over its quota");
+	check(dht.store_chunk(n, chunk(0), *a) == 0, "storing the same chunk again costs nothing");
+	check(dht.store_chunk(n, chunk(6), *b) == 0, "another sender isn't affected");
+	n.limits.sender_items = 0;
+	n.limits.sender_bytes = 60;
+	check(dht.store_chunk(n, cast([]u8) "0123456789012345678901234567890123456789", *b) == 0, "bytes up to the quota (14 + 40)");
+	check(dht.store_chunk(n, cast([]u8) "0123456789012345678901234567890123456788", *b) == 2, "bytes over the quota are refused");
+	n.limits.sender_bytes = 0;
+
+	// Rate: a burst, then one store per refill period.
+	n.limits.sender_burst = 3;
+	n.limits.sender_refill_ms = 1000;
+	c := random_root();
+	for i: 10..12 check(dht.store_chunk(n, chunk(i), *c) == 0, "stores within the burst pass");
+	check(dht.store_chunk(n, chunk(13), *c) == 2, "the store after the burst is refused");
+	vnow += 1500;
+	check(dht.store_chunk(n, chunk(13), *c) == 0, "a refill period later one store passes");
+	check(dht.store_chunk(n, chunk(14), *c) == 2, "and only one");
+	check(dht.store_chunk(n, chunk(15)) == 0, "the node's own publish is unmetered");
+
+	// A request from a contact without proof of work isn't served a store.
+	fake := dht.Contact.{random_root(), 0, addr_of(1)};
+	while dht.pow_ok(fake.root, fake.nonce, BITS) fake.root = random_root();
+	req := dht.Message.{type = .Store, kind = .Chunk, chunk = chunk(99), from = fake};
+	resp := dht.handle(n, dht.encode(*req));
+	rm, rok := dht.parse(resp);
+	check(rok && rm.type == .Stored && rm.status == 1, "a store from a contact without proof of work is refused");
+
+	// Blocklist.
+	n.limits.sender_burst = 0;
+	data := chunk(200);
+	check(dht.store_chunk(n, data) == 0, "chunk stored before blocking");
+	key := dht.chunk_key(data);
+	dht.block_key(n, key);
+	check(dht.store_chunk(n, data) == 1, "a blocked hash is refused");
+	req = .{type = .Find_Value, kind = .Chunk, target = key, from = s.nodes[0].self};
+	rm, rok = dht.parse(dht.handle(n, dht.encode(*req)));
+	check(rok && !rm.has_value, "a blocked hash is forgotten and not served");
+	dht.unblock_key(n, key);
+	check(dht.store_chunk(n, data) == 0, "an unblocked hash is stored again");
+
+	// Record size cap per tag.
+	dht.register_verifier("capped/v1", capped_verify, 100);
+	big: [101]u8;
+	r := dht.Record.{publisher.root, "capped/v1", 1, vnow + DAY, .{101, big.data}};
+	check(dht.store_record(n, *r) == 1, "a record over its tag's cap is refused");
+	r.value = .{100, big.data};
+	check(dht.store_record(n, *r) == 0, "a record at its tag's cap is stored");
+
+	// Expiry: nothing outlives its time, and purge drops it.
+	check(n.items.count > 0, "items are stored");
+	vnow += dht.MAX_TTL_MS + 1000;
+	dht.purge(n);
+	check(n.items.count == 0 && n.item_bytes == 0, "expired items are purged");
+}
+
+capped_verify :: (r: *dht.Record, now: s64) -> s64 { return r.expiry; }
+
+// A full bucket parks a newcomer; the oldest peer is pinged once stale, and a dead one gives its slot up.
+test_evict :: () {
+	for alive: 0..1 {
+		s: Sim;
+		make_net(*s, 1);
+		v := s.nodes[0];
+		v.limits.stale_ms = 0;
+		first, extra: *dht.Node;
+		count := 0;
+		while count < dht.K + 1 {
+			a: dht.Addr;
+			a.family = 4;
+			a.ip[0], a.ip[1], a.ip[2], a.ip[3] = 30, xx count, 0, 1;
+			a.port = 4000;
+			node := new_node(*s, a);
+			if dht.bucket_of(v, node.id) != 0 { array_unordered_remove_by_index(*s.nodes, s.nodes.count - 1); array_unordered_remove_by_index(*s.down, s.down.count - 1); array_unordered_remove_by_index(*s.evil, s.evil.count - 1); continue; }
+			if count == 0 first = node;
+			if count == dht.K extra = node;
+			dht.see(v, node.self);
+			count += 1;
+		}
+		check(v.buckets[0].count == dht.K && v.buckets[0].has_cache, "a full bucket parks the ninth peer in its cache");
+		check(dht.same32(v.buckets[0].peers[0].id, first.id), "the oldest peer is first");
+		if !alive for s.nodes if it == first s.down[it_index] = true;
+		dht.maintain(v);
+		in_table := false;
+		for k: 0..v.buckets[0].count - 1 if dht.same32(v.buckets[0].peers[k].id, extra.id) in_table = true;
+		still := false;
+		for k: 0..v.buckets[0].count - 1 if dht.same32(v.buckets[0].peers[k].id, first.id) still = true;
+		if alive check(still && !in_table, "an oldest peer that answers keeps its slot");
+		else check(!still && in_table, "an oldest peer that fails is replaced by the newcomer");
+		reset_temporary_storage();
+	}
+}
+
+// The address manager: an address flood from one group stays in few buckets; state persists with its anchors.
+test_addrman :: () {
+	s: Sim;
+	make_net(*s, 12);
+	n := s.nodes[11];
+	flood: dht.Addr;
+	flood.family = 4;
+	flood.ip[0], flood.ip[1] = 77, 7;
+	flood.port = 4000;
+	for 0..999 {
+		flood.ip[2], flood.ip[3] = xx (it / 250), xx (it % 250 + 1);
+		c := dht.Contact.{random_root(), 0, flood};
+		while !dht.pow_ok(c.root, c.nonce, BITS) c.root = random_root();
+		dht.addr_learn(n, c, flood);
+	}
+	tried, fresh := dht.addr_count(n);
+	check(fresh <= 8 * dht.ADDR_SLOTS + 12, tprint("one source group reaches at most 8 buckets (%)", fresh));
+	check(tried > 0 && dht.peer_count(n) > 0, "the honest peers it bootstrapped with are in tried");
+	picked := 0;
+	for 0..199 { c, ok := dht.addr_select(n); if ok && c.addr.ip[0] == 10 picked += 1; }
+	check(picked > 40, tprint("a random pick still finds honest peers among the flood (% of 200)", picked));
+
+	text := dht.export_state(n);
+	anchors := 0;
+	for split(text, "\n",, temp) if begins_with(it, "A ") anchors += 1;
+	check(anchors == dht.ANCHORS, tprint("two anchors are saved (%)", anchors));
+	m := new_node(*s, addr_of(180));
+	seeds := dht.import_state(m, text);
+	check(seeds.count > dht.ANCHORS, "the saved state comes back as seeds");
+	check(dht.bootstrap(m, array_view(seeds, 0, dht.ANCHORS)) == dht.ANCHORS, "a restarted node reaches its anchors first");
+	old := dht.import_peers("00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff 5 1.2.3.4:80");
+	check(old.count == 1, "the older peer list format still reads");
+}
+
 main :: () {
 	crypto.random_bytes(.{8, cast(*u8) *seed});
 	random_seed(seed);
@@ -294,6 +519,10 @@ main :: () {
 	test_wire();
 	test_pow();
 	make_identity();
+	test_limits();
+	test_evict();
+	test_addrman();
+	test_eclipse();
 	test_net(100);
 	print("dht: % s\n", to_float64_seconds(current_time_monotonic() - start));
 	if failed { print("dht: % failed\n", failed); exit(1); }

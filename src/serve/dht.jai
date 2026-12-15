@@ -90,14 +90,14 @@ dht_loop :: (s: *Server) {
 		reset_temporary_storage();
 		if first {
 			first = false;
-			dht.bootstrap(h.node, dht.import_peers(tprint("%\n%", cast(string) meta_get(s, "dht_peers"), h.seeds)));
+			dht.bootstrap(h.node, dht.import_state(h.node, tprint("%\n%", cast(string) meta_get(s, "dht_peers"), h.seeds)));
 		}
 		update := auth.update(*h.log, 0);
 		if update.count && update.count <= dht.MAX_VALUE {
 			r := dht.Record.{root = h.node.self.root, tag = dht.CHECKPOINT_TAG, seq = h.log.view.checkpoint.sequence, expiry = h.log.view.checkpoint.expiry, value = update};
 			dht.publish_record(h.node, *r);
 		} else host_log(s, "The DHT identity's log is too long to publish as one record.");
-		meta_put(s, "dht_peers", dht.export_peers(h.node));
+		meta_put(s, "dht_peers", dht.export_state(h.node));
 		for 1..DHT_REPUBLISH_S {
 			if atomic_load(*h.stop) return;
 			sleep_milliseconds(1000);

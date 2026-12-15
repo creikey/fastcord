@@ -550,6 +550,7 @@ dht_setup :: () {
 	s := *identity_base;
 	dht.start(*dht_node, s.k.root, 0, .{family = 4, port = 4000}, .{}, 0);
 	dht_node.clock = dht_clock;
+	dht_node.limits.sender_burst, dht_node.limits.sender_items, dht_node.limits.sender_bytes = 0, 0, 0; // The fuzzer stores from one claimed sender at a frozen clock.
 	from := dht.Contact.{s.k.root, 0, .{family = 4, port = 4001}};
 	from.root[0] ^= 1;
 	for t: 0..9 {

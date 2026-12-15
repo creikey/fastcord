@@ -11,5 +11,6 @@ locks :: #import "locks";
 tls :: #import "tls";
 lib :: #library,no_dll "../../build/fc_vendor";
 #load "wire.jai";
+#load "addrman.jai";
 #load "node.jai";
 #load "quic.jai";
