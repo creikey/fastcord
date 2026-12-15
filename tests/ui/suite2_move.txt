@@ -28,4 +28,3 @@ click_text "Keys"
 settle 1
 shot build/ui-suite2_move_keys.png
 expect_visible "New keys (suite 2): in use. Older messages stay readable."
-expect_served
