@@ -428,7 +428,7 @@ open_log :: (dir: string, k: keys.Keypair, now_ms: s64) -> Log, string {
 Alg :: enum u8 {
 	None :: 0;
 	SLH_DSA_SHA2_128S :: 1; // 32-byte public keys, 7856-byte signatures: the identity's signing key today.
-	// 2 is reserved for BLINCS-144 (suite v2).
+	// 2 is reserved for BLINCS-128 (suite v2).
 	ED25519 :: 3; // A device's own signing key (E2E 8).
 }
 

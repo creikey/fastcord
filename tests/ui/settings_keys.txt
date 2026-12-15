@@ -1,0 +1,11 @@
+# Settings > Keys: the keypairs, the actions on the selected one and the passphrase fields.
+wait 5
+click 338 683
+wait 20
+click_text "Keys"
+wait 30
+expect_visible "Create a New Keypair"
+shot build/ui-settings_keys_page.png
+key escape
+wait 10
+expect_visible "Robin"

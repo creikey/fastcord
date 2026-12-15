@@ -14,6 +14,7 @@ Hosted_Server :: struct {
 	client: *dc.Client;
 	joined: bool;      // A member already: restored from settings, or logged in once.
 	retry_at: float64; // When a failed login of a joined server is tried again; 0 when none is due.
+	key_root: string;  // The keypair (root, hex) chosen for this server in Settings > Keys; "" for the default.
 	forget: bool;      // Remove Server: dropped, without contacting it, once a login in flight ends.
 	backoff: float64;
 	// What mirror_presence last told status_client, which a re-login replaces.
@@ -43,6 +44,7 @@ hosted_join :: (url: string) -> bool, string {
 
 // hosted_frame finishes logins and keeps every connection that isn't app.client polled.
 hosted_frame :: () {
+	identity_frame(); // The key jobs finish here, whether or not Settings > Keys is open.
 	for h: hosted {
 		if h.forget && (!h.thread || thread_is_done(h.thread)) {
 			if h.thread {
@@ -191,6 +193,20 @@ hosted_restore :: (invites: []string, names: *Table(string, string)) {
 		title := table_find_pointer(names, h.inv.id_hex);
 		if title h.title = copy_string(title.*);
 	}
+}
+
+hosted_keys_restore :: (chosen: *Table(string, string)) {
+	for hosted {
+		root := table_find_pointer(chosen, it.inv.id_hex);
+		if root it.key_root = copy_string(root.*);
+	}
+}
+
+hosted_keys_snapshot :: () -> Table(string, string) {
+	out: Table(string, string);
+	out.allocator = temp;
+	for hosted if it.key_root && !it.forget table_set(*out, it.inv.id_hex, it.key_root);
+	return out;
 }
 
 hosted_names :: () -> Table(string, string) {
@@ -363,9 +379,12 @@ hosted_start :: (h: *Hosted_Server) {
 
 hosted_login :: (h: *Hosted_Server) {
 	while !atomic_load(*idk.done) sleep_milliseconds(50);
-	if idk.list.count {
-		token, status, message := serve.member_login(h.inv, idk.list[0], h.name);
+	i := identity_for(h.key_root);
+	if i >= 0 {
+		token, status, message := serve.member_login(h.inv, idk.list[i], h.name);
 		h.token, h.status, h.error = token, status, copy_string(message);
+	} else if idk.problems.count {
+		h.error = copy_string(L("Your keys can't be opened. See Settings > Keys."));
 	} else {
 		h.error = copy_string(L("There is no identity key."));
 	}

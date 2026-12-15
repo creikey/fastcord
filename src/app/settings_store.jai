@@ -97,6 +97,8 @@ Persisted :: struct {
 	window: Persisted_Window; // the restored rect and maximized state (platform.Window_Placement)
 	hosted_servers: []string; // fc:// invites of joined self-hosted servers (hosted.jai)
 	hosted_names: Table(string, string); // self-hosted server ID (hex) -> its name, shown while it is down
+	default_key: string; // Settings > Keys: the root (hex) of the keypair new servers use
+	hosted_keys: Table(string, string); // self-hosted server ID (hex) -> the root (hex) of the keypair it logs in with
 	drafts: Table(string, string); // channel -> unsent composer text, kept across restarts (not encrypted DMs')
 	keybinds: []Persisted_Keybind; // Settings > Keybinds (keybinds.jai)
 	expressions: Persisted_Expressions; // the pickers' skin tone, favourite emoji and use counts (pickers_data.jai)
@@ -348,6 +350,8 @@ apply_persisted :: (p: *Persisted) {
 	app.view.hide_members = p.members_hidden;
 	app.view.hide_dm_profile = p.dm_profile_hidden;
 	hosted_restore(p.hosted_servers, *p.hosted_names);
+	default_key = copy_string(p.default_key);
+	hosted_keys_restore(*p.hosted_keys);
 	frecency_restore(p.expressions, st.dir);
 	pw := p.window;
 	if pw.width > 0 && pw.height > 0 platform.window_placement_restore(.{xx pw.x, xx pw.y, xx pw.width, xx pw.height, pw.maximized});
@@ -410,6 +414,8 @@ snapshot :: () -> string {
 	p.dm_profile_hidden = app.view.hide_dm_profile;
 	p.hosted_servers = hosted_invites();
 	p.hosted_names = hosted_names();
+	p.default_key = default_key;
+	p.hosted_keys = hosted_keys_snapshot();
 	for * cs, cid: app.chats {
 		text := ui.editor_text(*cs.editor);
 		ch := dc.channel_get(store(), cid);
