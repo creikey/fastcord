@@ -23,6 +23,7 @@ e2e_db: *e2e.Db;
 identity_start :: (keep := true) {
 	old := tprint("%/fastcord.db", app_state_dir());
 	path := ifx env_var("FASTCORD_STATE") then old else tprint("%/fastcord.db", app_data_dir("e2e"));
+	identity_on_disk = keep;
 	e2e_db = e2e.start(ifx keep then path else ":memory:", platform.request_frame, moved_from = ifx keep && path != old then old else "");
 	if !keep {
 		dc.spawn(*idk, (s: *Identity_State) {
@@ -92,7 +93,14 @@ identity_for :: (chosen: string) -> int {
 	return i;
 }
 
-Key_Job_Kind :: enum u8 { Create; Rename; Rotate; Export; Import; Export_Recovery; Save; }
+Key_Job_Kind :: enum u8 { Create; Rename; Rotate; Export; Import; Export_Recovery; Save; Devices; }
+
+// Device certificates (src/authority): each identity's certificate for this computer is made on first start and
+// renewed before it expires, by a key job, checked again every DEVICE_CHECK_MS and after any change to the keys.
+// Nothing reads it yet: it is what E2E 8's per-device keys will present.
+DEVICE_CHECK_MS :: 6 * 3600 * 1000;
+devices_next_ms: s64;
+identity_on_disk: bool; // False in headless runs, which never write the keys folder.
 
 Key_Job :: struct {
 	thread: *Thread;
@@ -184,6 +192,13 @@ key_job_run :: (j: *Key_Job) {
 			if err fail(err);
 			j.key, j.has_key, j.ok = k, true, true;
 			j.message = copy_string("The recovery key is in the file and no longer on this computer. Keep the file and the passphrase safe.");
+		case .Devices;
+			// No message: this runs on its own, and must not replace what the user is reading.
+			j.ok = true;
+			for idk.list {
+				_, err := auth.open_device(dir, it, now);
+				if err log_error("device certificate for %: %", keys.root_hex(it.root), err);
+			}
 		case .Save;
 			ok := true;
 			for idk.list { ok &&= keys.save(dir, it); }
@@ -194,6 +209,10 @@ key_job_run :: (j: *Key_Job) {
 
 // identity_frame finishes a key job. UI thread, every frame.
 identity_frame :: () {
+	if !kj.thread && identity_on_disk && atomic_load(*idk.done) && idk.list.count && key_now_ms() >= devices_next_ms {
+		devices_next_ms = key_now_ms() + DEVICE_CHECK_MS;
+		key_job_start(.Devices);
+	}
 	if !kj.thread || !thread_is_done(kj.thread) return;
 	thread_deinit(kj.thread);
 	free(kj.thread);
@@ -216,8 +235,13 @@ identity_frame :: () {
 		}
 	}
 	if kj.kind == .Save && kj.ok { free(idk.save_error); idk.save_error = .{}; }
-	free(kp.message);
-	kp.message, kp.message_ok = kj.message, kj.ok;
+	if kj.kind == .Create || kj.kind == .Import || kj.kind == .Rotate devices_next_ms = 0;
+	if kj.kind == .Devices {
+		free(kj.message);
+	} else {
+		free(kp.message);
+		kp.message, kp.message_ok = kj.message, kj.ok;
+	}
 	crypto.zero(cast([]u8) kj.password);
 	free(kj.password);
 	free(kj.name);

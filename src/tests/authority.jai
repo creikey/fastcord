@@ -133,6 +133,7 @@ main :: () {
 	persistence_and_rotation(now);
 	policy(now);
 	device_certs(now);
+	device_state(now);
 
 	if failed { print("authority: % failed\n", failed); exit(1); }
 	print("authority: ok\n");
@@ -305,6 +306,32 @@ device_certs :: (now: s64) {
 	check(r == .Bad_Signature, "the old signing key's certificate is dead after a rotation");
 	_, r = authority.verify_device_cert(cert, k.root, old_pub, now);
 	check(r == .Ok, "but verifies against the key it was signed under");
+}
+
+// A computer's device state: made on first use, left alone while fresh, renewed before it expires, remade for
+// the same device key after it expired or the signing key rotated, and a damaged file is set aside and remade.
+device_state :: (now: s64) {
+	dir := "build/authority_device_test";
+	delete_directory(dir);
+	k := keys.generate("Dev");
+	c, err := authority.open_device(dir, k, now);
+	check(!err && c.device_alg == .ED25519 && c.device_key_count == 32 && c.expiry == now + authority.DEVICE_DEFAULT_LIFETIME, tprint("first start issues a certificate (%)", err));
+	path := tprint("%/device/%.dev", dir, keys.root_hex(k.root));
+	before, _ := read_entire_file(path);
+	c2, err2 := authority.open_device(dir, k, now + 5 * DAY);
+	after, _ := read_entire_file(path);
+	check(!err2 && c2.expiry == c.expiry && before == after, tprint("a fresh certificate is left alone (%, %, %, %)", err2, c2.expiry - c.expiry, before.count, after.count));
+	c3, err3 := authority.open_device(dir, k, now + 20 * DAY);
+	check(!err3 && c3.expiry == now + 20 * DAY + authority.DEVICE_DEFAULT_LIFETIME && memcmp(c3.device_key.data, c.device_key.data, 32) == 0, tprint("renewed before it expires, for the same device key (%)", err3));
+	c4, err4 := authority.open_device(dir, k, now + 100 * DAY);
+	check(!err4 && c4.issued == now + 100 * DAY && memcmp(c4.device_key.data, c.device_key.data, 32) == 0, tprint("an expired one is remade for the same device key (%)", err4));
+	log, _ := authority.create(k, now + 400 * DAY);
+	check(authority.rotate(*k, *log, .Signing, now + 400 * DAY), "rotated");
+	c5, err5 := authority.open_device(dir, k, now + 101 * DAY);
+	check(!err5 && memcmp(c5.device_key.data, c.device_key.data, 32) == 0 && c5.issued == now + 101 * DAY, "after a rotation the certificate is reissued");
+	write_entire_file(path, "junk");
+	c6, err6 := authority.open_device(dir, k, now + 102 * DAY);
+	check(!err6 && memcmp(c6.device_key.data, c.device_key.data, 32) != 0, tprint("a damaged file is replaced by a new device (%)", err6));
 }
 
 // copy_update is update(log, after) cut to `count` checkpoints.

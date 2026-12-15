@@ -537,6 +537,79 @@ renew_device_cert :: (k: keys.Keypair, cert: []u8, now_ms: s64) -> []u8 {
 	return issue_device_cert(k, c.device_alg, array_view(c.device_key, 0, c.device_key_count), c.capabilities, now_ms);
 }
 
+// A computer's own device state for one identity: an Ed25519 device key and the certificate the identity's
+// signing key issued for it, kept as <dir>/device/<root>.dev: "fcdevv1\n", the 64-byte private key, a u16
+// certificate length, the certificate, then BLAKE3 of everything before it; wrapped like a key file. Only the
+// certificate is public. It isn't precious (a new device key does as well), so a damaged file is set aside and
+// remade.
+DEVICE_MAGIC :: "fcdevv1\n";
+
+// open_device makes the device key and certificate on first use and renews the certificate when fewer than
+// DEVICE_RENEW_WITHIN remain, or remakes it when it no longer verifies (expired, or the identity's signing key
+// rotated). It returns the current certificate, and "" or why not. Signing takes hundreds of milliseconds, so
+// call it off the UI thread, and not twice at once for one identity.
+open_device :: (dir: string, k: keys.Keypair, now_ms: s64) -> Device_Cert, string {
+	path := tprint("%/device/%.dev", dir, keys.root_hex(k.root));
+	priv: [64]u8;
+	defer crypto.zero(*priv);
+	cert: []u8;
+	defer array_free(cert);
+	have := false;
+	if file_exists(path) {
+		data, ok := read_entire_file(path, log_errors = false);
+		defer { crypto.zero(cast([]u8) data); free(data); }
+		if !ok return .{}, "The device file can't be read.";
+		plain, uok := keys.unwrap_secret(cast([]u8) data);
+		defer if plain.data != data.data { crypto.zero(plain); array_free(plain); }
+		if !uok return .{}, "This computer user can't unlock the device file.";
+		n := cast(int) 0;
+		if plain.count >= 8 + 64 + 2 + 32 {
+			n = (cast(int) plain[72]) | ((cast(int) plain[73]) << 8);
+			have = to_string(plain.data, 8) == DEVICE_MAGIC && plain.count == 74 + n + 32 && same32(crypto.blake3(array_view(plain, 0, plain.count - 32)), (cast(*[32]u8) (plain.data + plain.count - 32)).*);
+		}
+		if have {
+			memcpy(priv.data, plain.data + 8, 64);
+			cert = array_copy(array_view(plain, 74, n));
+		} else {
+			file_move(path, tprint("%.damaged-%", path, now_ms));
+		}
+	}
+	fresh := !have;
+	pub: [32]u8;
+	if have memcpy(pub.data, priv.data + 32, 32);
+	else priv, pub = crypto.ed25519_generate();
+	c, r := verify_device_cert(cert, k.root, k.signing_pub, now_ms);
+	if r != .Ok || !have || memcmp(c.device_key.data, pub.data, 32) || c.device_key_count != 32 {
+		array_free(cert);
+		cert = issue_device_cert(k, .ED25519, pub, CAP_ALLOWED, now_ms);
+		fresh = true;
+	} else if device_cert_needs_renewal(c, now_ms) {
+		renewed := renew_device_cert(k, cert, now_ms);
+		if renewed.count {
+			array_free(cert);
+			cert = renewed;
+			fresh = true;
+		}
+	}
+	if !cert.count return .{}, "The device certificate couldn't be made.";
+	if fresh {
+		plain := NewArray(74 + cert.count + 32, u8, false);
+		defer { crypto.zero(plain); array_free(plain); }
+		memcpy(plain.data, DEVICE_MAGIC.data, 8);
+		memcpy(plain.data + 8, priv.data, 64);
+		plain[72], plain[73] = xx (cert.count & 0xFF), xx (cert.count >> 8);
+		memcpy(plain.data + 74, cert.data, cert.count);
+		h := crypto.blake3(array_view(plain, 0, plain.count - 32));
+		memcpy(plain.data + plain.count - 32, h.data, 32);
+		wrapped, wok := keys.wrap_secret(plain);
+		defer if wrapped.data != plain.data { crypto.zero(wrapped); array_free(wrapped); }
+		make_directory_if_it_does_not_exist(tprint("%/device", dir), recursive = true);
+		if !wok || !keys.write_durable(path, wrapped) return .{}, "The device key couldn't be written to disk.";
+	}
+	c, r = verify_device_cert(cert, k.root, k.signing_pub, now_ms);
+	return c, ifx r == .Ok then "" else "The device certificate doesn't verify.";
+}
+
 // update is what a follower holding sequence `after` (0: nothing) lacks: every later checkpoint, each with
 // its entries, in temp. The format: a u16 count, then each signed checkpoint, a u16 entry count and each
 // entry (u16 length). load reads update(log, 0) back.
