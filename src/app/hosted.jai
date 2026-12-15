@@ -209,6 +209,15 @@ hosted_keys_snapshot :: () -> Table(string, string) {
 	return out;
 }
 
+// identity_of_client is the keypair c's account uses: the one chosen for a self-hosted server, else the default
+// (Discord's accounts and servers with no choice). -1 while the keys are loading or there are none.
+identity_of_client :: (c: *dc.Client) -> int {
+	if !atomic_load(*idk.done) return -1;
+	key := "";
+	for hosted if c && it.client == c key = it.key_root;
+	return identity_for(key);
+}
+
 hosted_names :: () -> Table(string, string) {
 	out: Table(string, string);
 	out.allocator = temp;

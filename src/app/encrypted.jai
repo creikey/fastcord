@@ -794,7 +794,7 @@ encrypted_profile :: (dm: *dc.Channel, pad: float32) {
 	}
 	ui.pop_parent();
 	spacer(.Y, 6);
-	digits := e2e.safety_number(idk.list[0].root, ch.peer_root);
+	digits := e2e.safety_number(idk.list[max(identity_of_client(app.client), 0)].root, ch.peer_root);
 	for l: 0..2 {
 		line(tprint("sn%", l), pad);
 		b := label(tprint("% % % %", to_string(*digits[l * 20], 5), to_string(*digits[l * 20 + 5], 5), to_string(*digits[l * 20 + 10], 5), to_string(*digits[l * 20 + 15], 5)),
@@ -907,7 +907,7 @@ conversation :: (channel_id: dc.Snowflake, peer: dc.Snowflake = 0, limit := e2e.
 
 identity_ready ::() -> bool { return atomic_load(*idk.done) != 0 && idk.list.count > 0; }
 
-my_identity :: () -> e2e.Identity { return e2e.identity_of(idk.list[0]); }
+my_identity :: () -> e2e.Identity { return e2e.identity_of(idk.list[max(identity_of_client(app.client), 0)]); }
 
 e2e_submit :: (r: *e2e.Request) {
 	array_add(*ee.inflight, r);

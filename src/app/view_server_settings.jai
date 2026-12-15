@@ -4024,7 +4024,7 @@ ownership_prompt :: () {
 	if answer == "PUT" && atomic_load(*idk.done) && idk.list.count {
 		// accepting is signed with our identity key over the offer (serve's owner_accept_message)
 		for hosted if it.client && it.client == app.client osign.server_id = it.inv.id;
-		osign.key = idk.list[0];
+		osign.key = idk.list[max(identity_of_client(app.client), 0)];
 		free(osign.msg);
 		osign.msg = copy_string(cast(string) serve.owner_accept_message(osign.server_id, g.owner_offer, cast(s64) store().me));
 		osign.thread = dc.spawn(*osign, (o: *Owner_Sign) {
