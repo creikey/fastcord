@@ -7,6 +7,7 @@
 #import "File_Utilities";
 #import "Random";
 #import "String";
+auth :: #import "authority";
 crypto :: #import "crypto";
 e2e :: #import "e2e";
 keys :: #import "keys";
@@ -54,6 +55,7 @@ main :: () {
 	identities(dir);
 	handshake();
 	sessions(dir);
+	settings_rotation(dir);
 	upgrade(dir);
 	groups(dir);
 	if failed { print("e2e_suite2: % failed\n", failed); exit(1); }
@@ -374,6 +376,56 @@ sessions :: (dir: string) {
 	check(oc.result == .Unsupported, "a suite 1 Hello where we have a suite 2 session with the peer is refused");
 
 	stop(a.d); stop(c.d); stop(e.d); stop(v.d);
+}
+
+// An identity whose signing and exchange keys were rotated in Settings > Keys can't send a suite 1 Hello (its Merkle
+// proofs hold only for the root's own keys): it says so, then moves to suite 2 through its authority log, and its DMs
+// work both ways with a suite 2 peer. A suite 1 peer is told to update (Unsupported on answering).
+settings_rotation :: (dir: string) {
+	tag := tprint("%/settings", dir);
+	make_directory_if_it_does_not_exist(tag);
+	exp := e2e.unix_seconds() * 1000 + 30 * 24 * 3600 * 1000;
+	k := keys.generate("S");
+	log, ok := auth.create(k, exp);
+	ok = ok && auth.rotate(*k, *log, .Signing, exp) && auth.rotate(*k, *log, .Exchange, exp);
+	check(ok && k.rotated, "an identity rotated in Settings");
+	s := make_client(tag, "s", e2e.identity_of(k), "sam");
+	c := make_client(tag, "c", e2e.identity_of(v1_c, *key_c), "carol");
+	v := make_client(tag, "v", e2e.identity_of(v1_v), "vic");
+	check(!s.me.has_v1 && !s.me.v2.present, "it has neither a usable suite 1 half nor a suite 2 one");
+	h := ask(*s, .Hello, peer = *c);
+	check(h.result == .Unsupported, tprint("so it posts no Hello (%)", h.result));
+	b := ask(*s, .Bundle, id = "");
+	check(b.result == .Unsupported, "nor a bundle");
+	leaves, lok := auth.genesis_leaves(*log);
+	check(lok, "its log keeps its genesis keys");
+	_, why := suite2.identity_rotate(k);
+	check(why != "", "moving needs them");
+	k2, err := suite2.identity_rotate(k, *leaves);
+	check(err == "", tprint("it moves to suite 2 (%)", err));
+	check(auth.move_to_suite2(*log, k, k2, exp), "and the log records the move");
+	f := auth.follow(k.root);
+	check(auth.accept(*f, auth.update(*log, 0), exp - 1000) == .Ok && f.current.state.has2, "a follower of the log sees it");
+	s.me = e2e.identity_of(k, *k2);
+	check(s.me.v2.present && !s.me.has_v1, "it now has suite 2 keys alone");
+	_, _, ok2 := connect(*s, *c, "conv\x00s1");
+	check(ok2, "it posts a Hello and a suite 2 peer answers");
+	check(talk(*s, *c, "conv\x00s1", "settings"), "and their DMs work both ways");
+	_, _, ok3 := connect(*c, *s, "conv\x00s2");
+	check(ok3 && talk(*c, *s, "conv\x00s2", "reverse"), "also when the peer posts the Hello");
+	l := load(*c, *s, "conv\x00s1");
+	check(l.has_session && l.suite == 2 && same(l.peer_root, k.root) && !l.key_changed, "the peer sees the unchanged root");
+	// A suite 1 peer's Hello can't be answered: it has to update.
+	vh := ask(*v, .Hello, peer = *s, id = "conv\x00s3");
+	sa := ask(*s, .Accept, vh.packet, peer = *v, id = "conv\x00s3");
+	check(sa.result == .Unsupported, tprint("a suite 1 peer's Hello is refused as Unsupported (%)", sa.result));
+	// And the suite 1 peer can't answer ours.
+	sh := ask(*s, .Hello, peer = *v, id = "conv\x00s4");
+	va := ask(*v, .Accept, sh.packet, peer = *s, id = "conv\x00s4");
+	check(sh.result == .Ok && va.result == .Unsupported, "and a suite 1 identity can't answer ours");
+	stop(s.d); stop(c.d); stop(v.d);
+	auth.free_log(*log);
+	suite2.free_keys2(*k2);
 }
 
 // An existing suite 1 session upgrades at the next Hello (16.9): old messages still open, new ones are suite 2.

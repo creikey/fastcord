@@ -397,6 +397,7 @@ run_request :: (d: *Db, r: *Request) {
 		case .Hello; #through;
 		case .Bundle;
 			if r.me.v2.present { hello_v2(d, r, conv); return; }
+			if !r.me.has_v1 { r.result = .Unsupported; return; } // Rotated keys with no suite 2 half yet: a suite 1 Hello's proofs would fail.
 			// A bundle's prekeys are the carrier's (`carrier NUL`, no conversation), so any DM there can answer it.
 			prune_prekeys(db);
 			p: Packet;
