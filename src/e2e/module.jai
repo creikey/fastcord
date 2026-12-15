@@ -9,6 +9,7 @@ crypto :: #import "crypto";
 keys :: #import "keys";
 locks :: #import "locks";
 sqlite :: #import "sqlite";
+suite2 :: #import "suite2";
 #load "protocol.jai";
 
 // A Job runs on the database thread, in the order submitted, so a write submitted before a send is
@@ -111,6 +112,7 @@ Result :: enum u8 {
 	No_Session;    // A Msg whose Init hasn't been seen yet: retry after a new session appears.
 	Too_Long;      // Doesn't fit the carrier's largest packet.
 	Failed;
+	Unsupported;   // Accept: the Hello is of a suite we can't answer (our keys are suite v2 only and it is suite 1), or answering it would start a suite 1 session with a peer we already have a suite 2 one with.
 }
 
 Outbox_Item :: struct { carrier, conversation, packet: string; replaces: string; silent: bool; files: [..]string; } // replaces: the delivery an Edit or Delete rewrites; files: what Send's uploads held
@@ -144,12 +146,14 @@ Request :: struct {
 	encrypted: bool;
 	verified: bool;
 	peer_root: [32]u8;
+	chain_signed: bool; // Receive: the Sender_Key came as a Sender_Key_Signed (suite 2); internal, see sender_key_ok.
 	quiet: bool; // Hello, Accept: a session only to give a Bottle's key, which leaves the conversation's encryption as it was. Receive: an Init answering such a Hello.
 	waiting: bool; // Send of a Bottle_Key with no session: another key already waited there, so a session is already being made.
 
 	result: Result;
 	out_text: string;
 	has_session: bool;
+	suite: int; // Load: the suite (1 or 2) of the conversation's newest session, 0 with none. Receive of a Hello: the suite it speaks. A suite 2 Hello answered in a conversation whose newest session is suite 1 upgrades it (FEDERATED.md 16.9).
 	accepted: bool;
 	has_peer: bool;
 	key_changed: bool; // Load: the peer's root replaced an earlier one. Receive: a Hello with a root other than the peer's.
@@ -274,6 +278,18 @@ CREATE TABLE vault_items(id BLOB PRIMARY KEY, vault BLOB NOT NULL, kind INTEGER 
 CREATE INDEX vault_items_vault ON vault_items(vault, created);
 CREATE TABLE vault_records(item BLOB NOT NULL, seq INTEGER NOT NULL, sealed BLOB NOT NULL, PRIMARY KEY(item, seq)) WITHOUT ROWID;
 SQL,
+	// Suite v2 (FEDERATED.md 16.3, 16.9). A prekey row is suite 1 (a version 4 Hello's prekeys) or suite 2 (a signed
+	// set), single-use or reusable (the weekly last-resort set a bundle carries), with its Hello packet kept so the
+	// answer's transcript can be rebuilt. A session names its suite and, for suite 2, the peer's BLINCS signing key,
+	// which checks the group chains they give us.
+	#string SQL
+ALTER TABLE prekeys ADD COLUMN suite INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE prekeys ADD COLUMN reusable INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE prekeys ADD COLUMN packet BLOB;
+ALTER TABLE sessions ADD COLUMN suite INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE sessions ADD COLUMN peer_key BLOB;
+CREATE INDEX sessions_peer ON sessions(peer, suite);
+SQL,
 ];
 
 // The entries that wiped users' sessions and history, before E2E shipped in v0.6.2. Never add to this:
@@ -311,9 +327,18 @@ MAX_SKIPPED_STORED :: 2000;
 PREKEY_ANSWERED_MS :: 24 * 3600 * 1000;
 PREKEY_UNANSWERED_MS :: 7 * 24 * 3600 * 1000;
 
+// A suite v2 set is single-use: its private halves go as soon as an Init uses it. A bundle's reusable last-resort
+// set is replaced once it is LAST_RESORT_RENEW_MS old, so at least weekly (16.3), and its old privates stay
+// until the set's own expiry, since peers may still hold the old bundle.
+LAST_RESORT_RENEW_MS :: 6 * 24 * 3600 * 1000;
+LAST_RESORT_KEEP_MS :: 14 * 24 * 3600 * 1000;
+SET_SINGLE_USE_SECONDS :: 7 * 24 * 3600;
+SET_LAST_RESORT_SECONDS :: 14 * 24 * 3600;
+
 prune_prekeys :: (db: *sqlite.DB) {
 	now := now_ms();
-	sqlite.run(db, "DELETE FROM prekeys WHERE created < ? OR (answered != 0 AND answered < ?);", now - PREKEY_UNANSWERED_MS, now - PREKEY_ANSWERED_MS);
+	sqlite.run(db, "DELETE FROM prekeys WHERE (reusable = 0 AND created < ?) OR (reusable != 0 AND created < ?) OR (answered != 0 AND answered < ?);",
+		now - PREKEY_UNANSWERED_MS, now - LAST_RESORT_KEEP_MS, now - PREKEY_ANSWERED_MS);
 }
 
 // key names a conversation or a party in the database: the carrier, a NUL, then the carrier's ID.
@@ -343,7 +368,8 @@ run_request :: (d: *Db, r: *Request) {
 		case .Load;
 			r.encrypted = query_int(db, "SELECT encrypted FROM conversations WHERE id = ?;", conv) == 1;
 			r.has_session = query_int(db, "SELECT 1 FROM sessions WHERE conversation = ? LIMIT 1;", conv) == 1;
-			st := sqlite.prepare(db, "SELECT p.root, p.verified, p.changed FROM sessions s JOIN peers p ON p.party = s.peer WHERE s.conversation = ? ORDER BY s.updated DESC LIMIT 1;");
+			if r.has_session r.suite = xx query_int(db, "SELECT suite FROM sessions WHERE conversation = ? ORDER BY updated DESC LIMIT 1;", conv);
+			st :=sqlite.prepare(db, "SELECT p.root, p.verified, p.changed FROM sessions s JOIN peers p ON p.party = s.peer WHERE s.conversation = ? ORDER BY s.updated DESC LIMIT 1;");
 			if sqlite.bind_all(st, conv) && sqlite.step(st) == .Row && sqlite.col_blob(st, 0).count == 32 {
 				r.has_peer = true;
 				memcpy(r.peer_root.data, sqlite.col_blob(st, 0).data, 32);
@@ -366,6 +392,7 @@ run_request :: (d: *Db, r: *Request) {
 				r.result = .Failed;
 		case .Hello; #through;
 		case .Bundle;
+			if r.me.v2.present { hello_v2(d, r, conv); return; }
 			// A bundle's prekeys are the carrier's (`carrier NUL`, no conversation), so any DM there can answer it.
 			prune_prekeys(db);
 			p: Packet;
@@ -382,8 +409,12 @@ run_request :: (d: *Db, r: *Request) {
 			if !ok { sqlite.exec(db, "ROLLBACK;"); r.result = .Failed; return; }
 			r.packet = copy_string(xx bytes(*p));
 		case .Accept;
+			if r.packet.count >= 2 && r.packet[0] == VERSION2 { accept_v2(d, r, conv); return; }
 			hello, ok := parse_hello(xx r.packet);
 			if !ok { r.result = .Failed; return; }
+			// Never a new suite 1 session once both sides speak suite 2 (16.9): not when our keys are suite 2 alone, and
+			// not with a peer we already have a suite 2 session with, whose suite 1 Hello can only be old or replayed.
+			if !r.me.has_v1 || query_int(db, "SELECT 1 FROM sessions WHERE peer = ? AND suite = 2 LIMIT 1;", key(r.conv.carrier, r.conv.peer)) == 1 { r.result = .Unsupported; return; }
 			p: Packet;
 			p.limit = r.conv.limit;
 			first := INIT_PREFIX_BYTES + HEADER_BYTES + TAG_BYTES;
@@ -563,13 +594,13 @@ store_bottle_key :: (d: *Db, r: *Request, from: []u8) -> bool {
 // commit_sent stores the advanced session, our plaintext and the outbox entry in one transaction, before
 // the packet can leave: a crash after the send but before the save would encrypt the next message with
 // the same key.
-commit_sent :: (d: *Db, r: *Request, conv: []u8, s: *Session, new: bool, peer_root: [32]u8, hello_id: [32]u8, body: []u8) -> bool {
+commit_sent :: (d: *Db, r: *Request, conv: []u8, s: *Session, new: bool, peer_root: [32]u8, hello_id: [32]u8, body: []u8, suite := 1, peer_key: []u8 = .[]) -> bool {
 	db := d.sql;
 	hash := crypto.blake3(xx r.packet);
 	peer := key(r.conv.carrier, r.conv.peer);
 	ok := sqlite.exec(db, "BEGIN;")
-		&& (ifx new then sqlite.run(db, "INSERT INTO sessions(id, conversation, peer, peer_root, hello_id, state, updated) VALUES(?, ?, ?, ?, ?, ?, ?);",
-				cast([]u8) s.id, conv, peer, cast([]u8) peer_root, cast([]u8) hello_id, seal(d, ad("sessions", s.id), s), now_ms())
+		&& (ifx new then sqlite.run(db, "INSERT INTO sessions(id, conversation, peer, peer_root, hello_id, state, updated, suite, peer_key) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?);",
+				cast([]u8) s.id, conv, peer, cast([]u8) peer_root, cast([]u8) hello_id, seal(d, ad("sessions", s.id), s), now_ms(), suite, peer_key)
 			else sqlite.run(db, "UPDATE sessions SET state = ?, updated = ? WHERE id = ?;", seal(d, ad("sessions", s.id), s), now_ms(), cast([]u8) s.id))
 		&& store_plaintext(d, hash, in_place_target(r), body, conv, r.conv.me)
 		&& sqlite.run(db, "INSERT INTO outbox(hash, conversation, packet, replaces, silent) VALUES(?, ?, ?, nullif(?, X''), ?);", cast([]u8) hash, conv, cast([]u8) r.packet, cast([]u8) in_place_target(r), r.silent || r.detached)
@@ -579,6 +610,124 @@ commit_sent :: (d: *Db, r: *Request, conv: []u8, s: *Session, new: bool, peer_ro
 		&& sqlite.exec(db, "COMMIT;");
 	if !ok { log_error("e2e: cannot save a sent message: %", sqlite.errmsg(db)); sqlite.exec(db, "ROLLBACK;"); }
 	return ok;
+}
+
+// ---- Suite v2 (FEDERATED.md 16.3, 16.9) ----
+
+// hello_v2 is Hello and Bundle for an identity with suite v2 keys. A Hello holds a fresh single-use signed prekey
+// set. A bundle holds the reusable last-resort set instead, made again only once the last is LAST_RESORT_RENEW_MS old,
+// so a carrier that keeps it hands every asker the same set until then. Signing takes hundreds of milliseconds.
+hello_v2 :: (d: *Db, r: *Request, conv: []u8) {
+	db := d.sql;
+	prune_prekeys(db);
+	reuse := r.op == .Bundle;
+	if reuse {
+		st := sqlite.prepare(db, "SELECT packet FROM prekeys WHERE suite = 2 AND reusable = 1 AND conversation = ? AND created > ? ORDER BY created DESC LIMIT 1;");
+		have := sqlite.bind_all(st, conv, now_ms() - LAST_RESORT_RENEW_MS) && sqlite.step(st) == .Row;
+		packet: string;
+		if have packet = copy_string(xx sqlite.col_blob(st, 0));
+		sqlite.finalize(st);
+		if have {
+			// A bundle of another root or of a set about to expire is no use: make a new one.
+			stored, usable := parse_hello2(xx packet, unix_seconds() + 24 * 3600);
+			if usable && same(stored.root, r.me.root) { r.packet = packet; return; }
+			free(packet);
+		}
+	}
+	p: Packet;
+	priv, made := make_hello2(r.me, *p, unix_seconds() + ifx reuse then SET_LAST_RESORT_SECONDS else SET_SINGLE_USE_SECONDS);
+	defer crypto.zero(*priv);
+	if !made { r.result = .Failed; return; }
+	id := crypto.blake3(bytes(*p));
+	ok := sqlite.exec(db, "BEGIN;")
+		&& sqlite.run(db, "INSERT INTO prekeys(hello_id, conversation, sealed, created, quiet, suite, reusable, packet) VALUES(?, ?, ?, ?, ?, 2, ?, ?);",
+			cast([]u8) id, conv, seal(d, ad("prekeys", id), *priv), now_ms(), r.quiet, reuse, bytes(*p))
+		&& (reuse || r.quiet || set_encrypted(db, conv, true))
+		&& sqlite.exec(db, "COMMIT;");
+	if !ok { sqlite.exec(db, "ROLLBACK;"); r.result = .Failed; return; }
+	r.packet = copy_string(xx bytes(*p));
+}
+
+// accept_v2 answers a suite v2 Hello: the Init goes in r.packet. Unsupported when our keys have no suite v2 half.
+accept_v2 :: (d: *Db, r: *Request, conv: []u8) {
+	if !r.me.v2.present { r.result = .Unsupported; return; }
+	hello, ok := parse_hello2(xx r.packet, unix_seconds());
+	if !ok { r.result = .Failed; return; }
+	p: Packet;
+	r.content = .Accept;
+	body := encode_body(.{content = .Accept});
+	s: Session;
+	s, ok = accept2(r.me, *hello, binding(r.conv, r.conv.me, r.conv.peer), pad(body, MAX_HANDSHAKE), *p);
+	defer crypto.zero(*s);
+	if !ok { r.result = .Failed; return; }
+	free(r.packet);
+	r.packet = copy_string(xx bytes(*p));
+	if !commit_sent(d, r, conv, *s, true, hello.root, hello.id, body, 2, hello.signer) r.result = .Failed;
+}
+
+// receive_init_v2 opens a suite v2 Init with the set it answers. A single-use set's private halves are deleted in
+// the same transaction that stores the session, so a second Init naming it finds nothing; a bundle's last-resort set
+// stays for others until it is pruned.
+receive_init_v2 :: (d: *Db, r: *Request, conv: []u8, from: []u8, hash: [32]u8) {
+	db := d.sql;
+	packet: []u8 = xx r.packet;
+	i, ok := parse_init2(packet);
+	if !ok || r.from == r.conv.me { r.result = .Undecryptable; return; }
+	if query_int(db, "SELECT 1 FROM sessions WHERE id = ?;", cast([]u8) i.session) == 1 { r.result = .Repeated; return; }
+	st := sqlite.prepare(db, "SELECT sealed, quiet, reusable, packet FROM prekeys WHERE hello_id = ? AND suite = 2 AND conversation IN (?, ?);");
+	pre: suite2.Prekey_Private;
+	defer crypto.zero(*pre);
+	stored: string;
+	reusable: bool;
+	found := sqlite.bind_all(st, cast([]u8) i.hello_id, conv, key(r.conv.carrier, "")) && sqlite.step(st) == .Row
+		&& unseal(d, ad("prekeys", i.hello_id), sqlite.col_blob(st, 0), *pre);
+	if found {
+		r.quiet, reusable = sqlite.col_int(st, 1) != 0, sqlite.col_int(st, 2) != 0;
+		stored = copy_string(xx sqlite.col_blob(st, 3),, temp);
+	}
+	sqlite.finalize(st);
+	if !found { r.result = .Undecryptable; return; }
+	hello, hok := parse_hello2(xx stored, 0);
+	if !hok { r.result = .Undecryptable; return; }
+	s: Session;
+	s, ok = receive_init2(r.me, *pre, *hello, *i, binding(r.conv, r.from, r.conv.me));
+	defer crypto.zero(*s);
+	if !ok { r.result = .Undecryptable; return; }
+	skipped: [..]Skipped;
+	skipped.allocator = temp;
+	pt := NewArray(i.message.count - HEADER_BYTES - TAG_BYTES, u8,, temp);
+	defer crypto.zero(pt);
+	body: []u8;
+	if !decrypt(*s, i.message, pt, *skipped) || !opened(r, pt, *body) { r.result = .Undecryptable; return; }
+	ok = sqlite.exec(db, "BEGIN;")
+		&& sqlite.run(db, "INSERT INTO sessions(id, conversation, peer, peer_root, hello_id, state, updated, suite, peer_key) VALUES(?, ?, ?, ?, ?, ?, ?, 2, ?);",
+			cast([]u8) s.id, conv, from, cast([]u8) i.root, cast([]u8) i.hello_id, seal(d, ad("sessions", s.id), *s), now_ms(), cast([]u8) i.signer)
+		&& store_skipped(d, s.id, skipped)
+		&& store_plaintext(d, hash, r.delivery, body, conv, r.from, r.order, r)
+		&& (r.quiet || set_encrypted(db, conv, true))
+		&& note_peer(db, from, i.root)
+		&& forget_own_sender_key(db, r, conv)
+		&& (ifx reusable then true else sqlite.run(db, "DELETE FROM prekeys WHERE hello_id = ?;", cast([]u8) i.hello_id))
+		&& sqlite.exec(db, "COMMIT;");
+	if !ok { sqlite.exec(db, "ROLLBACK;"); r.result = .Failed; }
+	prune_prekeys(db);
+}
+
+// sender_key_ok checks a group chain a peer gave us over session. A suite 2 session (it has the peer's BLINCS key)
+// takes only a signed chain, which must verify; a suite 1 session takes only the unsigned kind, as before. A signed
+// chain is cut back to the plain Sender_Key body that store_sender_key keeps.
+sender_key_ok :: (d: *Db, r: *Request, session: [16]u8) -> bool {
+	if r.content != .Sender_Key return true;
+	st := sqlite.prepare(d.sql, "SELECT peer_key FROM sessions WHERE id = ?;");
+	peer_key: string;
+	if sqlite.bind_all(st, cast([]u8) session) && sqlite.step(st) == .Row peer_key = copy_string(xx sqlite.col_blob(st, 0),, temp);
+	sqlite.finalize(st);
+	if peer_key.count != crypto.BLINCS_PUBLIC_BYTES return !r.chain_signed;
+	if !r.chain_signed || r.out_text.count != SENDER_KEY_SIGNED_BYTES return false;
+	k := sender_key_of(slice(r.out_text, 0, SENDER_KEY_BYTES));
+	if !chain_verify(xx peer_key, binding(r.conv, r.from, ""), *k, array_view(cast([]u8) r.out_text, SENDER_KEY_BYTES, crypto.BLINCS_SIGNATURE_BYTES)) return false;
+	r.out_text.count = SENDER_KEY_BYTES;
+	return true;
 }
 
 // is_detached: an Edit too long for its target's place goes as a delivery of its own, and so does every
@@ -600,7 +749,9 @@ outbox_files :: (db: *sqlite.DB, hash: [32]u8, files: []string) -> bool {
 receive :: (d: *Db, r: *Request, conv: []u8) {
 	db := d.sql;
 	mine := r.from == r.conv.me;
-	if !r.delivery.count || r.packet.count > r.conv.limit { r.result = .Undecryptable; return; }
+	handshake2 := r.packet.count > 0 && r.packet[0] == VERSION2;
+	cap := ifx handshake2 then MAX_HANDSHAKE else r.conv.limit;
+	if !r.delivery.count || r.packet.count > cap { r.result = .Undecryptable; return; }
 	hash := crypto.blake3(xx r.packet);
 	st := sqlite.prepare(db, "SELECT delivery, sealed FROM plaintexts WHERE hash = ?;");
 	if sqlite.bind_all(st, cast([]u8) hash) && sqlite.step(st) == .Row {
@@ -625,18 +776,28 @@ receive :: (d: *Db, r: *Request, conv: []u8) {
 	}
 	sqlite.finalize(st);
 
-	if r.packet.count < 2 || r.packet[0] != VERSION { r.result = .Undecryptable; return; }
+	if r.packet.count < 2 || (r.packet[0] != VERSION && !handshake2) { r.result = .Undecryptable; return; }
 	from := key(r.conv.carrier, r.from);
 	packet: []u8 = xx r.packet;
 	kind := cast(Kind) packet[1];
+	if handshake2 && kind != .Hello && kind != .Init { r.result = .Undecryptable; return; }
 	if kind == {
 		case .Hello;
-			hello, ok := parse_hello(packet);
-			if !ok { r.result = .Undecryptable; return; }
+			hello_id, hello_root: [32]u8;
+			if handshake2 {
+				hello2, ok := parse_hello2(packet, 0);
+				if !ok { r.result = .Undecryptable; return; }
+				hello_id, hello_root, r.suite = hello2.id, hello2.root, 2;
+			} else {
+				hello, ok := parse_hello(packet);
+				if !ok { r.result = .Undecryptable; return; }
+				hello_id, hello_root, r.suite = hello.id, hello.root, 1;
+			}
 			r.result = .Hello;
-			r.accepted = query_int(db, "SELECT 1 FROM sessions WHERE hello_id = ? LIMIT 1;", cast([]u8) hello.id) == 1;
-			r.key_changed = query_int(db, "SELECT 1 FROM peers WHERE party = ? AND root != ?;", from, cast([]u8) hello.root) == 1;
+			r.accepted = query_int(db, "SELECT 1 FROM sessions WHERE hello_id = ? LIMIT 1;", cast([]u8) hello_id) == 1;
+			r.key_changed = query_int(db, "SELECT 1 FROM peers WHERE party = ? AND root != ?;", from, cast([]u8) hello_root) == 1;
 		case .Init;
+			if handshake2 { receive_init_v2(d, r, conv, from, hash); return; }
 			i, ok := parse_init(packet);
 			if !ok || mine { r.result = .Undecryptable; return; }
 			if query_int(db, "SELECT 1 FROM sessions WHERE id = ?;", cast([]u8) i.session) == 1 { r.result = .Repeated; return; }
@@ -695,7 +856,7 @@ receive :: (d: *Db, r: *Request, conv: []u8) {
 			ok: bool;
 			body: []u8;
 			if has_mk {
-				if !decrypt_skipped(*s, mk, m, pt) || !opened(r, pt, *body) { r.result = .Undecryptable; return; }
+				if !decrypt_skipped(*s, mk, m, pt) || !opened(r, pt, *body) || !sender_key_ok(d, r, id) { r.result = .Undecryptable; return; }
 				ok = sqlite.exec(db, "BEGIN;")
 					&& sqlite.run(db, "DELETE FROM skipped WHERE session = ? AND dh = ? AND n = ?;", cast([]u8) id, cast([]u8) h.dh, cast(s64) h.n)
 					&& store_plaintext(d, hash, r.delivery, body, conv, r.from, r.order, r)
@@ -707,7 +868,7 @@ receive :: (d: *Db, r: *Request, conv: []u8) {
 				defer crypto.zero(*next);
 				skipped: [..]Skipped;
 				skipped.allocator = temp;
-				if !decrypt(*next, m, pt, *skipped) || !opened(r, pt, *body) { r.result = .Undecryptable; return; }
+				if !decrypt(*next, m, pt, *skipped) || !opened(r, pt, *body) || !sender_key_ok(d, r, id) { r.result = .Undecryptable; return; }
 				ok = sqlite.exec(db, "BEGIN;")
 					&& sqlite.run(db, "UPDATE sessions SET state = ?, updated = ? WHERE id = ?;", seal(d, ad("sessions", id), *next), now_ms(), cast([]u8) id)
 					&& store_skipped(d, id, skipped)
@@ -730,6 +891,8 @@ take_plaintext :: (r: *Request, pt: []u8) -> bool {
 	b, ok := parse_body(pt);
 	if !ok return false;
 	r.content, r.silent, r.out_text, r.target, r.reply = b.content, b.silent, copy_string(b.text), copy_string(b.target), copy_string(b.reply);
+	r.chain_signed = b.content == .Sender_Key_Signed;
+	if r.chain_signed r.content = .Sender_Key;
 	r.forward_author, r.forward_at = copy_string(b.forward_author), copy_string(b.forward_at);
 	for b.files {
 		f := array_add(*r.files);
@@ -786,17 +949,37 @@ group_send :: (d: *Db, r: *Request, conv: []u8, body: []u8) {
 	if !have {
 		k = new_sender_key();
 		given := 0;
+		// A member we have a suite 2 session with gets the chain signed by our BLINCS key (16.5), signed once for all.
+		chain_sig: [crypto.BLINCS_SIGNATURE_BYTES]u8;
+		chain_signed := false;
 		for m: r.members {
 			peer := key(r.conv.carrier, m);
-			st = sqlite.prepare(db, "SELECT id, state FROM sessions WHERE conversation = ? AND peer = ? ORDER BY updated DESC LIMIT 1;");
+			st = sqlite.prepare(db, "SELECT id, state, suite FROM sessions WHERE conversation = ? AND peer = ? ORDER BY updated DESC LIMIT 1;");
 			s: Session;
 			found := sqlite.bind_all(st, conv, peer) && sqlite.step(st) == .Row && unseal(d, ad("sessions", sqlite.col_blob(st, 0)), sqlite.col_blob(st, 1), *s);
+			suite := sqlite.col_int(st, 2);
 			sqlite.finalize(st);
 			defer crypto.zero(*s);
 			if !found continue;
-			gift := encode_body(.{content = .Sender_Key, text = sender_key_body(k)});
+			gift: []u8;
+			if suite == 2 {
+				if !r.me.v2.present continue; // Our suite 2 keys aren't ready: this member waits for the next send.
+				if !chain_signed {
+					ok2: bool;
+					chain_sig, ok2 = chain_sign(r.me, binding(r.conv, r.conv.me, ""), *k);
+					if !ok2 { ok = false; break; }
+					chain_signed = true;
+				}
+				text := NewArray(SENDER_KEY_SIGNED_BYTES, u8,, temp);
+				memcpy(text.data, sender_key_body(k).data, SENDER_KEY_BYTES);
+				memcpy(text.data + SENDER_KEY_BYTES, chain_sig.data, crypto.BLINCS_SIGNATURE_BYTES);
+				gift = encode_body(.{content = .Sender_Key_Signed, text = xx text});
+			} else {
+				gift = encode_body(.{content = .Sender_Key, text = sender_key_body(k)});
+			}
 			p: Packet;
 			p.limit = r.conv.limit;
+			if gift.count + 1 > p.limit - MSG_PREFIX_BYTES - HEADER_BYTES - TAG_BYTES { ok = false; r.result = .Too_Long; break; }
 			pt := pad(gift, p.limit - MSG_PREFIX_BYTES - HEADER_BYTES - TAG_BYTES);
 			head: [2]u8 = .[VERSION, xx Kind.Msg];
 			memcpy(p.data.data, head.data, 2);
@@ -810,6 +993,13 @@ group_send :: (d: *Db, r: *Request, conv: []u8, body: []u8) {
 				&& sqlite.run(db, "INSERT INTO outbox(hash, conversation, packet) VALUES(?, ?, ?);", cast([]u8) crypto.blake3(packet), conv, packet);
 			array_add(*r.packets, copy_string(xx packet));
 			given += 1;
+		}
+		if !ok {
+			sqlite.exec(db, "ROLLBACK;");
+			if r.result == .Ok r.result = .Failed;
+			for r.packets free(it);
+			r.packets.count = 0;
+			return;
 		}
 		if !given { sqlite.exec(db, "ROLLBACK;"); r.result = .No_Session; return; }
 	}

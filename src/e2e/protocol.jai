@@ -22,14 +22,16 @@
 // so only they open it, and only as from whoever gave them the key.
 
 VERSION :: 4;
+VERSION2 :: 5; // Suite v2's handshake packets (Hello and Init only; handshake2.jai). Msg, Group and Bottle stay version 4 under either suite.
 MAX_PACKET :: 16384; // The most any carrier may set as its largest packet.
+MAX_HANDSHAKE :: 65536; // The most a suite v2 Hello or Init may take: they always travel as attachments.
 
 Kind :: enum u8 { Hello :: 1; Init :: 2; Msg :: 3; Group :: 4; Bottle :: 5; }
 
 // The first plaintext byte says what a ratchet message holds. Text is the text alone; every later kind
 // has a Body (encode_body): a message with a reply or files is a Post, and Edit, Delete, React and Unreact
 // name their target, the delivery they change.
-Content :: enum u8 { Text :: 0; Accept :: 1; Post :: 2; Edit :: 3; Delete :: 4; React :: 5; Unreact :: 6; Sender_Key :: 7; Bottle_Key :: 8; }
+Content :: enum u8 { Text :: 0; Accept :: 1; Post :: 2; Edit :: 3; Delete :: 4; React :: 5; Unreact :: 6; Sender_Key :: 7; Bottle_Key :: 8; Sender_Key_Signed :: 9; }
 SILENT :: cast(u8) 0x80; // Set on the Content byte: sent with @silent, so no sound or notification on any carrier.
 FORWARDED :: cast(u8) 0x40; // Set on a Post's Content byte: a forward, whose Body holds the original's author and time after its stickers.
 FLAGS :: SILENT | FORWARDED;
@@ -44,6 +46,8 @@ MSG_PREFIX_BYTES :: 2 + 16;
 GROUP_PREFIX_BYTES :: 2 + 16 + 4;
 GROUP_OVERHEAD :: GROUP_PREFIX_BYTES + TAG_BYTES + 64;
 SENDER_KEY_BYTES :: 16 + 4 + 32 + 32; // A Sender_Key body: key ID, its next n, chain key, Ed25519 public key.
+SENDER_KEY_SIGNED_BYTES :: SENDER_KEY_BYTES + crypto.BLINCS_SIGNATURE_BYTES; // A Sender_Key_Signed body: a Sender_Key's, then the sender's BLINCS signature of the chain (group_chain_message).
+SENDER_CHAIN_CONTEXT :: "fastcord 2026-12-16 e2e sender chain v2";
 BOTTLE_KEY_BYTES :: 32 + 32; // A Bottle_Key body: the Bottle's BLAKE3 digest, then its key.
 BOTTLE_OVERHEAD :: 2 + TAG_BYTES;
 BOTTLE_CONTEXT :: "fastcord 2026-10-30 e2e bottle v1";
@@ -94,7 +98,7 @@ encode_body :: (b: Body) -> []u8 {
 	out.allocator = temp;
 	forwarded := b.forwarded && b.content == .Post;
 	array_add(*out, (cast(u8) b.content) | (ifx b.silent then SILENT else 0) | (ifx forwarded then FORWARDED else 0));
-	if b.content == .Text || b.content == .Sender_Key || b.content == .Bottle_Key { array_add(*out, ..cast([]u8) b.text); return out; }
+	if b.content == .Text || b.content == .Sender_Key || b.content == .Bottle_Key || b.content == .Sender_Key_Signed { array_add(*out, ..cast([]u8) b.text); return out; }
 	if b.content == .Accept return out;
 	add_str :: (out: *[..]u8, s: string, wide := false) {
 		array_add(out, xx (s.count & 0xFF));
@@ -122,13 +126,14 @@ encode_body :: (b: Body) -> []u8 {
 // strings point into pt; files are in temp.
 parse_body :: (pt: []u8) -> Body, bool {
 	b: Body;
-	if pt.count < 1 || (pt[0] & ~FLAGS) > xx Content.Bottle_Key return b, false;
+	if pt.count < 1 || (pt[0] & ~FLAGS) > xx Content.Sender_Key_Signed return b, false;
 	b.content, b.silent, b.forwarded = xx (pt[0] & ~FLAGS), (pt[0] & SILENT) != 0, (pt[0] & FORWARDED) != 0;
 	if b.forwarded && b.content != .Post return b, false;
 	r := array_view(pt, 1, pt.count - 1);
 	if b.content == .Text { b.text = xx r; return b, valid_utf8(b.text); }
 	if b.content == .Sender_Key { b.text = xx r; return b, r.count == SENDER_KEY_BYTES; } // binary, never shown
 	if b.content == .Bottle_Key { b.text = xx r; return b, r.count == BOTTLE_KEY_BYTES; }
+	if b.content == .Sender_Key_Signed { b.text = xx r; return b, r.count == SENDER_KEY_SIGNED_BYTES; }
 	if b.content == .Accept return b, r.count == 0;
 	ok := true;
 	bytes :: (n: int) -> []u8 #expand {
@@ -256,17 +261,44 @@ MAX_SKIP :: 1000;
 
 Identity :: struct {
 	root: [32]u8;
+	has_v1: bool; // The suite v1 keys below are ours: false for an identity made after suite v2, which has only v2.
 	ik_priv: [32]u8;
 	ik_pub: [32]u8;
 	proof: [2][32]u8;
 	sk_priv: [crypto.SLHDSA_PRIVATE_BYTES]u8; // Signs our Hellos' prekeys.
 	sk_pub: [32]u8;
 	sk_proof: [2][32]u8;
+	v2: Identity2;
 }
 
-identity_of :: (k: keys.Keypair) -> Identity {
-	return .{root = k.root, ik_priv = k.exchange, ik_pub = k.exchange_pub, proof = keys.proof(k, .Exchange),
+// Identity2 is the suite v2 half (FEDERATED.md 16.2): the BLINCS signing key, its cached tree and its
+// certificate. cache and cert belong to the caller (a suite2.Keys2) and outlive every request that holds them.
+Identity2 :: struct {
+	present: bool;
+	sign_priv: [crypto.BLINCS_PRIVATE_BYTES]u8;
+	sign_pub: [crypto.BLINCS_PUBLIC_BYTES]u8;
+	cache: []u8;
+	cert: []u8;
+}
+
+// identity_of is a suite v1 identity, with its suite v2 keys when k2 is given and ready (suite2.identity_open
+// has filled its cache) for the same root.
+identity_of :: (k: keys.Keypair, k2: *suite2.Keys2 = null) -> Identity {
+	id := Identity.{root = k.root, has_v1 = true, ik_priv = k.exchange, ik_pub = k.exchange_pub, proof = keys.proof(k, .Exchange),
 		sk_priv = k.signing, sk_pub = k.signing_pub, sk_proof = keys.proof(k, .Signing)};
+	if k2 && same(k2.root, k.root) id.v2 = identity2_of(k2);
+	return id;
+}
+
+// identity_v2_of is an identity with suite v2 keys alone.
+identity_v2_of :: (k2: *suite2.Keys2) -> Identity {
+	return .{root = k2.root, v2 = identity2_of(k2)};
+}
+
+identity2_of :: (k2: *suite2.Keys2) -> Identity2 {
+	v2: Identity2;
+	if k2.cache.count != crypto.BLINCS_CACHE_BYTES || !k2.cert.count return v2;
+	return .{true, k2.signing, k2.signing_pub, k2.cache, k2.cert};
 }
 
 // A Conversation is where packets travel, as its carrier names it: the carrier (no NUL byte), the
@@ -303,7 +335,7 @@ Prekeys :: struct {
 }
 
 Packet :: struct {
-	data: [MAX_PACKET]u8;
+	data: [MAX_HANDSHAKE]u8;
 	count: int;
 	limit := MAX_PACKET; // The carrier's largest packet: building past it fails.
 }
@@ -651,9 +683,224 @@ group_advance :: (k: *Sender_Key, n: u32, skipped: *[..]Skipped) -> [32]u8, bool
 	return mk, true;
 }
 
+// ---- Suite v2 handshake (FEDERATED.md 16.3, its wire encoding recorded in section 20) ----
+//
+// Packet version 5 holds suite v2's two handshake packets. Every other kind keeps version 4 and serves a
+// session of either suite, as a session is the same Double Ratchet whichever handshake made its root key.
+//     Hello: root[32] cert_len[u32 LE] cert signed_prekey_set
+//     Init:  hello_id[32] cert_len[u32 LE] cert shares[16021] signature[6656] header[40] ciphertext tag[16]
+// root comes first so a server checks a bundle's owner as it does a version 4 Hello's, at bytes 2 to 34. cert
+// ties the sender's BLINCS signing key to its root (suite2.cert_verify); the prekey set and the shares are
+// suite2's. hello_id is BLAKE3 of the whole Hello packet. The Init's signature is BLINCS over transcript2, made
+// by the key in its cert and checked before any secret is derived; a session's ID is BLAKE3 of the Init up to
+// its header, as in version 4. Both packets are larger than any message: they travel as attachments, up to
+// MAX_HANDSHAKE, whatever limit the carrier names.
+//
+// A session made this way has AD roots as in version 4, with BLAKE3 of each side's BLINCS signing key where
+// version 4 puts the X25519 identity key, and its root key is the first 32 bytes of suite2.session_key's output.
+
+HELLO2_HEAD :: 2 + 32 + 4;
+INIT2_HEAD :: 2 + 32 + 4;
+INIT2_CONTEXT :: "fastcord 2026-12-16 e2e suite v2 init";
+
+Hello2 :: struct {
+	id: [32]u8;
+	root: [32]u8;
+	signer: [crypto.BLINCS_PUBLIC_BYTES]u8;
+	set: suite2.Prekey_Set;
+	signed_set: []u8; // Points into the packet.
+	cert: []u8;       // Points into the packet.
+}
+
+Init2 :: struct {
+	hello_id: [32]u8;
+	root: [32]u8;
+	signer: [crypto.BLINCS_PUBLIC_BYTES]u8;
+	shares: suite2.Shares;
+	signature: []u8; // Points into the packet.
+	session: [16]u8;
+	message: []u8;   // header, ciphertext and tag
+}
+
+unix_seconds :: () -> s64 { return to_milliseconds(current_time_consensus() - APOLLO_TIME_FOR_JAN_1_1970) / 1000; }
+
+// make_hello2 makes a Hello holding one fresh signed prekey set good until expires (Unix seconds), and returns the
+// set's private halves for the caller to keep. Signing takes hundreds of milliseconds: it runs on the database thread.
+make_hello2 :: (me: Identity, out: *Packet, expires: s64) -> suite2.Prekey_Private, bool {
+	priv: suite2.Prekey_Private;
+	if !me.v2.present || HELLO2_HEAD + me.v2.cert.count + suite2.SIGNED_PREKEY_SET_BYTES > MAX_HANDSHAKE return priv, false;
+	set_id: u64;
+	crypto.random_bytes(.{8, cast(*u8) *set_id});
+	set: suite2.Prekey_Set;
+	set, priv = suite2.prekey_set_generate(me.root, set_id, expires);
+	signed, ok := suite2.prekey_set_sign(*set, me.v2.sign_priv, me.v2.sign_pub, me.v2.cache,, temp);
+	if !ok { crypto.zero(*priv); return .{}, false; }
+	out.limit = MAX_HANDSHAKE;
+	out.count = 0;
+	put(out, .[VERSION2, xx Kind.Hello]);
+	put(out, me.root); put_u32(out, xx me.v2.cert.count); put(out, me.v2.cert); put(out, signed);
+	return priv, true;
+}
+
+// parse_hello2 checks a suite v2 Hello from the network end to end: its lengths, its certificate against its root,
+// the set's signature by the certified key, and that the set names the same root. now (Unix seconds) also checks
+// the set's expiry; 0 skips that, for showing a Hello rather than answering it.
+parse_hello2 :: (p: []u8, now: s64) -> Hello2, bool {
+	h: Hello2;
+	if p.count < HELLO2_HEAD || p[0] != VERSION2 || p[1] != xx Kind.Hello return .{}, false;
+	cert_len: int = xx get_u32(p, 34);
+	if cert_len > suite2.MAX_CERT_BYTES || p.count != HELLO2_HEAD + cert_len + suite2.SIGNED_PREKEY_SET_BYTES return .{}, false;
+	h.id = crypto.blake3(p);
+	memcpy(h.root.data, p.data + 2, 32);
+	h.cert = array_view(p, HELLO2_HEAD, cert_len);
+	info, ok := suite2.cert_verify(h.cert);
+	if !ok || !same(info.root, h.root) return .{}, false;
+	h.signer = info.signing_pub;
+	h.signed_set = array_view(p, HELLO2_HEAD + cert_len, suite2.SIGNED_PREKEY_SET_BYTES);
+	h.set, ok = suite2.prekey_set_verify(h.signed_set, h.signer, now);
+	if !ok || !same(h.set.owner_root, h.root) return .{}, false;
+	return h, true;
+}
+
+// signer_id is what a suite v2 session's AD holds for a party's signing key.
+signer_id :: (pub: []u8) -> [32]u8 { return crypto.blake3(pub); }
+
+// transcript2 is what the Init's sender signs and both sides hash into the session key (16.3 step 3): the suite,
+// the conversation binding, the Hello's ID (BLAKE3 of its whole packet), both roots and signing keys, Bob's whole signed set and Alice's shares, each field
+// length-prefixed.
+transcript2 :: (bind: [32]u8, hello_id: [32]u8, alice_root: [32]u8, alice_signer: []u8, bob_root: [32]u8, bob_signer: []u8, signed_set: []u8, shares: *suite2.Shares) -> []u8 {
+	t: [..]u8;
+	t.allocator = temp;
+	array_reserve(*t, 40000);
+	assert(size_of(suite2.Shares) == suite2.SHARES_BYTES);
+	suite2.transcript_field(*t, cast([]u8) INIT2_CONTEXT);
+	suite2.transcript_field(*t, bind);
+	suite2.transcript_field(*t, hello_id);
+	suite2.transcript_field(*t, alice_root);
+	suite2.transcript_field(*t, alice_signer);
+	suite2.transcript_field(*t, bob_root);
+	suite2.transcript_field(*t, bob_signer);
+	suite2.transcript_field(*t, signed_set);
+	suite2.transcript_field(*t, .{suite2.SHARES_BYTES, cast(*u8) shares});
+	return t;
+}
+
+// accept2 is Alice's side (16.3 steps 2 to 4) against a Hello parse_hello2 accepted: her shares, her signature of
+// the transcript, and the Init carrying the first ratchet message. False when me has no suite v2 keys, the Hello
+// is our own reflected back, a share fails its check or the packet doesn't fit MAX_HANDSHAKE.
+accept2 :: (me: Identity, hello: *Hello2, bind: [32]u8, first: []u8, out: *Packet) -> Session, bool {
+	s: Session;
+	if !me.v2.present || same(hello.root, me.root) return s, false;
+	if INIT2_HEAD + me.v2.cert.count + suite2.SHARES_BYTES + crypto.BLINCS_SIGNATURE_BYTES + HEADER_BYTES + first.count + TAG_BYTES > MAX_HANDSHAKE return s, false;
+	shares, secrets, ok := suite2.exchange_start(*hello.set);
+	if !ok return s, false;
+	t := transcript2(bind, hello.id, me.root, me.v2.sign_pub, hello.root, hello.signer, hello.signed_set, *shares);
+	sig, signed := crypto.blincs_sign(me.v2.sign_priv, me.v2.sign_pub, t, me.v2.cache);
+	if !signed { crypto.zero(*secrets); return s, false; }
+	sk := suite2.session_key(*secrets, t);
+	defer crypto.zero(*sk);
+
+	out.limit = MAX_HANDSHAKE;
+	out.count = 0;
+	put(out, .[VERSION2, xx Kind.Init]);
+	put(out, hello.id); put_u32(out, xx me.v2.cert.count); put(out, me.v2.cert);
+	put(out, shares.x25519); put(out, shares.mlkem); put(out, shares.hqc);
+	put(out, sig);
+	s.id = session_id(bytes(out));
+	set_ad(*s, me.root, signer_id(me.v2.sign_pub), hello.root, signer_id(hello.signer), bind);
+
+	// Double Ratchet section 3.3, RatchetInitAlice, as in version 4: Bob's first ratchet key is his set's X25519 key.
+	r := *s.ratchet;
+	rk: [32]u8;
+	memcpy(rk.data, sk.data, 32);
+	r.dhs_priv, r.dhs_pub = crypto.x25519_generate();
+	r.dhr, r.has_dhr = hello.set.x25519, true;
+	dh, dok := crypto.x25519(r.dhs_priv, r.dhr);
+	if !dok return s, false;
+	r.rk, r.cks = kdf_rk(rk, dh);
+	r.has_cks = true;
+	crypto.zero(*rk);
+	if !encrypt(*s, first, out) return s, false;
+	return s, true;
+}
+
+// parse_init2 reads an Init from the network: its lengths and its certificate. The signature is checked by
+// receive_init2, which has the transcript.
+parse_init2 :: (p: []u8) -> Init2, bool {
+	i: Init2;
+	if p.count < INIT2_HEAD || p[0] != VERSION2 || p[1] != xx Kind.Init return .{}, false;
+	cert_len: int = xx get_u32(p, 34);
+	if cert_len > suite2.MAX_CERT_BYTES return .{}, false;
+	prefix := INIT2_HEAD + cert_len + suite2.SHARES_BYTES + crypto.BLINCS_SIGNATURE_BYTES;
+	if p.count < prefix + HEADER_BYTES + TAG_BYTES + 1 || p.count > MAX_HANDSHAKE return .{}, false;
+	memcpy(i.hello_id.data, p.data + 2, 32);
+	info, ok := suite2.cert_verify(array_view(p, INIT2_HEAD, cert_len));
+	if !ok return .{}, false;
+	i.root, i.signer = info.root, info.signing_pub;
+	at := INIT2_HEAD + cert_len;
+	memcpy(i.shares.x25519.data, p.data + at, 32);
+	at += 32;
+	memcpy(i.shares.mlkem.data, p.data + at, crypto.MLKEM1024_CIPHERTEXT_BYTES);
+	at += crypto.MLKEM1024_CIPHERTEXT_BYTES;
+	memcpy(i.shares.hqc.data, p.data + at, crypto.HQC256_CIPHERTEXT_BYTES);
+	at += crypto.HQC256_CIPHERTEXT_BYTES;
+	i.signature = array_view(p, at, crypto.BLINCS_SIGNATURE_BYTES);
+	at += crypto.BLINCS_SIGNATURE_BYTES;
+	assert(at == prefix);
+	i.session = session_id(array_view(p, 0, prefix));
+	i.message = array_view(p, prefix, p.count - prefix);
+	return i, true;
+}
+
+// receive_init2 is Bob's side: the private halves of the set the Init answers and that set's Hello, as parsed from
+// the packet he sent. It checks Alice's signature first, then derives the key, so a forged Init costs a verify
+// and never a decapsulation. The caller then decrypts i.message with the returned session and deletes the
+// set's private halves.
+receive_init2 :: (me: Identity, pre: *suite2.Prekey_Private, hello: *Hello2, i: *Init2, bind: [32]u8) -> Session, bool {
+	s: Session;
+	if same(i.root, me.root) || !same(hello.root, me.root) || !same(i.hello_id, hello.id) return s, false;
+	t := transcript2(bind, hello.id, i.root, i.signer, me.root, hello.signer, hello.signed_set, *i.shares);
+	if !crypto.blincs_verify(i.signer, t, i.signature) return s, false;
+	secrets, ok := suite2.exchange_finish(pre, *i.shares);
+	if !ok return s, false;
+	sk := suite2.session_key(*secrets, t);
+	defer crypto.zero(*sk);
+	s.id = i.session;
+	set_ad(*s, i.root, signer_id(i.signer), me.root, signer_id(hello.signer), bind);
+	r := *s.ratchet;
+	r.dhs_priv = pre.x25519;
+	r.dhs_pub = crypto.x25519_public(pre.x25519);
+	memcpy(r.rk.data, sk.data, 32);
+	return s, true;
+}
+
+// A group chain's public key is bound to its sender's identity once, by a BLINCS signature of the chain (16.5): the
+// conversation and sender (bind, as group_seal's AD), the chain's ID and its Ed25519 public key. Messages inside the
+// chain are still signed with the chain's Ed25519 key, which a quantum computer would break: it stops a member
+// forging another's messages today, and the BLINCS signature is what survives. FEDERATED.md 16.5 records why.
+chain_message :: (bind: [32]u8, k: *Sender_Key) -> []u8 {
+	m := NewArray(SENDER_CHAIN_CONTEXT.count + 32 + 16 + 32, u8, false,, temp);
+	memcpy(m.data, SENDER_CHAIN_CONTEXT.data, SENDER_CHAIN_CONTEXT.count);
+	at := SENDER_CHAIN_CONTEXT.count;
+	memcpy(m.data + at, bind.data, 32);
+	memcpy(m.data + at + 32, k.id.data, 16);
+	memcpy(m.data + at + 48, k.sign_pub.data, 32);
+	return m;
+}
+
+chain_sign :: (me: Identity, bind: [32]u8, k: *Sender_Key) -> [crypto.BLINCS_SIGNATURE_BYTES]u8, bool {
+	if !me.v2.present { sig: [crypto.BLINCS_SIGNATURE_BYTES]u8; return sig, false; }
+	sig, ok := crypto.blincs_sign(me.v2.sign_priv, me.v2.sign_pub, chain_message(bind, k), me.v2.cache);
+	return sig, ok;
+}
+
+chain_verify :: (signer: []u8, bind: [32]u8, k: *Sender_Key, sig: []u8) -> bool {
+	return crypto.blincs_verify(signer, chain_message(bind, k), sig);
+}
+
 #scope_file
 
-PQXDH_INFO :: "fastcord_PQXDH_X25519_SHA-256_ML-KEM-768";
+PQXDH_INFO ::"fastcord_PQXDH_X25519_SHA-256_ML-KEM-768";
 RK_INFO :: "fastcord_DoubleRatchet_RootKey";
 MK_INFO :: "fastcord_DoubleRatchet_MessageKey";
 

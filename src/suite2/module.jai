@@ -1,7 +1,12 @@
 /// Suite v2's key exchange pieces (FEDERATED.md 16.3): signed prekey sets and the three-way key combiner.
 /// No packets, sessions or identities: whoever wires suite v2 in supplies the transcript and the signer key.
 #import "Basic";
+#import "File";
+#import "File_Utilities";
+#import "String";
 crypto :: #import "crypto";
+keys :: #import "keys";
+#load "identity.jai";
 
 SUITE_BYTE :: 2;
 SET_CONTEXT :: "fc e2e v2 prekey set";
