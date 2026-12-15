@@ -41,6 +41,8 @@ authority :: #import "authority";
 crypto :: #import "crypto";
 dc :: #import "discord";
 dht :: #import "dht";
+witness :: #import "witness";
+relay :: #import "relay";
 DAVE :: #import "voice_dave";
 e2e :: #import "e2e";
 sqlite :: #import "sqlite";
@@ -124,6 +126,7 @@ TARGETS :: Target.[
 	.{"verify_device_cert", run_verify_device_cert, "\x01", "", .Bytes},
 	.{"read_log_file", run_read_log, "\x01", "", .Bytes},
 	.{"dht", run_dht, "\x03\x01\0\0\0", "", .Bytes},
+	.{"witness", run_witness, "u\0\0\0\0", "", .Bytes},
 	.{"page", run_page, "<html><head><title>a &amp; b</title><meta property=\"og:title\" content='x'><meta name=description content=\"d\"></head>", "", .Bytes},
 ];
 
@@ -593,6 +596,22 @@ run_dht :: (data: []u8) {
 		r, rok := dht.parse(resp);
 		oracle(rok && r.type == cast(dht.Type) (cast(u8) m.type | 0x80), "dht: the handler's answer doesn't parse as its request's response");
 	}
+}
+
+// witness_resolver is a resolver that watches one fixed identity, so notices for it reach the follower.
+witness_resolver: relay.Resolver;
+
+run_witness :: (data: []u8) {
+	if !witness_resolver.watches.count { z: [32]u8; relay.watch(*witness_resolver, z); }
+	ev, ok := witness.decode_evidence(data);
+	if took("evidence", ok) {
+		again := witness.encode_evidence(ev);
+		oracle(again.count == data.count && memcmp(again.data, data.data, data.count) == 0, "witness: decoded evidence doesn't encode back to its bytes");
+	}
+	w: witness.Witness;
+	took("gossip", witness.gossip_apply(*w, data) != .Invalid);
+	r := relay.resolver_notice(*witness_resolver, data, 1000);
+	took("notice", r != .Invalid);
 }
 
 run_read_log :: (data: []u8) {
