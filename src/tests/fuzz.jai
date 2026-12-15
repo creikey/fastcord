@@ -118,6 +118,10 @@ TARGETS :: Target.[
 	.{"blincs", run_blincs, "\x01", "", .Bytes},
 	.{"prekey_set", run_prekey_set, "\x01", "", .Bytes},
 	.{"suite2_packets", run_suite2_packets, "\x01", "", .Bytes},
+	.{"import_keypair", run_import_keypair, "\x01", "", .Bytes},
+	.{"import_recovery", run_import_recovery, "\x01", "", .Bytes},
+	.{"verify_device_cert", run_verify_device_cert, "\x01", "", .Bytes},
+	.{"read_log_file", run_read_log, "\x01", "", .Bytes},
 	.{"page", run_page, "<html><head><title>a &amp; b</title><meta property=\"og:title\" content='x'><meta name=description content=\"d\"></head>", "", .Bytes},
 ];
 
@@ -408,6 +412,162 @@ run_suite2_packets :: (data: []u8) {
 			_, rok := e2e.receive_init2(me, *s.priv, *hello, *init, s.bind);
 			if took("init receive", rok) oracle(same_bytes, "suite2_packets: a changed Init was received");
 		}
+	}
+}
+
+// Keys and authority files that arrive from outside: key exports, recovery exports, device certificates and the
+// authority log file. One identity and its files are made once (a few seconds of SLH-DSA), before the hang timer.
+// Exports use scrypt at log2 N = 4: the mutated headers are clamped so a changed cost can't make an input slow,
+// and a real file's cost field is only ever bounded by scrypt's own 1 GiB refusal.
+Identity_Base :: struct {
+	ready: bool;
+	k: keys.Keypair;
+	recovery, cert: []u8;
+	log_body: []u8;
+	cert_at: s64;
+}
+identity_base: Identity_Base;
+
+identity_setup :: () {
+	s := *identity_base;
+	if s.ready return;
+	s.k = keys.generate("Fuzz");
+	s.recovery = keys.export_recovery(s.k, "pw", 4);
+	s.cert_at = 1000000;
+	s.cert = authority.issue_device_cert(s.k, .ED25519, array_view(s.k.exchange_pub, 0, 32), authority.CAP_ALLOWED, s.cert_at);
+	oracle(s.cert.count > 0, "identity: no certificate");
+	log, ok := authority.create(s.k, 9000000000);
+	oracle(ok, "identity: no log");
+	authority.add(*log, authority.address_entry(4, "203.0.113.7:4433"));
+	oracle(authority.sign(*log, s.k.signing, .Signing, 9000000000), "identity: no second checkpoint");
+	s.log_body = array_copy(authority.update(*log, 0));
+	s.ready = true;
+}
+
+// A copy of an export with its scrypt cost clamped, so a mutated header can't ask for a gigabyte.
+clamp_export :: (b: []u8) -> []u8 {
+	if b.count > keys.EXPORT_HEAD {
+		if b[41] > 6 b[41] = 4;
+		if b[42] > 8 b[42] = 8;
+		if b[43] > 2 b[43] = 1;
+	}
+	return b;
+}
+
+run_import_keypair :: (data: []u8) {
+	identity_setup();
+	s := *identity_base;
+	if !data.count return;
+	rest := array_view(data, 1, data.count - 1);
+	mode := data[0] % 3;
+	if mode == 0 {
+		k, extra, err := keys.import_keypair(clamp_export(array_copy(rest,, temp)), "pw");
+		if took("raw", !err) { keys.free_keypair(*k); array_free(extra); }
+	} else if mode == 1 {
+		// The extra bytes round trip, and a wrong passphrase gets nothing.
+		file := keys.export_keypair(s.k, rest, "pw", 4);
+		k, extra, err := keys.import_keypair(file, "pw");
+		if took("round trip", !err) {
+			oracle(memcmp(k.root.data, s.k.root.data, 32) == 0 && extra.count == rest.count && memcmp(extra.data, rest.data, rest.count) == 0, "import_keypair: the export came back changed");
+			keys.free_keypair(*k);
+			array_free(extra);
+		} else oracle(false, "import_keypair: our own export didn't open: %", err);
+		_, _, err = keys.import_keypair(file, "pw2");
+		oracle(err != "", "import_keypair: a wrong passphrase opened the file");
+		array_free(file);
+	} else {
+		file := keys.export_keypair(s.k, .[], "pw", 4);
+		changed := overlay(file, rest);
+		same_bytes := memcmp(changed.data, file.data, file.count) == 0;
+		clamp_export(changed);
+		same_bytes &&= memcmp(changed.data, file.data, file.count) == 0;
+		k, extra, err := keys.import_keypair(changed, "pw");
+		if took("changed", !err) { oracle(same_bytes, "import_keypair: a changed export opened"); keys.free_keypair(*k); array_free(extra); }
+		array_free(file);
+	}
+}
+
+run_import_recovery :: (data: []u8) {
+	identity_setup();
+	s := *identity_base;
+	if !data.count return;
+	rest := array_view(data, 1, data.count - 1);
+	mode := data[0] % 3;
+	probe := s.k;
+	crypto.zero(*probe.recovery);
+	probe.has_recovery = false;
+	other := probe;
+	other.recovery_pub[0] ^= 1;
+	if mode == 0 {
+		err := keys.import_recovery(*probe, clamp_export(array_copy(rest,, temp)), "pw");
+		took("raw", !err);
+	} else if mode == 1 {
+		// Another identity's key refuses the file, however the passphrase goes.
+		err := keys.import_recovery(*other, s.recovery, "pw");
+		oracle(err != "", "import_recovery: a file opened for an identity it isn't from");
+		err = keys.import_recovery(*probe, s.recovery, "wrong");
+		oracle(err != "" && !probe.has_recovery, "import_recovery: a wrong passphrase opened the file");
+		err = keys.import_recovery(*probe, s.recovery, "pw");
+		took("real", !err);
+		oracle(!err && probe.has_recovery && memcmp(probe.recovery.data, s.k.recovery.data, 64) == 0, "import_recovery: the real file didn't give the key back");
+	} else {
+		changed := overlay(s.recovery, rest);
+		same_bytes := memcmp(changed.data, s.recovery.data, changed.count) == 0;
+		clamp_export(changed);
+		same_bytes &&= memcmp(changed.data, s.recovery.data, changed.count) == 0;
+		err := keys.import_recovery(*probe, changed, "pw");
+		if took("changed", !err) oracle(same_bytes, "import_recovery: a changed export opened");
+	}
+}
+
+run_verify_device_cert :: (data: []u8) {
+	identity_setup();
+	s := *identity_base;
+	if !data.count return;
+	rest := array_view(data, 1, data.count - 1);
+	b := ifx data[0] % 2 == 0 then rest else overlay(s.cert, rest);
+	same_bytes := b.count == s.cert.count && memcmp(b.data, s.cert.data, b.count) == 0;
+	_, _, _, pr := authority.parse_device_cert(b);
+	took("parse", pr == .Ok);
+	now := s.cert_at + cast(s64) data[0] * 3600 * 1000;
+	c, r := authority.verify_device_cert(b, s.k.root, s.k.signing_pub, now);
+	if took("verify", r == .Ok) {
+		oracle(same_bytes, "verify_device_cert: a changed certificate verified");
+		oracle(c.capabilities & ~cast(u32) authority.CAP_ALLOWED == 0 && c.expiry - c.issued <= authority.DEVICE_MAX_LIFETIME && c.expiry > now, "verify_device_cert: a verified certificate breaks its own rules");
+	}
+}
+
+// The authority log file. Mode 0: raw bytes as the file. Mode 1: the bytes framed as a valid file (magic and
+// hash), so the update parser and checker see them. Mode 2: the real log with bytes changed and the hash fixed.
+run_read_log :: (data: []u8) {
+	identity_setup();
+	s := *identity_base;
+	if !data.count return;
+	rest := array_view(data, 1, data.count - 1);
+	mode := data[0] % 3;
+	body: []u8;
+	if mode == 1 body = rest;
+	else if mode == 2 body = overlay(s.log_body, rest);
+	file: []u8;
+	if mode == 0 file = rest;
+	else {
+		file = NewArray(8 + body.count + 32, u8,, temp);
+		memcpy(file.data, authority.LOG_MAGIC.data, 8);
+		memcpy(file.data + 8, body.data, body.count);
+		h := crypto.blake3(array_view(file, 0, 8 + body.count));
+		memcpy(file.data + 8 + body.count, h.data, 32);
+	}
+	dir := "build/fuzz_inputs/authority_log";
+	make_directory_if_it_does_not_exist(dir, recursive = true);
+	name := tprint("%/%.log", dir, keys.root_hex(s.k.root));
+	file_delete(tprint("%/copy/%.log", dir, keys.root_hex(s.k.root)));
+	oracle(write_entire_file(name, file), "authority_log: can't write the scratch file");
+	log, st := authority.read_log(dir, s.k.root);
+	if took("read", st == .Ok) {
+		again := authority.update(*log, 0);
+		if mode != 0 oracle(again.count == body.count && memcmp(again.data, body.data, body.count) == 0, "authority_log: a loaded log doesn't encode back to its bytes");
+		if mode == 2 oracle(body.count == s.log_body.count && memcmp(body.data, s.log_body.data, body.count) == 0, "authority_log: a changed log loaded");
+		authority.free_log(*log);
 	}
 }
 
@@ -2256,6 +2416,7 @@ run_one :: (target: Target, input: []u8) {
 	fence := !MEM_DEBUG && hash_of(input) % FENCE_ONE_IN == 0 && target.name != "serve" && target.name != "ui";
 	hang_limit_s = ifx fence || target.name == "ui" then HANG_FENCE_S else HANG_S;
 	if target.name == "suite2_packets" suite2_packets_setup();
+	else if target.name == "import_keypair" || target.name == "import_recovery" || target.name == "verify_device_cert" || target.name == "read_log_file" identity_setup();
 	memset(cov_map, 0, cov_blocks);
 	atomic_swap(*input_started, now_ms());
 	{
