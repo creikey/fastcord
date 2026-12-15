@@ -57,6 +57,7 @@ Transport :: struct {
 	race_mu: locks.Mutex;
 	h3: H3_Hook; // optional override of the built-in h3 path
 	override: Round_Tripper;
+	hosted: bool; // A self-hosted server's client: its own token goes to its pinned server (hosted_round_trip).
 	jar: *Cookie_Jar;
 	allocator: Allocator;
 	closed: bool;
@@ -168,6 +169,13 @@ transport_round_trip :: (t: *Transport, host: string, req_in: http.Request) -> h
 	}
 	defer if t.observer t.observer(t.observer_data, host, req, *resp, err, start_ms);
 
+	// A Discord token goes to Discord's API host and nowhere else, whatever the caller built.
+	if !t.hosted && host != API_HOST {
+		kept: [..]http.Header;
+		kept.allocator = temp;
+		for req.headers if !equal_nocase(it.name, "authorization") array_add(*kept, it);
+		if kept.count != req.headers.count req.headers = kept;
+	}
 	if t.override.round_trip {
 		resp, err = t.override.round_trip(t.override.data, host, req);
 	} else {

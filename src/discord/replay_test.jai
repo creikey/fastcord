@@ -3466,6 +3466,33 @@ hosted_token_check :: (t: *T) {
 	array_free(rec.auth);
 }
 
+// A Discord client sends its token to the API host only; a request to any other host loses it.
+token_isolation :: (t: *T) {
+	Rec :: struct { mu: locks.Mutex; seen: [..]string; }
+	rec: Rec;
+	rt :: (data: *void, host: string, req: http.Request) -> http.Response, http.Error {
+		r := cast(*Rec) data;
+		auth := "-";
+		for req.headers if equal_nocase(it.name, "authorization") auth = it.value;
+		locks.lock(*r.mu);
+		array_add(*r.seen, copy_string(tprint("%=%", host, auth)));
+		locks.unlock(*r.mu);
+		resp := http.make_response(.Http1_1,, context.default_allocator);
+		resp.status = 200;
+		return resp, .None;
+	}
+	c := client_create(.{token = "tok", state_dir = "build/test_token_isolation_state", disable_gateway = true, disable_startup = true, disable_analytics = true, disable_remote_auth = true, round_tripper = .{*rec, rt}});
+	for host: string.[API_HOST, "cdn.discordapp.com", "evil.example"] {
+		req := http.Request.{method = "GET", path = "/x", headers = .[.{"authorization", "tok"}]};
+		resp, _ := transport_round_trip(*c.transport, host, req);
+		http.response_destroy(*resp);
+	}
+	client_destroy(c);
+	expect_value(t, join(..rec.seen, ","), "discord.com=tok,cdn.discordapp.com=-,evil.example=-");
+	for rec.seen free(it);
+	array_free(rec.seen);
+}
+
 // Log In with email and password on the login page after that logout:
 // POST /auth/login, then the gateway (IDENTIFY without fast connect), READY
 // and the login burst (auth.odin LOGIN_BURST).

@@ -247,6 +247,7 @@ client_create :: (cfg: Config, allocator := context.allocator) -> *Client {
 	c.transport.use_h3 = !cfg.disable_h3 && proxy_config().kind == .None; // a proxy tunnel carries only TCP
 	if cfg.hosted.host {
 		c.transport.override = .{c, hosted_round_trip};
+		c.transport.hosted = true;
 		c.transport.use_h3 = false;
 		c.cfg.disable_startup, c.cfg.disable_analytics, c.cfg.disable_remote_auth = true, true, true;
 		c.hosted_idle.allocator = c.allocator;

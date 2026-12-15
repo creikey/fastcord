@@ -51,7 +51,8 @@ hosted_round_trip :: (data: *void, host: string, req_in: http.Request) -> http.R
 	c := cast(*Client) data;
 	h: [..]http.Header;
 	h.allocator = temp;
-	for req_in.headers if equal_nocase(it.name, "authorization") || equal_nocase(it.name, "content-type") array_add(*h, it);
+	own := client_token(c);
+	for req_in.headers if (equal_nocase(it.name, "authorization") && it.value == own) || equal_nocase(it.name, "content-type") array_add(*h, it);
 	if req_in.method != "GET" && req_in.method != "HEAD" array_add(*h, .{"content-length", tprint("%", req_in.body.count)});
 	req := req_in;
 	req.headers = h;
