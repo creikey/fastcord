@@ -65,6 +65,12 @@ keys_page :: () {
 				status := tprint("%, %", ifx k.has_recovery then L("recovery key on this computer") else L("recovery key not on this computer"), ifx k.rotated then L("rotated") else L("never rotated"));
 				if i < idk.logs.count && idk.logs[i].view.checkpoint.sequence status = tprint("%, %", status, tprint(L("log at checkpoint %"), idk.logs[i].view.checkpoint.sequence));
 				set_para("status", status, .Normal, 12, 16, T("--text-muted"));
+				if i < idk.v2.count {
+					s2 := idk.v2[i];
+					if s2.status == .Working set_para("suite2", L("New keys (suite 2): making them, about half a minute. Nothing is lost; messages you could read stay readable."), .Normal, 12, 16, T("--text-muted"));
+					else if s2.status == .Ready set_para("suite2", L("New keys (suite 2): in use. Older messages stay readable."), .Normal, 12, 16, T("--text-muted"));
+					else if s2.status == .Failed set_para("suite2", tprint(L("New keys (suite 2) couldn't be made: %"), s2.message), .Normal, 12, 16, bad);
+				}
 			}
 			spacer(.X, 12);
 		}
@@ -118,7 +124,16 @@ keys_page :: () {
 
 	set_para("rotatehelp", L("Rotate replaces one key, signed by the recovery key. Everyday keys can't rotate themselves."), .Normal, 14, 18, T("--text-muted"));
 	spacer(.Y, 8);
-	can_rotate := !busy && idk.list[kp.sel].has_recovery;
+	s2 := idk.v2[kp.sel];
+	can_rotate := !busy && idk.list[kp.sel].has_recovery && s2.status != .Ready && s2.status != .Working; // Once moved to suite 2, rotating the old keys is over.
+	if s2.status == .Ready {
+		set_para("rotatemoved", L("This keypair has new keys (suite 2). Rotating the old ones is over; new messages use the new keys, and what you have is kept."), .Normal, 14, 18, T("--text-muted"));
+		spacer(.Y, 8);
+	}
+	if s2.status == .Failed {
+		if set_button(L("Try the New Keys Again##keysuite2"), .Primary, !busy) { s2.status = .None; }
+		spacer(.Y, 8);
+	}
 	if set_button(L("Rotate the Signing Key##rotsign"), .Secondary, can_rotate) key_job_start(.Rotate, kp.sel, leaf = .Signing);
 	spacer(.Y, 8);
 	if set_button(L("Rotate the Exchange Key##rotexch"), .Secondary, can_rotate) key_job_start(.Rotate, kp.sel, leaf = .Exchange);

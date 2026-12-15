@@ -25,6 +25,7 @@ http :: #import "http";
 imagefmt :: #import "imagefmt";
 keys :: #import "keys";
 auth :: #import "authority";
+suite2 :: #import "suite2";
 serve :: #import "serve";
 stt :: #import "stt";
 vault :: #import "vault";

@@ -1165,6 +1165,8 @@ The stable identity is still a root: the BLAKE3 Merkle commitment to a genesis m
 - An existing suite v1 identity (SLH-DSA-SHA2-128s signing and recovery keys and an X25519 exchange key, shipped since v0.6) keeps its root. Its SLH-DSA recovery key signs one Rotate record that moves signing and recovery to new BLINCS-128 keys, and each new key also signs it, proving possession. Peers show "keys rotated", not the root-changed warning. If the recovery key was exported off the device, the move waits until the user brings it back.
 - After the move nothing new is signed with SLH-DSA, and the v1 X25519 key only opens sessions that already exist. No old key is deleted: they still verify what they signed (AGENTS.md).
 
+**Rotation destroys nothing.** After any rotation (Settings > Keys, a suite 1 identity moving to suite 2, a new device key), everything the user could read before stays readable: stored plaintexts, sessions with their ratchet state and skipped keys, old exchange keys and the prekey privates a session still names are kept, never deleted or overwritten. Replaced key files are archived (`keys.archive`, `trash/`) and nothing purges them. A log only grows. To keep talking, the rotated identity starts a new handshake with each peer; the old session is read, not written to, and a conversation that waits for the peer's answer is shown as waiting. No screen offers a choice that destroys messages.
+
 ### 16.3 Session establishment
 
 This replaces PQXDH. A **prekey set** is one ephemeral share of each kind: an X25519 public key, an ML-KEM-1024 encapsulation key and an HQC-256 public key. Its owner's BLINCS key (the identity's, or a certified device's) signs it over the suite identifier, the owner's root, the set's ID and its expiry.

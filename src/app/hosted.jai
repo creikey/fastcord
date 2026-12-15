@@ -389,18 +389,21 @@ hosted_login :: (h: *Hosted_Server) {
 	while !atomic_load(*idk.done) sleep_milliseconds(50);
 	i := identity_for(h.key_root);
 	if i >= 0 {
+		// The move to suite 2 changes who the log names to log in: wait for it, a few seconds when the keys were made.
+		while identity_on_disk && (idk.v2[i].status == .None || idk.v2[i].status == .Working) sleep_milliseconds(100);
 		k := idk.list[i];
+		k2 := identity_k2(i);
 		update: []u8;
-		if k.rotated {
+		if k.rotated || k2 {
 			// Read from disk: a key job may be replacing idk.logs on the UI thread.
 			log, st := auth.read_log(app_data_dir("keys"), k.root);
 			if st == .Ok update = auth.update(*log, 0);
 			auth.free_log(*log);
 		}
-		if k.rotated && !update.count {
+		if (k.rotated || k2) && !update.count {
 			h.error = copy_string(L("This identity's authority log can't be read. See Settings > Keys."));
 		} else {
-			token, status, message := serve.member_login(h.inv, k, h.name, update);
+			token, status, message := serve.member_login(h.inv, k, h.name, update, k2);
 			h.token, h.status, h.error = token, status, copy_string(message);
 		}
 	} else if idk.problems.count {

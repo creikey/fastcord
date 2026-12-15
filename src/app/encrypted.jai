@@ -47,6 +47,7 @@ Encrypted_Channel :: struct {
 	key_changed: bool;
 	key_rotated: bool; // The peer rotated its keys under the same root: still verified, until dismissed.
 	hello_asked: bool; // A hosted DM sent its Hello by itself.
+	waiting: bool; // Our keys moved to suite 2 since this conversation's session: it waits for the peer to answer a new Hello.
 	peers: [..]dc.Snowflake; // Who we have a session with: in a group, who gets our sender key.
 	asked: [..]dc.Snowflake; // A hosted group: whose bundles were asked for (this run).
 }
@@ -145,6 +146,9 @@ encrypted_frame :: () {
 				ch.has_peer, ch.peer_root, ch.verified, ch.key_changed, ch.key_rotated = r.has_peer, r.peer_root, r.verified, r.key_changed, r.key_rotated;
 				ch.peers.count = 0;
 				for r.peers array_add(*ch.peers, dc.parse_snowflake(it));
+				// Rotated: the old session still reads, and a new Hello is posted once, so the peer's answer brings suite 2.
+				ch.waiting = r.has_session && identity_ready() && e2e.needs_handshake(my_identity(), r.suite);
+				if ch.waiting && !ch.hello_asked send_hello(dc.parse_snowflake(r.conv.id));
 			case .Receive;
 				id := dc.parse_snowflake(r.delivery);
 				sh := find_or_add(*ee.shown, id);
@@ -682,6 +686,10 @@ encrypted_post :: (dm: *dc.Channel, text: string, silent: bool, reply: dc.Snowfl
 		else toast_show(tprint(ifx on_hosted() then L("Setting up encryption: % needs to open fastcord once.") else L("% hasn't accepted encryption yet."), dm_name(dm)), false);
 		return false;
 	}
+	if ch.waiting {
+		toast_show(tprint(L("You rotated your keys: waiting for % to answer a new handshake before you can send."), dm_name(dm)), false);
+		return false;
+	}
 	most := e2e.max_text(e2e.MAX_PACKET);
 	if text.count > most { toast_show(tprint(L("Encrypted messages are limited to % bytes for now."), most), false); return false; }
 	if !identity_ready() return false;
@@ -912,7 +920,10 @@ conversation :: (channel_id: dc.Snowflake, peer: dc.Snowflake = 0, limit := e2e.
 
 identity_ready ::() -> bool { return atomic_load(*idk.done) != 0 && idk.list.count > 0; }
 
-my_identity :: () -> e2e.Identity { return e2e.identity_of(idk.list[max(identity_of_client(app.client), 0)]); }
+my_identity :: () -> e2e.Identity {
+	i := max(identity_of_client(app.client), 0);
+	return e2e.identity_of(idk.list[i], identity_k2(i));
+}
 
 e2e_submit :: (r: *e2e.Request) {
 	array_add(*ee.inflight, r);
