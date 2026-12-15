@@ -215,6 +215,8 @@ main :: () {
 		problems: [..]keys.Problem;
 		list := keys.load_ex(app_data_dir("keys"), *problems);
 		for list say("% %\n", keys.root_hex(it.root), it.name);
+		for problems say("can't open %: %\n", it.file, it.reason);
+		if !list.count fail(ifx problems.count then "no key can be opened (see above); fastcord never replaces keys it can't open" else "no key yet: start fastcord once and it makes one");
 		exit(0);
 	}
 	if opt.serve {
