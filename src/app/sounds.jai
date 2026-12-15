@@ -212,13 +212,14 @@ app_new_messages :: () -> []dc.New_Message {
 	return new_msgs;
 }
 
-// Discord's client (or the fixture's), then each logged-in self-hosted server's.
+// Discord's client (or the fixture's), then each logged-in self-hosted server's, then each live secondary account's.
 connections :: () -> []*dc.Client {
 	out: [..]*dc.Client;
 	out.allocator = temp;
 	main := ifx app.discord then app.discord else app.client;
 	if main array_add(*out, main);
 	for hosted if it.client && it.client != main array_add(*out, it.client);
+	for secondary_clients() if it != main array_add(*out, it);
 	return out;
 }
 

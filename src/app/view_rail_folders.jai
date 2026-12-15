@@ -194,6 +194,17 @@ rail_view :: () {
 			if moved(g1, c1) active = h.client;
 			app.client = ifx app.discord then app.discord else active;
 		}
+		// Each live secondary account's servers, after the others; home and DMs stay the active account's.
+		for a, ai: accounts if a.client && a.client.store.ready && a.client != app.discord {
+			app.client = a.client;
+			g1, c1 := app.view.guild, app.view.channel;
+			for gid: a.client.store.guild_order if client_of_guild(gid) == a.client { // Not one the active account is in too.
+				ui.id_scope(cast(u64)(ai)); defer ui.pop_seed();
+				rail_other_guild(gid, active == a.client);
+			}
+			if moved(g1, c1) active = a.client;
+			app.client = ifx app.discord then app.discord else active;
+		}
 		if rail_item("add", add_server_is_open(), "", "circle-plus", 0).clicked { add_server_open(); } // view_add_server.jai
 		if rail_item("discover", false, "", "compass", 0).clicked { discover_open(); }
 		spacer(.Y, USER_PANEL_H + 16);
@@ -346,6 +357,22 @@ rail_hosted_guild :: (gid: dc.Snowflake, active: bool, hi: int) {
 	}
 	if rs.hosted_active && rs.hosted_from == hi { pk_fade(slot, 0); }
 	array_add(*rs.hosted_targets, .{slot.rect, hi, -1});
+}
+
+// A live secondary account's guild: its icon and badge, under that account's client. No folders or dragging:
+// Discord's folders are the active account's own.
+rail_other_guild :: (gid: dc.Snowflake, active: bool) {
+	g := dc.guild_get(store(), gid);
+	if g == null { return; }
+	ui.id_scope(cast(u64)(gid)); defer ui.pop_seed();
+	sig := rail_item("other", active && app.view.guild == gid, guild_initials(g.name), "", gid);
+	slot := ui.top_parent().last;
+	mentions := guild_mentions(gid);
+	if mentions > 0 jump_mark(*rs.jump, slot, true);
+	if sig.box == null { return; }
+	{ ui.parent(slot); defer ui.pop_parent(); mention_badge(mentions, 0); }
+	if sig.clicked { select_guild(gid); }
+	if sig.right_clicked { guild_context_open(gid, app.ui.mouse); }
 }
 
 // A dragged hosted server follows the mouse; dropped above or below another, it moves there (kept in

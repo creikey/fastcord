@@ -289,6 +289,8 @@ system_page :: () {
 			tray_close_off = !tray_close_off;
 			platform.set_close_to_tray(!tray_close_off);
 		}
+		spacer(.Y, 24);
+		if set_toggle_row("acctlive", L("Keep Other Accounts Connected"), L("Your other saved accounts stay online beside the active one, with their servers on the rail. Off, only the active account connects, as in the official client."), accounts_live) accounts_live = !accounts_live;
 		set_page_end();
 	}
 }

@@ -247,9 +247,9 @@ history_step :: (forward: bool, trigger := "nav_button") {
 	if forward { from, to = to, from; }
 	while from.count > 0 {
 		place := pop(from);
-		// A place may be on another connection: home and DMs are Discord's, a hosted guild its server's.
+		// A place may be on another connection: home and DMs are Discord's, a hosted guild its server's, a secondary account's guild its own.
 		keep := app.client;
-		c := hosted_client_of(place[0]);
+		c := client_of_guild(place[0]);
 		if !c && app.discord c = app.discord;
 		if c app.client = c;
 		if (place[0] != 0 && dc.guild_get(store(), place[0]) == null) || (place[1] != 0 && dc.channel_get(store(), place[1]) == null) {

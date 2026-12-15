@@ -67,6 +67,7 @@ Persisted :: struct {
 	ui_density: int; // Appearance > UI Density: 0 Default, 1 Compact, 2 Spacious (views.jai)
 	start_minimized: bool; // System > Start Minimized (Windows)
 	tray_close_off: bool; // System > Minimize to Tray, off
+	accounts_live: bool; // System > Keep Other Accounts Connected (accounts.jai), off
 	install_declined: bool; // Not Now on the Windows install bar (update.jai)
 	update_hidden_until_ms: s64; // the Update pill's Hide for 3 Days (update.jai)
 	zoom: int = 100; // Accessibility > Zoom level, percent (ZOOM_SCALES)
@@ -331,6 +332,7 @@ apply_persisted :: (p: *Persisted) {
 	ui_density = clamp(p.ui_density, 0, 2);
 	start_minimized, tray_close_off = p.start_minimized, p.tray_close_off;
 	platform.set_close_to_tray(!tray_close_off);
+	accounts_live = p.accounts_live;
 	install_declined = p.install_declined;
 	update_hidden_until_ms = p.update_hidden_until_ms;
 	zoom_set(p.zoom);
@@ -385,6 +387,7 @@ snapshot :: () -> string {
 	p.avatars_hidden = chat_avatars_hidden;
 	p.ui_density = ui_density;
 	p.start_minimized, p.tray_close_off = start_minimized, tray_close_off;
+	p.accounts_live = accounts_live;
 	p.install_declined = install_declined;
 	p.update_hidden_until_ms = update_hidden_until_ms;
 	p.zoom = zoom_pct;

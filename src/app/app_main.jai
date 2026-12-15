@@ -400,6 +400,7 @@ app_exit :: () {
 	voice_shutdown();
 	client_release(app.discord);
 	for hosted if it.client client_release(it.client, logout = true);
+	accounts_release_live();
 	app.client, app.discord = null, null;
 	if transcript.active transcript_end(); // Its end record is queued before stop, which runs what's queued.
 	if e2e_db e2e.stop(e2e_db);
@@ -884,6 +885,9 @@ script_command :: (path: string, f: []string, t: *float64, depth := 0) {
 		array_add(*accounts, .{token = copy_string("fake0"), id = store().me, username = copy_string(ifx me then me.username)});
 		accts.active = 0;
 		for f if it_index > 0 array_add(*accounts, .{token = copy_string(tprint("fake%", it_index)), id = cast(dc.Snowflake) (1546819257420087000 + it_index), username = copy_string(it)});
+	case "discord_account";
+		// discord_account <name> <fixture.jsonl>: a saved account that is live beside the fixture's own (accounts_live), holding that fixture
+		if f.count < 3 || !accounts_test_secondary(f[1], f[2]) script_fail(path, "discord_account: needs a name and a fixture that loads");
 	case "login_state";
 		// the login page in a given state, without a server (view_login.jai login_test_state)
 		if !login_test_state(f[1]) script_fail(path, "login_state: unknown state \"%\"", f[1]);

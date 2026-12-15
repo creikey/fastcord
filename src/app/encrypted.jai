@@ -118,7 +118,7 @@ encrypted_frame :: () {
 		ee.told_set_aside = true;
 		toast_show(L("This device's encryption keys couldn't be unlocked, so earlier encrypted DMs can't be opened here."), false);
 	}
-	for c: connections() if c.store.ready && !array_find(ee.outbox_asked, c) {
+	for c: connections() if c.store.ready && !is_secondary(c) && !array_find(ee.outbox_asked, c) { // Encrypted DMs ride the active Discord account only.
 		array_add(*ee.outbox_asked, c);
 		e2e_submit(e2e.request(.Outbox, .{carrier = carrier_name(c)}));
 	}

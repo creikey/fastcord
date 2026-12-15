@@ -14,9 +14,13 @@ Saved_Account :: struct {
 	username: string;
 	global_name: string;
 	avatar: string;
+	client: *dc.Client; // Live beside the active account's while accounts_live is on; never saved.
+	failed: bool; // Discord refused its token while it was live: shown with a red mark, a click opens its login.
 }
 
 accounts: [..]Saved_Account; // heap
+accounts_live: bool; // Settings > Keep Other Accounts Connected (persisted). Off, as in the official client, only the active account is online.
+live_start_at: float64; // The next secondary may connect no sooner than this (platform.time_now).
 
 accts: struct {
 	active := -1; // the account the Discord client runs as
@@ -88,6 +92,8 @@ accounts_drop :: (i: int) {
 }
 
 account_free :: (a: *Saved_Account) {
+	client_release(a.client);
+	a.client = null;
 	crypto.zero(cast([]u8) a.token);
 	for (*string).[*a.token, *a.username, *a.global_name, *a.avatar] free(it.*);
 }
@@ -105,9 +111,95 @@ account_tokens :: () -> []string {
 	return out;
 }
 
+// Whether c is a saved account's live client (not the active account's, not a hosted server's).
+is_secondary :: (c: *dc.Client) -> bool {
+	for accounts if it.client == c return true;
+	return false;
+}
+
+// The live clients of the saved accounts that aren't the active one, in the order saved.
+secondary_clients :: () -> []*dc.Client {
+	out: [..]*dc.Client;
+	out.allocator = temp;
+	for accounts if it.client array_add(*out, it.client);
+	return out;
+}
+
+// accounts_live_frame: with accounts_live on and the active account's READY in, every other saved account
+// connects (one every 3 s, so the burst isn't one account's every launch), and with it off they all go.
+// A secondary loads <state> and never writes it, sends no telemetry or startup burst, and is polled
+// here when it isn't the selected connection. Its token being refused marks it failed (a red mark) and
+// stops that client; picking the account then opens its login page.
+accounts_live_frame :: () {
+	now := platform.time_now();
+	primary_ready := app.discord != null && app.discord.store.ready && !accts.adding;
+	for * a: accounts {
+		if !a.client {
+			if !accounts_live || !primary_ready || it_index == accts.active || a.failed || !a.token continue;
+			if now < live_start_at { request_wake(live_start_at); continue; }
+			live_start_at = now + 3;
+			a.client = dc.client_create(.{token = copy_string(a.token), state_dir = app_state_dir(context.allocator), state_read_only = true, platform = dc.host_platform(),
+				disable_startup = true, disable_analytics = true, disable_remote_auth = true, wakeup = (_: *void) { platform.request_frame(); }});
+			dc.client_start(a.client);
+			continue;
+		}
+		c := a.client;
+		drop := !accounts_live || it_index == accts.active;
+		if c.store.connection == .Auth_Failed {
+			a.failed = true;
+			drop = true;
+		}
+		if c.store.ready && primary_ready && c.store.me == app.discord.store.me {
+			a.failed = true; // The same user saved twice: one session is enough.
+			drop = true;
+		}
+		if drop {
+			if app.client == c app.client = app.discord;
+			client_release(c);
+			a.client = null;
+			continue;
+		}
+		if c != app.client dc.client_poll(c);
+	}
+}
+
+// The connection guild gid belongs to: a hosted server's, else Discord's primary account, else the first
+// live secondary account that is in it (a guild both accounts are in belongs to the primary). null for
+// home, DMs and guilds nobody knows.
+client_of_guild :: (gid: dc.Snowflake) -> *dc.Client {
+	c := hosted_client_of(gid);
+	if c return c;
+	if app.discord && dc.guild_get(*app.discord.store, gid) return app.discord;
+	for accounts if it.client && dc.guild_get(*it.client.store, gid) return it.client;
+	return null;
+}
+
+// accounts_test_secondary (script command `discord_account <name> <fixture.jsonl>`): a saved account whose live
+// client is offline and holds that fixture's READY, as if it had connected. Its requests fail at once.
+accounts_test_secondary :: (name: string, fixture: string) -> bool {
+	fail :: (data: *void, host: string, req: http.Request) -> http.Response, http.Error { return .{}, .Io; }
+	accounts_live = true;
+	c := dc.client_create(.{token = "fake-secondary", disable_gateway = true, disable_startup = true, disable_analytics = true, disable_remote_auth = true, round_tripper = .{null, fail},
+		wakeup = (_: *void) { platform.request_frame(); }});
+	_, ok := dc.store_load_fixture(*c.store, fixture);
+	if !ok { dc.client_destroy(c); return false; }
+	a := array_add(*accounts);
+	a.* = .{token = copy_string(tprint("fake%", accounts.count)), id = cast(dc.Snowflake) (1546819257420087000 + accounts.count), username = copy_string(name), client = c};
+	return true;
+}
+
+// accounts_release_live: the live secondary accounts go offline (quitting).
+accounts_release_live :: () {
+	for * accounts {
+		client_release(it.client);
+		it.client = null;
+	}
+}
+
 // Each frame: the active account's id and names follow its user, logging in to an account that was
 // already saved keeps one entry, and a switch's READY is tracked.
 accounts_frame :: () {
+	accounts_live_frame();
 	c := app.discord;
 	if c == null || !c.store.ready || accts.adding || accts.active < 0 return;
 	u := dc.user_get(*c.store, c.store.me);
@@ -144,6 +236,13 @@ account_switch :: (i: int, section: string, origin: string) {
 		dc.analytics_multi_account_attempt(app.discord, section);
 		accts.switch_from, accts.switch_to, accts.switch_origin = app.discord.store.me, accounts[i].id, origin;
 	}
+	// The account comes up again as the active one, with a startup of its own: one token never has two sessions.
+	if accounts[i].client {
+		if app.client == accounts[i].client app.client = app.discord;
+		client_release(accounts[i].client);
+		accounts[i].client = null;
+	}
+	accounts[i].failed = false;
 	accts.active = i;
 	accounts_save();
 	accts.adding = false;
@@ -281,6 +380,7 @@ account_row :: (id: string, a: Saved_Account, active: bool) -> ui.Signal {
 		spacer(.X, 8);
 		label(ifx a.username then a.username else account_name(a), .Normal, 14, T("--interactive-text-active"), 18);
 		filler(.X);
+		if a.failed label("!", .Bold, 14, T("--status-danger"), 18);
 		if active icon("ck", "checkmark-small-bold", 18, T("--text-brand"));
 		spacer(.X, 8);
 	}
@@ -328,6 +428,7 @@ manage_accounts_modal :: () {
 				label(account_name(it), .Semibold, 16, T("--text-strong"), 20);
 				if it.username label(it.username, .Normal, 14, T("--text-muted"), 18);
 			}
+			if it.failed label(L("Log in again"), .Medium, 14, T("--status-danger"), 18);
 			if it_index == accts.active label(L("Active"), .Medium, 14, T("--text-feedback-positive"), 18);
 			else if set_button(tprint(L("Log In##in%"), it_index), .Primary, true, 32) switch_to = it_index;
 			spacer(.X, 8);
