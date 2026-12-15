@@ -240,7 +240,7 @@ encrypted_files_frame :: () {
 			if o.message {
 				// An attached packet: opened like any other once it's the one the text names.
 				sh := find_or_add(*ee.shown, o.message);
-				packet := ifx b && b.state == .Ready && b.data.count <= e2e.MAX_PACKET && e2e.same(crypto.blake3(b.data), o.digest) then cast(string) b.data;
+				packet := ifx b && b.state == .Ready && b.data.count <= e2e.MAX_HANDSHAKE && e2e.same(crypto.blake3(b.data), o.digest) then cast(string) b.data;
 				if packet {
 					r := e2e.request(.Receive, conversation(o.channel), packet = packet);
 					r.me, r.from, r.delivery, r.order = my_identity(), sprint("%", o.author), sprint("%", o.message), xx o.message;
@@ -331,7 +331,7 @@ encrypted_open :: (id: dc.Snowflake, channel_id: dc.Snowflake, packet: string, a
 			l := table_find_pointer(*store().messages, channel_id);
 			i := ifx l then dc.message_index(l, id) else -1;
 			m := ifx i >= 0 then *l.messages[i] else null;
-			ok = m && m.attachments.count && peek(m.attachments).size <= e2e.MAX_PACKET;
+			ok = m && m.attachments.count && peek(m.attachments).size <= e2e.MAX_HANDSHAKE;
 			if ok {
 				sh.pending = true;
 				f := New(Open_File);

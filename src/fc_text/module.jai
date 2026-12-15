@@ -8,7 +8,7 @@
 
 PREFIX :: "fc-";
 MAX_PACKET :: 1497; // 1996 base64url characters.
-MAX_BUNDLE :: 16384; // A prekey bundle, which travels in JSON rather than a message.
+MAX_BUNDLE :: 65536; // A prekey bundle, which travels in JSON rather than a message.
 ATTACHED :: u8.[0xFC, 0x01]; // No E2E packet starts so: byte 0 is its version.
 ATTACHMENT_NAME :: "fc.bin";
 

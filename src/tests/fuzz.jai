@@ -117,6 +117,7 @@ TARGETS :: Target.[
 	.{"vault", run_vault, "\x00\x05pass1\x01\x00\x02\x03\x03\x01\x02\x05\x03\x02\x01\x0f\x02\x0e\x07\x0f", "", .Choices},
 	.{"blincs", run_blincs, "\x01", "", .Bytes},
 	.{"prekey_set", run_prekey_set, "\x01", "", .Bytes},
+	.{"suite2_packets", run_suite2_packets, "\x01", "", .Bytes},
 	.{"page", run_page, "<html><head><title>a &amp; b</title><meta property=\"og:title\" content='x'><meta name=description content=\"d\"></head>", "", .Bytes},
 ];
 
@@ -345,6 +346,64 @@ run_prekey_set :: (data: []u8) {
 	key: [crypto.BLINCS_PUBLIC_BYTES]u8;
 	_, vok := suite2.prekey_set_verify(b, key, 0);
 	oracle(!vok, "prekey_set: a set verified under a key that signed nothing");
+}
+
+// Suite v2 handshake packets: a certificate, a Hello and an Init, each as a real one with bytes changed, or as raw
+// bytes. A signed packet verifies only if it is byte for byte the original. One native identity is made once, which
+// costs a few seconds of BLINCS key generation.
+Suite2_Base: struct {
+	ready: bool;
+	key: suite2.Keys2;
+	hello, init, cert: []u8;
+	bind: [32]u8;
+	priv: e2e.Prekey_Private;
+}
+suite2_base: Suite2_Base;
+run_suite2_packets :: (data: []u8) {
+	s := *suite2_base;
+	if !s.ready {
+		s.key = suite2.identity_generate();
+		oracle(suite2.identity_open(*s.key), "suite2_packets: the identity doesn't open");
+		me := e2e.identity_v2_of(*s.key);
+		p: e2e.Packet;
+		ok: bool;
+		s.priv, ok = e2e.make_hello2(me, *p, e2e.unix_seconds() + 3600);
+		oracle(ok, "suite2_packets: no Hello");
+		s.hello = array_copy(e2e.bytes(*p));
+		s.cert = array_copy(s.key.cert);
+		// Alice answers her own Hello under another bind: the bad-root check would refuse, so a second identity answers.
+		other := suite2.identity_generate();
+		oracle(suite2.identity_open(*other), "suite2_packets: the second identity doesn't open");
+		hello, hok := e2e.parse_hello2(s.hello, 0);
+		oracle(hok, "suite2_packets: our own Hello doesn't parse");
+		crypto.random_bytes(s.bind);
+		init: e2e.Packet;
+		_, ok = e2e.accept2(e2e.identity_v2_of(*other), *hello, s.bind, cast([]u8) "first", *init);
+		oracle(ok, "suite2_packets: no Init");
+		s.init = array_copy(e2e.bytes(*init));
+		s.ready = true;
+	}
+	if !data.count return;
+	rest := array_view(data, 1, data.count - 1);
+	which := data[0] % 6;
+	base := ifx which < 2 then s.cert else ifx which < 4 then s.hello else s.init;
+	b := ifx which % 2 == 0 then rest else overlay(base, rest);
+	same_bytes := b.count == base.count && memcmp(b.data, base.data, b.count) == 0;
+	if which < 2 {
+		info, ok := suite2.cert_verify(b);
+		if took("cert", ok) oracle(same_bytes || !crypto.constant_time_equal(info.signing_pub, s.key.signing_pub) || !crypto.constant_time_equal(info.root, s.key.root), "suite2_packets: a changed certificate speaks for the same key and root");
+	} else if which < 4 {
+		hello, ok := e2e.parse_hello2(b, 0);
+		if took("hello", ok) oracle(same_bytes, "suite2_packets: a changed Hello verified");
+	} else {
+		hello, hok := e2e.parse_hello2(s.hello, 0);
+		init, ok := e2e.parse_init2(b);
+		if took("init parse", ok) && hok {
+			me := e2e.identity_v2_of(*s.key);
+			_, rok := e2e.receive_init2(me, *s.priv, *hello, *init, s.bind);
+			if took("init receive", rok) oracle(same_bytes, "suite2_packets: a changed Init was received");
+		}
+	}
 }
 
 run_fc_text :: (data: []u8) {
