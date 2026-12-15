@@ -121,6 +121,7 @@ TARGETS :: Target.[
 	.{"blincs", run_blincs, "\x01", "", .Bytes},
 	.{"prekey_set", run_prekey_set, "\x01", "", .Bytes},
 	.{"suite2_packets", run_suite2_packets, "\x01", "", .Bytes},
+	.{"lms", run_lms, "\x01", "", .Bytes},
 	.{"import_keypair", run_import_keypair, "\x01", "", .Bytes},
 	.{"import_recovery", run_import_recovery, "\x01", "", .Bytes},
 	.{"verify_device_cert", run_verify_device_cert, "\x01", "", .Bytes},
@@ -417,6 +418,79 @@ run_suite2_packets :: (data: []u8) {
 			_, rok := e2e.receive_init2(me, *s.priv, *hello, *init, s.bind);
 			if took("init receive", rok) oracle(same_bytes, "suite2_packets: a changed Init was received");
 		}
+	}
+}
+
+// The LMS group-chain parsers (FEDERATED.md 16.5): the BLINCS-signed chain record a member gives us, a bare LMS
+// signature, and a Group_Lms packet. One real chain, record and packet are made once (an LMS tree takes over a second).
+Lms_Base :: struct {
+	ready: bool;
+	chain: e2e.Lms_Chain;
+	body, packet: []u8;
+	bind: [32]u8;
+	message: []u8;
+	sig: []u8;
+}
+lms_base: Lms_Base;
+
+lms_setup :: () {
+	suite2_packets_setup();
+	s := *lms_base;
+	if s.ready return;
+	home := e2e.lms_home_open("build/fuzz_lms");
+	oracle(home.ok, "lms: no home");
+	crypto.random_bytes(s.chain.id);
+	l, pub, ok := crypto.lms_generate(tprint("%/fuzz.lms", home.dir), home.install, s.chain.id);
+	oracle(ok, "lms: no key");
+	s.chain.pub = pub;
+	crypto.random_bytes(s.chain.ck);
+	s.chain.expiry = 2000000000;
+	crypto.random_bytes(s.bind);
+	record, rok := e2e.lms_chain_sign(e2e.identity_v2_of(*suite2_base.key), s.bind, *s.chain);
+	oracle(rok, "lms: the record doesn't sign");
+	s.body = array_copy(cast([]u8) e2e.lms_chain_body(s.chain, record));
+	s.message = array_copy(cast([]u8) "a message of the chain");
+	sig, sok := crypto.lms_sign(l, s.message);
+	oracle(sok, "lms: no signature");
+	s.sig = array_copy(sig);
+	c := s.chain;
+	p: e2e.Packet;
+	p.limit = e2e.MAX_PACKET;
+	pt := NewArray(40, u8,, temp);
+	oracle(e2e.group_seal_lms(*c, l, s.bind, pt, *p), "lms: no packet");
+	s.packet = array_copy(e2e.bytes(*p));
+	crypto.lms_close(*l);
+	s.ready = true;
+}
+
+run_lms :: (data: []u8) {
+	s := *lms_base;
+	if !data.count return;
+	rest := array_view(data, 1, data.count - 1);
+	which := data[0] % 6;
+	if which < 2 {
+		base := s.body;
+		b := ifx which == 0 then rest else overlay(base, rest);
+		same_bytes := b.count == base.count && memcmp(b.data, base.data, b.count) == 0;
+		c, ok := e2e.lms_chain_of(cast(string) b);
+		if !took("record parse", ok) return;
+		sig := array_view(b, e2e.SENDER_KEY_LMS_HEAD, crypto.BLINCS_SIGNATURE_BYTES);
+		vok := e2e.lms_chain_verify(suite2_base.key.signing_pub, s.bind, *c, sig);
+		if took("record verify", vok) oracle(crypto.constant_time_equal(c.pub, s.chain.pub) && c.expiry == s.chain.expiry && memcmp(c.id.data, s.chain.id.data, 16) == 0, "lms: a record with a changed ID, key or expiry verified");
+	} else if which < 4 {
+		msg := ifx which == 2 then s.message else overlay(s.message, rest);
+		sig := ifx which == 2 then rest else overlay(s.sig, rest);
+		vok := crypto.lms_verify(s.chain.pub, msg, sig);
+		if took("signature verify", vok) oracle(msg.count == s.message.count && memcmp(msg.data, s.message.data, msg.count) == 0 && sig.count == s.sig.count && memcmp(sig.data, s.sig.data, sig.count) == 0, "lms: a changed message or signature verified");
+	} else {
+		base := s.packet;
+		b := ifx data[0] % 12 < 6 then rest else overlay(base, rest);
+		same_bytes := b.count == base.count && memcmp(b.data, base.data, b.count) == 0;
+		_, _, _, pok := e2e.parse_group_lms(b);
+		took("packet parse", pok);
+		c := s.chain;
+		vok := e2e.group_lms_verify(*c, b);
+		if took("packet verify", vok) oracle(same_bytes, "lms: a changed packet verified");
 	}
 }
 
@@ -2491,6 +2565,7 @@ run_one :: (target: Target, input: []u8) {
 	fence := !MEM_DEBUG && hash_of(input) % FENCE_ONE_IN == 0 && target.name != "serve" && target.name != "dht" && target.name != "ui";
 	hang_limit_s = ifx fence || target.name == "ui" then HANG_FENCE_S else HANG_S;
 	if target.name == "suite2_packets" suite2_packets_setup();
+	else if target.name == "lms" lms_setup();
 	else if target.name == "import_keypair" || target.name == "import_recovery" || target.name == "verify_device_cert" || target.name == "read_log_file" identity_setup();
 	else if target.name == "dht" dht_setup();
 	memset(cov_map, 0, cov_blocks);

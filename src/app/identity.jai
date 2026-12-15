@@ -154,6 +154,7 @@ key_job_run :: (j: *Key_Job) {
 	defer platform.request_frame();
 	dir := app_data_dir("keys");
 	now := key_now_ms();
+	if !lms_home_cache.ok lms_home_cache = e2e.lms_home_open(dir);
 	fail :: (message: string) #expand { `j.message = copy_string(message); return; }
 	if j.index >= idk.list.count && j.kind != .Create && j.kind != .Import && j.kind != .Save fail("That keypair is gone.");
 	if j.kind == {

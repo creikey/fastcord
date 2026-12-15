@@ -168,6 +168,16 @@ encrypted_frame :: () {
 					if t && !t.pending t.stale = true;
 				}
 				if r.result == .Ok && (r.content == .React || r.content == .Unreact) reaction_note(dc.parse_snowflake(r.target), dc.parse_snowflake(r.from), r.out_text, id, r.content == .React);
+				if r.result == .Chain_Reused && r.from != r.conv.me {
+					// A leaf of their LMS chain signed two messages: the chain is dropped, and they're asked for a new one.
+					cv := r.conv;
+					cv.peer = "";
+					q := e2e.request(.Send, cv);
+					q.me = my_identity();
+					q.content = .Chain_Request;
+					array_add(*q.members, copy_string(r.from));
+					e2e_submit(q);
+				}
 				if r.result == .Ok && r.content == .Accept && r.from != r.conv.me {
 					ee.generation += 1;
 					ch.has_session, ch.loaded = true, false; // Reload for the peer's root.
@@ -205,6 +215,7 @@ encrypted_frame :: () {
 			case .Send;
 				if r.content == .Bottle_Key && r.result == .No_Session { bottle_no_session(r); continue; }
 				if r.result != .Ok {
+				if r.content == .Chain_Request { if r.result == .Ok send_packet(r, .Ok, "", .Sender_Key); continue; } // hidden like a chain
 					if r.content == .Delete delete_committed(dc.parse_snowflake(r.target)); // not deleted: it shows again
 					toast_show(ifx r.result == .Too_Long then L("That's too long to send encrypted.") else L("Couldn't encrypt the message."), false);
 					_, atts := table_remove(*ee.attachments, r);
@@ -249,7 +260,7 @@ encrypted_files_frame :: () {
 				packet := ifx b && b.state == .Ready && b.data.count <= e2e.MAX_HANDSHAKE && e2e.same(crypto.blake3(b.data), o.digest) then cast(string) b.data;
 				if packet {
 					r := e2e.request(.Receive, conversation(o.channel), packet = packet);
-					r.me, r.from, r.delivery, r.order = my_identity(), sprint("%", o.author), sprint("%", o.message), xx o.message;
+					r.me, r.from, r.delivery, r.order, r.time = my_identity(), sprint("%", o.author), sprint("%", o.message), xx o.message, dc.snowflake_time_ms(o.message);
 					e2e_submit(r);
 				} else {
 					sh.pending = false;
@@ -350,7 +361,7 @@ encrypted_open :: (id: dc.Snowflake, channel_id: dc.Snowflake, packet: string, a
 		if !ok { e := sh.edited; sh.edited = ""; shown_free(sh); sh.* = .{result = .Undecryptable, edited = e}; return sh; }
 		sh.pending = true;
 		r := e2e.request(.Receive, conversation(channel_id), packet = xx bytes);
-		r.me, r.from, r.delivery, r.order = my_identity(), sprint("%", author), sprint("%", id), xx id;
+		r.me, r.from, r.delivery, r.order, r.time = my_identity(), sprint("%", author), sprint("%", id), xx id, dc.snowflake_time_ms(id);
 		e2e_submit(r);
 	}
 	return sh;
@@ -738,6 +749,7 @@ encrypted_body :: (m: *dc.Message) -> handled: bool, plaintext: string {
 			if adm_button("rekey", L("Send New Key"), .Secondary) && identity_ready() && net_action() send_hello(m.channel_id);
 		}
 		return true, "";
+	if sh.result == .Chain_Reused { muted(tprint(L("%'s group key was used twice, so it was dropped and a new one was asked for. Its messages don't open."), name)); return true, ""; }
 	}
 	if sh.result != .Hello { muted(L("Encrypted message")); return true, ""; }
 	if mine || sh.accepted { muted(tprint(L("% turned on encryption."), name)); return true, ""; }
@@ -922,7 +934,9 @@ identity_ready ::() -> bool { return atomic_load(*idk.done) != 0 && idk.list.cou
 
 my_identity :: () -> e2e.Identity {
 	i := max(identity_of_client(app.client), 0);
-	return e2e.identity_of(idk.list[i], identity_k2(i));
+	me := e2e.identity_of(idk.list[i], identity_k2(i));
+	me.lms = lms_home();
+	return me;
 }
 
 e2e_submit :: (r: *e2e.Request) {
@@ -952,6 +966,11 @@ send_packet :: (r: *e2e.Request, result: e2e.Result, text: string, content := e2
 			own := find_or_add(*ee.shown, post_packet(c, channel, r.conv.carrier, r.packet, true));
 			own.* = .{result = .Ok, content = .Edit, detached = true, sent = true}; // hidden while it's on its way
 		} else {
+// This installation's LMS state folder and ID (keys/lms, keys/install_id). The key job opens it, off the UI thread, before
+// any identity is ready to sign.
+lms_home_cache: e2e.Lms_Home;
+lms_home :: () -> e2e.Lms_Home { return lms_home_cache; }
+
 			dc.edit_message(c, channel, target, carrier_text(r.conv.carrier, r.packet));
 		}
 		sh := table_find_pointer(*ee.shown, target);
