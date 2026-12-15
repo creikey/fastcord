@@ -26,12 +26,14 @@ VERSION2 :: 5; // Suite v2's handshake packets (Hello and Init only; handshake2.
 MAX_PACKET :: 16384; // The most any carrier may set as its largest packet.
 MAX_HANDSHAKE :: 65536; // The most a suite v2 Hello or Init may take: they always travel as attachments.
 
-Kind :: enum u8 { Hello :: 1; Init :: 2; Msg :: 3; Group :: 4; Bottle :: 5; }
+// Group is a message of a chain signed with Ed25519 (made before LMS, verified forever); Group_Lms is one signed with
+// LMS (FEDERATED.md 16.5).
+Kind :: enum u8 { Hello :: 1; Init :: 2; Msg :: 3; Group :: 4; Bottle :: 5; Group_Lms :: 6; }
 
 // The first plaintext byte says what a ratchet message holds. Text is the text alone; every later kind
 // has a Body (encode_body): a message with a reply or files is a Post, and Edit, Delete, React and Unreact
 // name their target, the delivery they change.
-Content :: enum u8 { Text :: 0; Accept :: 1; Post :: 2; Edit :: 3; Delete :: 4; React :: 5; Unreact :: 6; Sender_Key :: 7; Bottle_Key :: 8; Sender_Key_Signed :: 9; }
+Content :: enum u8 { Text :: 0; Accept :: 1; Post :: 2; Edit :: 3; Delete :: 4; React :: 5; Unreact :: 6; Sender_Key :: 7; Bottle_Key :: 8; Sender_Key_Signed :: 9; Sender_Key_Lms :: 10; Chain_Request :: 11; }
 SILENT :: cast(u8) 0x80; // Set on the Content byte: sent with @silent, so no sound or notification on any carrier.
 FORWARDED :: cast(u8) 0x40; // Set on a Post's Content byte: a forward, whose Body holds the original's author and time after its stickers.
 FLAGS :: SILENT | FORWARDED;
@@ -48,6 +50,21 @@ GROUP_OVERHEAD :: GROUP_PREFIX_BYTES + TAG_BYTES + 64;
 SENDER_KEY_BYTES :: 16 + 4 + 32 + 32; // A Sender_Key body: key ID, its next n, chain key, Ed25519 public key.
 SENDER_KEY_SIGNED_BYTES :: SENDER_KEY_BYTES + crypto.BLINCS_SIGNATURE_BYTES; // A Sender_Key_Signed body: a Sender_Key's, then the sender's BLINCS signature of the chain (group_chain_message).
 SENDER_CHAIN_CONTEXT :: "fastcord 2026-12-16 e2e sender chain v2";
+// LMS chains (16.5). A Sender_Key_Lms body: the chain's ID, its next n, chain key, the scheme byte, the LMS public key, the
+// chain's expiry (unix seconds, u64 LE) and the sender's BLINCS signature of the record (lms_chain_message).
+SCHEME_ED25519 :: 1; // Chains of Sender_Key and Sender_Key_Signed; never made for a group whose members all have suite 2 sessions.
+SCHEME_LMS :: 2;
+SENDER_KEY_LMS_HEAD :: 16 + 4 + 32 + 1 + crypto.LMS_PUBLIC_BYTES + 8;
+SENDER_KEY_LMS_BYTES :: SENDER_KEY_LMS_HEAD + crypto.BLINCS_SIGNATURE_BYTES;
+GROUP_LMS_OVERHEAD :: GROUP_PREFIX_BYTES + TAG_BYTES + crypto.LMS_SIGNATURE_BYTES;
+LMS_CHAIN_CONTEXT :: "fastcord 2026-12-16 e2e sender chain v3 lms";
+LMS_MESSAGE_CONTEXT :: "fastcord 2026-12-16 e2e group message lms v1";
+LMS_CHAIN_SECONDS :: 24 * 60 * 60; // A chain's life: the expiry its record signs.
+LMS_ROTATE_MARGIN :: 5 * 60; // A sender starts a new chain this long before the expiry.
+LMS_EXPIRY_SLACK :: 60 * 60; // A receiver takes a message stamped this long after the expiry, for clock skew and delay.
+LMS_PREBUILD_AGE :: 20 * 60 * 60; // The next tree is built from this age of a chain, or from LMS_PREBUILD_USED signatures.
+LMS_PREBUILD_USED :: 768;
+LMS_REQUEST_MIN_AGE :: 60; // A Chain_Request ends only chains older than this many seconds.
 BOTTLE_KEY_BYTES :: 32 + 32; // A Bottle_Key body: the Bottle's BLAKE3 digest, then its key.
 BOTTLE_OVERHEAD :: 2 + TAG_BYTES;
 BOTTLE_CONTEXT :: "fastcord 2026-10-30 e2e bottle v1";
@@ -98,8 +115,8 @@ encode_body :: (b: Body) -> []u8 {
 	out.allocator = temp;
 	forwarded := b.forwarded && b.content == .Post;
 	array_add(*out, (cast(u8) b.content) | (ifx b.silent then SILENT else 0) | (ifx forwarded then FORWARDED else 0));
-	if b.content == .Text || b.content == .Sender_Key || b.content == .Bottle_Key || b.content == .Sender_Key_Signed { array_add(*out, ..cast([]u8) b.text); return out; }
-	if b.content == .Accept return out;
+	if b.content == .Text || b.content == .Sender_Key || b.content == .Bottle_Key || b.content == .Sender_Key_Signed || b.content == .Sender_Key_Lms { array_add(*out, ..cast([]u8) b.text); return out; }
+	if b.content == .Accept || b.content == .Chain_Request return out;
 	add_str :: (out: *[..]u8, s: string, wide := false) {
 		array_add(out, xx (s.count & 0xFF));
 		if wide array_add(out, xx (s.count >> 8));
@@ -126,7 +143,7 @@ encode_body :: (b: Body) -> []u8 {
 // strings point into pt; files are in temp.
 parse_body :: (pt: []u8) -> Body, bool {
 	b: Body;
-	if pt.count < 1 || (pt[0] & ~FLAGS) > xx Content.Sender_Key_Signed return b, false;
+	if pt.count < 1 || (pt[0] & ~FLAGS) > xx Content.Chain_Request return b, false;
 	b.content, b.silent, b.forwarded = xx (pt[0] & ~FLAGS), (pt[0] & SILENT) != 0, (pt[0] & FORWARDED) != 0;
 	if b.forwarded && b.content != .Post return b, false;
 	r := array_view(pt, 1, pt.count - 1);
@@ -134,7 +151,8 @@ parse_body :: (pt: []u8) -> Body, bool {
 	if b.content == .Sender_Key { b.text = xx r; return b, r.count == SENDER_KEY_BYTES; } // binary, never shown
 	if b.content == .Bottle_Key { b.text = xx r; return b, r.count == BOTTLE_KEY_BYTES; }
 	if b.content == .Sender_Key_Signed { b.text = xx r; return b, r.count == SENDER_KEY_SIGNED_BYTES; }
-	if b.content == .Accept return b, r.count == 0;
+	if b.content == .Sender_Key_Lms { b.text = xx r; return b, r.count == SENDER_KEY_LMS_BYTES; }
+	if b.content == .Accept || b.content == .Chain_Request return b, r.count == 0;
 	ok := true;
 	bytes :: (n: int) -> []u8 #expand {
 		if n > `r.count { `ok = false; return .[]; }
@@ -269,6 +287,7 @@ Identity :: struct {
 	sk_pub: [32]u8;
 	sk_proof: [2][32]u8;
 	v2: Identity2;
+	lms: Lms_Home; // Where this installation keeps its group chains' LMS state (lms_home_open); without it a group chain can't be made.
 }
 
 // Identity2 is the suite v2 half (FEDERATED.md 16.2): the BLINCS signing key, its cached tree and its
@@ -902,6 +921,171 @@ chain_sign :: (me: Identity, bind: [32]u8, k: *Sender_Key) -> [crypto.BLINCS_SIG
 
 chain_verify :: (signer: []u8, bind: [32]u8, k: *Sender_Key, sig: []u8) -> bool {
 	return crypto.blincs_verify(signer, chain_message(bind, k), sig);
+}
+
+// ---- LMS chains (FEDERATED.md 16.5) ----
+//
+// A chain whose messages are signed with LMS. Its record, which BLINCS signs once, names the conversation and sender
+// (bind), the chain's ID, the scheme byte, the LMS public key and the expiry; the chain key and n travel with it but
+// are not signed, as a Sender_Key's aren't. A chain's LMS key lives in a state file (crypto.lms_*), never in
+// the database. The same struct holds ours and a peer's: pub and expiry are all a receiver needs of the key.
+
+Lms_Chain :: struct {
+	id: [16]u8;
+	n: u32;
+	ck: [32]u8;
+	pub: [crypto.LMS_PUBLIC_BYTES]u8;
+	expiry: s64; // Unix seconds, signed in the record.
+	created: s64; // Unix seconds, ours: when we made it, or a peer's when we took it.
+}
+
+// Lms_Home is where an installation's LMS state lives: dir holds one file per chain, and install is the installation's
+// random ID, which every state file names (lms_home_open).
+Lms_Home :: struct {
+	dir: string;
+	install: [32]u8;
+	ok: bool;
+}
+
+// lms_home_open takes the keys folder: its install_id file is made on first use (written durably) and its lms folder
+// holds the state. A file of another size is taken as damaged, and a new ID replaces it: every state file made under
+// the old one then names another installation and ends its chain unused, which is the safe direction.
+lms_home_open :: (keys_dir: string) -> Lms_Home {
+	h: Lms_Home;
+	h.dir = tprint("%/lms", keys_dir);
+	if !make_directory_if_it_does_not_exist(h.dir, recursive = true) return h;
+	path := tprint("%/install_id", keys_dir);
+	data, found := read_entire_file(path, log_errors = false);
+	if found && data.count == 32 {
+		memcpy(h.install.data, data.data, 32);
+		h.ok = true;
+	} else {
+		crypto.random_bytes(h.install);
+		h.ok = keys.write_durable(path, h.install);
+	}
+	h.dir = copy_string(h.dir);
+	return h;
+}
+
+lms_path :: (h: Lms_Home, id: [16]u8) -> string {
+	hex: [32]u8;
+	for i: 0..15 {
+		hex[2 * i] = "0123456789abcdef"[id[i] >> 4];
+		hex[2 * i + 1] = "0123456789abcdef"[id[i] & 15];
+	}
+	return tprint("%/%.lms", h.dir, cast(string) hex);
+}
+
+lms_chain_body :: (c: Lms_Chain, sig: []u8) -> string {
+	b := NewArray(SENDER_KEY_LMS_BYTES, u8,, temp);
+	memcpy(b.data, c.id.data, 16);
+	memcpy(b.data + 16, *c.n, 4);
+	memcpy(b.data + 20, c.ck.data, 32);
+	b[52] = SCHEME_LMS;
+	memcpy(b.data + 53, c.pub.data, crypto.LMS_PUBLIC_BYTES);
+	for 0..7 b[53 + crypto.LMS_PUBLIC_BYTES + it] = xx ((c.expiry >> (8 * it)) & 0xFF);
+	memcpy(b.data + SENDER_KEY_LMS_HEAD, sig.data, crypto.BLINCS_SIGNATURE_BYTES);
+	return xx b;
+}
+
+// lms_chain_of reads a Sender_Key_Lms body; false for any scheme byte but LMS, or an expiry before the unix epoch.
+lms_chain_of :: (body: string) -> c: Lms_Chain, ok: bool {
+	c: Lms_Chain;
+	if body.count != SENDER_KEY_LMS_BYTES || body[52] != SCHEME_LMS return c, false;
+	memcpy(c.id.data, body.data, 16);
+	memcpy(*c.n, body.data + 16, 4);
+	memcpy(c.ck.data, body.data + 20, 32);
+	memcpy(c.pub.data, body.data + 53, crypto.LMS_PUBLIC_BYTES);
+	for 0..7 c.expiry |= (cast(s64) body[53 + crypto.LMS_PUBLIC_BYTES + it]) << (8 * it);
+	return c, c.expiry > 0;
+}
+
+lms_chain_message :: (bind: [32]u8, c: *Lms_Chain) -> []u8 {
+	m := NewArray(LMS_CHAIN_CONTEXT.count + 32 + 16 + 1 + crypto.LMS_PUBLIC_BYTES + 8, u8, false,, temp);
+	at := 0;
+	memcpy(m.data, LMS_CHAIN_CONTEXT.data, LMS_CHAIN_CONTEXT.count); at += LMS_CHAIN_CONTEXT.count;
+	memcpy(m.data + at, bind.data, 32); at += 32;
+	memcpy(m.data + at, c.id.data, 16); at += 16;
+	m[at] = SCHEME_LMS; at += 1;
+	memcpy(m.data + at, c.pub.data, crypto.LMS_PUBLIC_BYTES); at += crypto.LMS_PUBLIC_BYTES;
+	for 0..7 m[at + it] = xx ((c.expiry >> (8 * it)) & 0xFF);
+	return m;
+}
+
+lms_chain_sign :: (me: Identity, bind: [32]u8, c: *Lms_Chain) -> [crypto.BLINCS_SIGNATURE_BYTES]u8, bool {
+	if !me.v2.present { sig: [crypto.BLINCS_SIGNATURE_BYTES]u8; return sig, false; }
+	sig, ok := crypto.blincs_sign(me.v2.sign_priv, me.v2.sign_pub, lms_chain_message(bind, c), me.v2.cache);
+	return sig, ok;
+}
+
+lms_chain_verify :: (signer: []u8, bind: [32]u8, c: *Lms_Chain, sig: []u8) -> bool {
+	return crypto.blincs_verify(signer, lms_chain_message(bind, c), sig);
+}
+
+// lms_signed_message is what a group message's LMS signature covers: a context, then the packet before the signature.
+lms_signed_message :: (packet_head: []u8) -> []u8 {
+	m := NewArray(LMS_MESSAGE_CONTEXT.count + packet_head.count, u8, false,, temp);
+	memcpy(m.data, LMS_MESSAGE_CONTEXT.data, LMS_MESSAGE_CONTEXT.count);
+	memcpy(m.data + LMS_MESSAGE_CONTEXT.count, packet_head.data, packet_head.count);
+	return m;
+}
+
+// group_seal_lms is group_seal for an LMS chain: the signature is made last, and only after the chain's state file
+// holds the leaf (crypto.lms_sign), so false (and no packet) when that write fails. c.ck and c.n advance either way.
+group_seal_lms :: (c: *Lms_Chain, l: crypto.Lms, bind: [32]u8, pt: []u8, out: *Packet) -> bool {
+	if GROUP_LMS_OVERHEAD + pt.count > out.limit return false;
+	mk: [32]u8;
+	c.ck, mk = kdf_ck(c.ck);
+	defer crypto.zero(*mk);
+	out.count = 0;
+	put(out, .[VERSION, xx Kind.Group_Lms]); put(out, c.id); put_u32(out, c.n);
+	c.n += 1;
+	header := array_view(bytes(out), 0, GROUP_PREFIX_BYTES);
+	if !group_aead(true, mk, bind, header, pt, array_view(out.data, out.count, pt.count), array_view(out.data, out.count + pt.count, TAG_BYTES)) return false;
+	out.count += pt.count + TAG_BYTES;
+	sig, ok := crypto.lms_sign(l, lms_signed_message(bytes(out)));
+	if !ok return false;
+	put(out, sig);
+	return true;
+}
+
+// parse_group_lms: a Group_Lms packet's chain ID, n and LMS leaf, once its length is possible. The leaf is unverified
+// until group_open_lms.
+parse_group_lms :: (p: []u8) -> id: [16]u8, n: u32, leaf: int, ok: bool {
+	id: [16]u8;
+	if p.count < GROUP_LMS_OVERHEAD + 1 || p[0] != VERSION || p[1] != xx Kind.Group_Lms return id, 0, -1, false;
+	memcpy(id.data, p.data + 2, 16);
+	return id, get_u32(p, 18), crypto.lms_leaf(array_view(p, p.count - crypto.LMS_SIGNATURE_BYTES, crypto.LMS_SIGNATURE_BYTES)), true;
+}
+
+// group_lms_verify checks a Group_Lms packet's signature under the chain's LMS key.
+group_lms_verify :: (c: *Lms_Chain, p: []u8) -> bool {
+	if p.count < GROUP_LMS_OVERHEAD + 1 return false;
+	head := array_view(p, 0, p.count - crypto.LMS_SIGNATURE_BYTES);
+	return crypto.lms_verify(c.pub, lms_signed_message(head), array_view(p, p.count - crypto.LMS_SIGNATURE_BYTES, crypto.LMS_SIGNATURE_BYTES));
+}
+
+// group_open_lms opens a packet group_lms_verify accepted, with message key mk; pt is sized p.count - GROUP_LMS_OVERHEAD.
+group_open_lms :: (mk: [32]u8, bind: [32]u8, p: []u8, pt: []u8) -> bool {
+	if pt.count != p.count - GROUP_LMS_OVERHEAD return false;
+	ct := array_view(p, GROUP_PREFIX_BYTES, pt.count);
+	return group_aead(false, mk, bind, array_view(p, 0, GROUP_PREFIX_BYTES), ct, pt, array_view(p, GROUP_PREFIX_BYTES + pt.count, TAG_BYTES));
+}
+
+// chain_advance moves a chain (its key ck and next n, with its id) to message n, as group_advance does for a Sender_Key.
+chain_advance :: (id: [16]u8, cur: *u32, ck: *[32]u8, n: u32, skipped: *[..]Skipped) -> [32]u8, bool {
+	mk: [32]u8;
+	if n < cur.* || n - cur.* > MAX_SKIP return mk, false;
+	while cur.* < n {
+		s := array_add(skipped);
+		s.n = cur.*;
+		memcpy(s.dh.data, id.data, 16);
+		ck.*, s.mk = kdf_ck(ck.*);
+		cur.* += 1;
+	}
+	ck.*, mk = kdf_ck(ck.*);
+	cur.* += 1;
+	return mk, true;
 }
 
 #scope_file

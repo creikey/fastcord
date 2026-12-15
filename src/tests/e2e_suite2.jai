@@ -58,6 +58,7 @@ main :: () {
 	settings_rotation(dir);
 	upgrade(dir);
 	groups(dir);
+	lms_groups(dir);
 	if failed { print("e2e_suite2: % failed\n", failed); exit(1); }
 	print("e2e_suite2: ok\n");
 }
@@ -632,4 +633,195 @@ groups :: (dir: string) {
 	wait(plain);
 	check(receive(*a, plain.packet, *c, pair).result == .Undecryptable, "an unsigned chain over a suite 2 session is refused");
 	stop(a.d); stop(c.d); stop(v.d);
+}
+
+// ---- Group chains signed with LMS (FEDERATED.md 16.5) ----
+
+LG :: "lms\x00group";
+
+lg_send :: (c: *Client, members: []string, text: string, id := LG) -> *e2e.Request {
+	r := e2e.request(.Send, .{CARRIER, id, c.party, "", limit}, text);
+	r.me = c.me;
+	for members array_add(*r.members, copy_string(it));
+	e2e.submit(c.d, r);
+	wait(r);
+	return r;
+}
+
+lg_recv :: (c: *Client, packet: string, from: *Client, id := LG) -> *e2e.Request {
+	r := e2e.request(.Receive, .{CARRIER, id, c.party, from.party, limit}, packet = packet);
+	r.me, r.from, r.delivery = c.me, copy_string(from.party), copy_string(delivery());
+	e2e.submit(c.d, r);
+	wait(r);
+	return r;
+}
+
+// lg_request: `from` asks `to` for a new chain, over their pairwise session.
+lg_request :: (from: *Client, to: *Client) -> *e2e.Request {
+	r := e2e.request(.Send, .{CARRIER, LG, from.party, "", limit}, "");
+	r.me = from.me;
+	r.content = .Chain_Request;
+	array_add(*r.members, copy_string(to.party));
+	e2e.submit(from.d, r);
+	wait(r);
+	return r;
+}
+
+lg_files :: (keys_dir: string) -> [..]string {
+	out: [..]string;
+	visit_files(tprint("%/lms", keys_dir), false, *out, (info: *File_Visit_Info, out: *[..]string) { array_add(out, copy_string(info.full_name)); });
+	return out;
+}
+
+lg_copy_dir :: (from: string, to: string) {
+	make_directory_if_it_does_not_exist(to, recursive = true);
+	make_directory_if_it_does_not_exist(tprint("%/lms", to), recursive = true);
+	for lg_files(from) copy_file(it, tprint("%/lms/%", to, path_filename(it)));
+	copy_file(tprint("%/install_id", from), tprint("%/install_id", to));
+}
+
+lms_groups :: (dir: string) {
+	tag := tprint("%/lms_groups", dir);
+	make_directory_if_it_does_not_exist(tag);
+	kc := tprint("%/keys_c", tag);
+	a := make_client(tag, "a", e2e.identity_v2_of(*key_a), "ann");
+	c := make_client(tag, "c", e2e.identity_of(v1_c, *key_c), "cy");
+	e := make_client(tag, "e", e2e.identity_of(v1_e, *key_e), "eve");
+	v := make_client(tag, "v", e2e.identity_of(v1_v), "vi");
+	c.me.lms = e2e.lms_home_open(kc);
+	check(c.me.lms.ok, "cy's LMS home opens");
+	_, _, ok1 := connect(*a, *c, LG);
+	_, _, ok2 := connect(*e, *c, LG);
+	_, _, ok3 := connect(*v, *c, LG);
+	check(ok1 && ok2 && ok3, "cy has suite 2 sessions with ann and eve and a suite 1 one with vi");
+	both := string.[a.party, e.party];
+
+	t0 := current_time_monotonic();
+	first := lg_send(*c, both, "hello lms");
+	print("lms group first send, with keygen: % ms\n", ms_since(t0));
+	check(first.result == .Ok && first.packets.count == 3, tprint("the first send gives each member the chain, then the message (%, %)", first.packets.count, first.result));
+	if first.packets.count != 3 { stop(a.d); stop(c.d); stop(e.d); stop(v.d); return; }
+	check(first.packets[0].count > crypto.BLINCS_SIGNATURE_BYTES && first.packets[2].count > crypto.LMS_SIGNATURE_BYTES, "the gift carries the BLINCS record and the message an LMS signature");
+	ga := lg_recv(*a, first.packets[0], *c);
+	ge := lg_recv(*e, first.packets[1], *c);
+	check(ga.result == .Ok && ga.content == .Sender_Key && ge.result == .Ok, tprint("both open the LMS chain (%)", ga.result));
+	ma := lg_recv(*a, first.packet, *c);
+	me := lg_recv(*e, first.packet, *c);
+	check(ma.result == .Ok && ma.out_text == "hello lms" && me.result == .Ok && me.out_text == "hello lms", "and the first message");
+	check(lg_files(kc).count == 1, tprint("one state file on disk (%)", lg_files(kc).count));
+
+	t0 = current_time_monotonic();
+	ok := true;
+	for 1..20 {
+		s := lg_send(*c, both, tprint("m%", it));
+		if s.result != .Ok || s.packets.count != 1 { ok = false; continue; }
+		x := lg_recv(*a, s.packet, *c);
+		if x.result != .Ok || x.out_text != tprint("m%", it) ok = false;
+	}
+	check(ok, "twenty more messages sign with the same chain and open");
+	print("lms group message send+open: % ms each\n", ms_since(t0) / 20);
+
+	// Old Ed25519 chains and new LMS chains side by side: vi's suite 1 session keeps the legacy chain for that member set.
+	legacy := lg_send(*c, string.[a.party, v.party], "legacy");
+	check(legacy.result == .Ok && legacy.packets.count == 3 && legacy.packets[1].count < 2000, "a member with only a suite 1 session keeps the Ed25519 chain");
+	lg_recv(*a, legacy.packets[0], *c);
+	check(lg_recv(*a, legacy.packet, *c).out_text == "legacy", "and its message opens beside the LMS chain's");
+	after := lg_send(*c, both, "lms again");
+	check(after.packets.count == 1 && lg_recv(*e, after.packet, *c).out_text == "lms again", "the LMS chain goes on");
+
+	// A new member set means a new chain.
+	solo := lg_send(*c, string.[a.party], "just ann");
+	check(solo.packets.count == 2, tprint("a changed member set starts a new chain (%)", solo.packets.count));
+	check(lg_recv(*a, solo.packets[0], *c).result == .Ok && lg_recv(*a, solo.packet, *c).out_text == "just ann", "which opens");
+
+	// Reuse: a copy of cy's database and keys, restored on another device, signs the same leaf twice.
+	stop(c.d);
+	copy_file(tprint("%/c.db", tag), tprint("%/c2.db", tag));
+	copy_file(tprint("%/c.db", tag), tprint("%/c3.db", tag));
+	lg_copy_dir(kc, tprint("%/keys_c2", tag));
+	lg_copy_dir(kc, tprint("%/keys_c3", tag));
+	file_delete(tprint("%/keys_c3/install_id", tag));
+	c.d = e2e.start(tprint("%/c.db", tag));
+	c2 := make_client(tag, "c2", c.me, c.party);
+	c2.me.lms = e2e.lms_home_open(tprint("%/keys_c2", tag));
+	c3 := make_client(tag, "c3", c.me, c.party);
+	c3.me.lms = e2e.lms_home_open(tprint("%/keys_c3", tag));
+	check(!same(c.me.lms.install, c3.me.lms.install) && same(c.me.lms.install, c2.me.lms.install), "the copy keeps the install ID and the third one has its own");
+	x1 := lg_send(*c, both, "from the original");
+	x2 := lg_send(*c2, both, "from the copy");
+	check(x1.result == .Ok && x2.result == .Ok && x1.packets.count == 1 && x2.packets.count == 1, "after a restart both sign without a new chain");
+	check(lg_recv(*a, x1.packet, *c).out_text == "from the original", "ann opens the first");
+	eve_ok := lg_recv(*e, x1.packet, *c);
+	check(eve_ok.result == .Ok, "so does eve");
+	bad := lg_recv(*a, x2.packet, *c);
+	check(bad.result == .Chain_Reused, tprint("a second message under the same leaf is refused with a warning (%)", bad.result));
+	check(lg_recv(*a, x2.packet, *c).result != .Ok, "and the chain stays dropped");
+	next_msg := lg_send(*c, both, "next");
+	check(lg_recv(*a, next_msg.packet, *c).result != .Ok, "later messages of the dropped chain don't open either");
+
+	// Asking for a new chain: not at once (a chain made a moment ago stays), then after a minute.
+	ask1 := lg_request(*a, *c);
+	check(ask1.result == .Ok && ask1.packets.count == 1, tprint("ann asks for a new chain (%)", ask1.result));
+	got1 := lg_recv(*c, ask1.packet, *a);
+	check(got1.result == .Ok && got1.chain_request, "cy reads the request, which is hidden as a chain");
+	keep := lg_send(*c, both, "still the same");
+	check(keep.packets.count == 1, "a chain younger than a minute isn't ended by a request");
+	e2e.clock_offset_ms += 120_000;
+	lg_recv(*c, lg_request(*a, *c).packet, *a);
+	renew := lg_send(*c, both, "renewed");
+	check(renew.result == .Ok && renew.packets.count == 3, tprint("after a minute the request ends the chain and the next send gives a new one (%)", renew.packets.count));
+	lg_recv(*a, renew.packets[0], *c);
+	lg_recv(*e, renew.packets[1], *c);
+	check(lg_recv(*a, renew.packet, *c).out_text == "renewed", "ann opens the new chain");
+
+	// A state file made for another installation ends its chain at once, and is left as it was.
+	before := read_entire_file(lg_files(tprint("%/keys_c3", tag))[0]);
+	n3 := lg_send(*c3, both, "from a stranger");
+	check(n3.result == .Ok && n3.packets.count == 3, tprint("a copied state file under another install ID ends the chain and starts a new one (%)", n3.packets.count));
+	found := false;
+	for lg_files(tprint("%/keys_c3", tag)) { if read_entire_file(it) == before found = true; }
+	check(found, "the copied file was not changed");
+
+	// A damaged state file ends the chain too, when it's next opened: a running chain holds its state in memory.
+	stop(c.d);
+	c.d = e2e.start(tprint("%/c.db", tag));
+	for lg_files(kc) { f := read_entire_file(it); if f.count > 100 { f[60] ^= 0xff; write_entire_file(it, f); } }
+	broken := lg_send(*c, both, "after damage");
+	check(broken.result == .Ok && broken.packets.count == 3, tprint("a damaged state file ends the chain, never reset (%)", broken.packets.count));
+	lg_recv(*a, broken.packets[0], *c);
+	check(lg_recv(*a, broken.packet, *c).out_text == "after damage", "and the new chain opens");
+
+	// Expiry: a day passes, and a receiver refuses a message of a chain past its signed expiry.
+	stale := lg_send(*c, both, "stale");
+	e2e.clock_offset_ms += 25 * 3600 * 1000;
+	sr := e2e.request(.Receive, .{CARRIER, LG, e.party, c.party, limit}, packet = stale.packet);
+	sr.me, sr.from, sr.delivery, sr.time = e.me, copy_string(c.party), copy_string(delivery()), e2e.now_ms();
+	e2e.submit(e.d, sr);
+	wait(sr);
+	check(sr.result != .Ok, tprint("a message stamped after its chain's expiry is refused (%)", sr.result));
+	late := lg_send(*c, both, "a day later");
+	check(late.packets.count == 3, tprint("an expired chain is replaced (%)", late.packets.count));
+	lg_recv(*a, late.packets[0], *c);
+	check(lg_recv(*a, late.packet, *c).out_text == "a day later", "and the new one opens");
+	e2e.clock_offset_ms = 0;
+
+	// Leaf budget: a chain makes 1,024 signatures, then the next send starts a new one; the next tree is built ahead.
+	lg_send(*c, both, "budget");
+	rotations := 0;
+	spare_seen := false;
+	t0 = current_time_monotonic();
+	i := 0;
+	while i < 1100 && rotations == 0 {
+		s := lg_send(*c, both, "b");
+		if s.result != .Ok break;
+		if s.packets.count == 3 rotations += 1;
+		if i == 800 {
+			for 0..300 { if e2e.lms_spare_ready(c.d) { spare_seen = true; break; } sleep_milliseconds(100); }
+		}
+		i += 1;
+	}
+	print("lms: % sends to a rotation, % ms\n", i, ms_since(t0));
+	check(rotations == 1 && i <= 1030 && i >= 900, tprint("the chain rotates after its leaves (% sends)", i));
+	check(spare_seen, "the next tree was built in the background from 75 % used");
+	stop(a.d); stop(c.d); stop(c2.d); stop(c3.d); stop(e.d); stop(v.d);
 }

@@ -35,6 +35,59 @@ Db :: struct {
 	set_aside: s32; // The file was sealed to another user or machine and a new one started: old sessions are gone.
 	sql: *sqlite.DB; // This and seal belong to the database thread.
 	seal: crypto.Aead;
+	spare: Lms_Spare; // Under mu.
+	prebuild: *Thread; // The thread that made, or is making, spare; joined by the next one and by destroy.
+	prebuilding: s32;
+	lms_open: [LMS_OPEN_MAX]Lms_Open; // The database thread's.
+}
+
+// Lms_Open keeps a chain's state file open between sends. Opening resumes at the file's reserved index, which skips the
+// leaves left of the last reservation, so one open per send would burn up to 16 leaves per message; a handle that stays
+// open signs on and writes the file once per 16. A chain whose handle was evicted is opened again, never reused.
+LMS_OPEN_MAX :: 8;
+Lms_Open :: struct { id: [16]u8; l: crypto.Lms; used: s64; }
+
+// lms_handle gives chain id's open handle, opening its file (err says why not) and closing the least recently used if full.
+lms_handle :: (d: *Db, home: Lms_Home, id: [16]u8) -> *crypto.Lms, crypto.Lms_Error {
+	for *o: d.lms_open if o.l.handle && memcmp(o.id.data, id.data, 16) == 0 { o.used = now_ms(); return *o.l, .Ok; }
+	o := lms_victim(d);
+	l, err := crypto.lms_open(lms_path(home, id), home.install, id);
+	if err != .Ok return null, err;
+	o.id, o.l, o.used = id, l, now_ms();
+	return *o.l, .Ok;
+}
+
+// lms_adopt puts a handle just made by lms_generate in the cache, as lms_handle would have.
+lms_adopt :: (d: *Db, id: [16]u8, l: crypto.Lms) -> *crypto.Lms {
+	o := lms_victim(d);
+	o.id, o.l, o.used = id, l, now_ms();
+	return *o.l;
+}
+
+// lms_victim frees the slot to use: an empty one, else the least recently used, whose handle is closed.
+lms_victim :: (d: *Db) -> *Lms_Open {
+	best := 0;
+	for d.lms_open {
+		if !it.l.handle { best = it_index; break; }
+		if it.used < d.lms_open[best].used best = it_index;
+	}
+	o := *d.lms_open[best];
+	if o.l.handle crypto.lms_close(*o.l);
+	return o;
+}
+
+// lms_release closes chain id's handle, when its chain ended.
+lms_release :: (d: *Db, id: [16]u8) {
+	for *o: d.lms_open if o.l.handle && memcmp(o.id.data, id.data, 16) == 0 crypto.lms_close(*o.l);
+}
+
+// Lms_Spare is the next group chain's key, built ahead (lms_prebuild) so that rotating takes no seconds on the
+// database thread. Its state file is already on disk under id; nothing is bound to a conversation until it is used.
+Lms_Spare :: struct {
+	ok: bool;
+	dir: string;
+	id: [16]u8;
+	pub: [crypto.LMS_PUBLIC_BYTES]u8;
 }
 
 // start opens path (":memory:" for headless runs) on a new thread and migrates it, first moving the file
@@ -73,6 +126,10 @@ stopped :: (d: *Db) -> bool { return atomic_load(*d.stopped) != 0; }
 
 destroy :: (d: *Db) {
 	assert(stopped(d));
+	while atomic_load(*d.prebuilding) sleep_milliseconds(1);
+	if d.prebuild { thread_deinit(d.prebuild); free(d.prebuild); }
+	for *o: d.lms_open if o.l.handle crypto.lms_close(*o.l);
+	free(d.spare.dir);
 	thread_deinit(d.thread);
 	free(d.thread);
 	free(d.path);
@@ -113,6 +170,7 @@ Result :: enum u8 {
 	Too_Long;      // Doesn't fit the carrier's largest packet.
 	Failed;
 	Unsupported;   // Accept: the Hello is of a suite we can't answer (our keys are suite v2 only and it is suite 1), or answering it would start a suite 1 session with a peer we already have a suite 2 one with.
+	Chain_Reused;  // Receive of a group message: its LMS leaf was already used for another message, so the chain is dropped (FEDERATED.md 16.5). The caller shows a warning and asks the sender for a new chain (a Send of Chain_Request to them).
 }
 
 Outbox_Item :: struct { carrier, conversation, packet: string; replaces: string; silent: bool; files: [..]string; } // replaces: the delivery an Edit or Delete rewrites; files: what Send's uploads held
@@ -147,6 +205,9 @@ Request :: struct {
 	verified: bool;
 	peer_root: [32]u8;
 	chain_signed: bool; // Receive: the Sender_Key came as a Sender_Key_Signed (suite 2); internal, see sender_key_ok.
+	lms_gift: bool; // Receive: the Sender_Key came as a Sender_Key_Lms (an LMS chain, content reads as Sender_Key); internal.
+	chain_request: bool; // Receive: a Chain_Request (content reads as Sender_Key, with no text): the sender wants a new chain from us.
+	time: s64; // Receive: when the carrier says the message was sent, in unix milliseconds (0: unknown). An LMS chain's expiry is checked against it.
 	quiet: bool; // Hello, Accept: a session only to give a Bottle's key, which leaves the conversation's encryption as it was. Receive: an Init answering such a Hello.
 	waiting: bool; // Send of a Bottle_Key with no session: another key already waited there, so a session is already being made.
 
@@ -294,6 +355,15 @@ SQL,
 	// A peer that rotated its keys under the same root (an identity moved to suite 2 keys): the signing key of its
 	// newest session, and a flag until the person dismisses it. The safety number is the root's, so it stays verified.
 	"ALTER TABLE peers ADD COLUMN signer BLOB; ALTER TABLE peers ADD COLUMN rotated INTEGER NOT NULL DEFAULT 0;",
+	// Group chains signed with LMS (FEDERATED.md 16.5), beside sender_keys, which keeps the Ed25519 chains. state: 0 in use, 1 dropped
+	// by a receiver that saw a leaf reused, 2 ended by its sender (rotated, or doubtful). lms_seen is the packet's hash under each
+	// leaf of a chain a receiver has opened, so a different message under a used leaf shows as reuse.
+	#string SQL
+CREATE TABLE lms_chains(conversation BLOB NOT NULL, sender BLOB NOT NULL, id BLOB NOT NULL, sealed BLOB NOT NULL, members BLOB, updated INTEGER NOT NULL,
+	state INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(conversation, sender, id)) WITHOUT ROWID;
+CREATE TABLE lms_seen(conversation BLOB NOT NULL, sender BLOB NOT NULL, id BLOB NOT NULL, q INTEGER NOT NULL, hash BLOB NOT NULL,
+	PRIMARY KEY(conversation, sender, id, q)) WITHOUT ROWID;
+SQL,
 ];
 
 // The entries that wiped users' sessions and history, before E2E shipped in v0.6.2. Never add to this:
@@ -453,6 +523,7 @@ run_request :: (d: *Db, r: *Request) {
 			defer if r.content == .Bottle_Key { crypto.zero(xx text); crypto.zero(body); }
 			_, valid := parse_body(body);
 			if !valid || r.content == .Accept { r.result = .Failed; return; }
+			if r.content == .Chain_Request { chain_request_send(d, r, conv, body); return; }
 			if r.members { group_send(d, r, conv, body); return; }
 			if body.count + 1 > r.conv.limit - MSG_PREFIX_BYTES - HEADER_BYTES - TAG_BYTES { r.result = .Too_Long; return; }
 			// Only our own message is edited or deleted.
@@ -730,6 +801,13 @@ sender_key_ok :: (d: *Db, r: *Request, session: [16]u8) -> bool {
 	peer_key: string;
 	if sqlite.bind_all(st, cast([]u8) session) && sqlite.step(st) == .Row peer_key = copy_string(xx sqlite.col_blob(st, 0),, temp);
 	sqlite.finalize(st);
+	if r.chain_request return true;
+	if r.lms_gift {
+		// An LMS chain needs the sender's BLINCS key: only a suite 2 session has it. Scheme bytes other than LMS fail in lms_chain_of.
+		if peer_key.count != crypto.BLINCS_PUBLIC_BYTES return false;
+		c, ok := lms_chain_of(r.out_text);
+		return ok && lms_chain_verify(xx peer_key, binding(r.conv, r.from, ""), *c, array_view(cast([]u8) r.out_text, SENDER_KEY_LMS_HEAD, crypto.BLINCS_SIGNATURE_BYTES));
+	}
 	if peer_key.count != crypto.BLINCS_PUBLIC_BYTES return !r.chain_signed;
 	if !r.chain_signed || r.out_text.count != SENDER_KEY_SIGNED_BYTES return false;
 	k := sender_key_of(slice(r.out_text, 0, SENDER_KEY_BYTES));
@@ -890,6 +968,8 @@ receive :: (d: *Db, r: *Request, conv: []u8) {
 			if !ok { sqlite.exec(db, "ROLLBACK;"); r.result = .Failed; }
 		case .Group;
 			receive_group(d, r, conv, from, hash);
+		case .Group_Lms;
+			receive_group_lms(d, r, conv, from, hash);
 		case;
 			r.result = .Undecryptable;
 	}
@@ -901,7 +981,9 @@ take_plaintext :: (r: *Request, pt: []u8) -> bool {
 	if !ok return false;
 	r.content, r.silent, r.out_text, r.target, r.reply = b.content, b.silent, copy_string(b.text), copy_string(b.target), copy_string(b.reply);
 	r.chain_signed = b.content == .Sender_Key_Signed;
-	if r.chain_signed r.content = .Sender_Key;
+	r.lms_gift = b.content == .Sender_Key_Lms;
+	r.chain_request = b.content == .Chain_Request;
+	if r.chain_signed || r.lms_gift || r.chain_request r.content = .Sender_Key;
 	r.forward_author, r.forward_at = copy_string(b.forward_author), copy_string(b.forward_at);
 	for b.files {
 		f := array_add(*r.files);
@@ -936,7 +1018,30 @@ members_key :: (members: []string) -> [32]u8 {
 }
 
 forget_own_sender_key :: (db: *sqlite.DB, r: *Request, conv: []u8) -> bool {
-	return sqlite.run(db, "DELETE FROM sender_keys WHERE conversation = ? AND sender = ?;", conv, key(r.conv.carrier, r.conv.me));
+	return sqlite.run(db, "DELETE FROM sender_keys WHERE conversation = ? AND sender = ?;", conv, key(r.conv.carrier, r.conv.me))
+		&& sqlite.run(db, "UPDATE lms_chains SET state = 2 WHERE conversation = ? AND sender = ? AND state = 0;", conv, key(r.conv.carrier, r.conv.me));
+}
+
+// end_own_lms_chains ends our chains in conv that were made at or before created_by (unix seconds), so the next send starts a
+// new one: a member's Chain_Request asks for it. A chain made a moment ago stays, or any member could make us build trees at will.
+end_own_lms_chains :: (d: *Db, r: *Request, conv: []u8, created_by: s64) -> bool {
+	me := key(r.conv.carrier, r.conv.me);
+	st := sqlite.prepare(d.sql, "SELECT id, sealed FROM lms_chains WHERE conversation = ? AND sender = ? AND state = 0;");
+	ids: [..][16]u8;
+	ids.allocator = temp;
+	if sqlite.bind_all(st, conv, me) {
+		while sqlite.step(st) == .Row {
+			c: Lms_Chain;
+			id := sqlite.col_blob(st, 0);
+			if id.count == 16 && unseal(d, ad("lms_chains", id), sqlite.col_blob(st, 1), *c) && c.created <= created_by {
+				array_add(*ids, c.id);
+			}
+			crypto.zero(*c);
+		}
+	}
+	sqlite.finalize(st);
+	for ids if !sqlite.run(d.sql, "UPDATE lms_chains SET state = 2 WHERE conversation = ? AND sender = ? AND id = ?;", conv, me, cast([]u8) it) return false;
+	return true;
 }
 
 // group_send sends body under our sender key in a group. A new key (the first send, after the members
@@ -944,6 +1049,7 @@ forget_own_sender_key :: (db: *sqlite.DB, r: *Request, conv: []u8) -> bool {
 // message of their pairwise session; then the Group packet. One transaction, as commit_sent.
 group_send :: (d: *Db, r: *Request, conv: []u8, body: []u8) {
 	db := d.sql;
+	if lms_members(d, r, conv) { group_send_lms(d, r, conv, body); return; }
 	if body.count + 1 > r.conv.limit - GROUP_OVERHEAD { r.result = .Too_Long; return; }
 	me := key(r.conv.carrier, r.conv.me);
 	members := members_key(r.members);
@@ -1030,9 +1136,260 @@ group_send :: (d: *Db, r: *Request, conv: []u8, body: []u8) {
 	array_add(*r.packets, copy_string(xx packet));
 }
 
+// lms_members: a group send uses an LMS chain (FEDERATED.md 16.5) when we can make one (an installation home and ready suite 2
+// keys) and every member we have a session with has a suite 2 one, whose BLINCS key checks the chain's record. Otherwise the
+// chain is an Ed25519 one as before: a suite 1 member can't read an LMS chain, and nothing else is made with Ed25519.
+lms_members :: (d: *Db, r: *Request, conv: []u8) -> bool {
+	if !r.me.lms.ok || !r.me.v2.present return false;
+	any := false;
+	for m: r.members {
+		st := sqlite.prepare(d.sql, "SELECT suite FROM sessions WHERE conversation = ? AND peer = ? ORDER BY updated DESC LIMIT 1;");
+		suite := 0;
+		if sqlite.bind_all(st, conv, key(r.conv.carrier, m)) && sqlite.step(st) == .Row suite = sqlite.col_int(st, 0);
+		sqlite.finalize(st);
+		if suite == 0 continue;
+		if suite != 2 return false;
+		any = true;
+	}
+	return any;
+}
+
+// gift_to_member seals gift (an encoded Body) to member m over our newest session with them and puts the packet in r.packets and
+// the outbox. given is false for a member we have no session with; ok is false when it failed (r.result says Too_Long if so).
+gift_to_member :: (d: *Db, r: *Request, conv: []u8, m: string, gift: []u8) -> given: bool, ok: bool {
+	db := d.sql;
+	st := sqlite.prepare(db, "SELECT id, state FROM sessions WHERE conversation = ? AND peer = ? ORDER BY updated DESC LIMIT 1;");
+	s: Session;
+	found := sqlite.bind_all(st, conv, key(r.conv.carrier, m)) && sqlite.step(st) == .Row && unseal(d, ad("sessions", sqlite.col_blob(st, 0)), sqlite.col_blob(st, 1), *s);
+	sqlite.finalize(st);
+	defer crypto.zero(*s);
+	if !found return false, true;
+	p: Packet;
+	p.limit = r.conv.limit;
+	if gift.count + 1 > p.limit - MSG_PREFIX_BYTES - HEADER_BYTES - TAG_BYTES { r.result = .Too_Long; return false, false; }
+	pt := pad(gift, p.limit - MSG_PREFIX_BYTES - HEADER_BYTES - TAG_BYTES);
+	head: [2]u8 = .[VERSION, xx Kind.Msg];
+	memcpy(p.data.data, head.data, 2);
+	memcpy(p.data.data + 2, s.id.data, 16);
+	p.count = MSG_PREFIX_BYTES;
+	ok := encrypt(*s, pt, *p);
+	crypto.zero(pt);
+	packet := bytes(*p);
+	ok = ok && sqlite.run(db, "UPDATE sessions SET state = ?, updated = ? WHERE id = ?;", seal(d, ad("sessions", s.id), *s), now_ms(), cast([]u8) s.id)
+		&& store_plaintext(d, crypto.blake3(packet), "", gift, conv, r.conv.me)
+		&& sqlite.run(db, "INSERT INTO outbox(hash, conversation, packet) VALUES(?, ?, ?);", cast([]u8) crypto.blake3(packet), conv, packet);
+	if ok array_add(*r.packets, copy_string(xx packet));
+	return true, ok;
+}
+
+// chain_request_send asks the one member in r.members for a new chain, as our receiver dropped theirs for a reused leaf.
+chain_request_send :: (d: *Db, r: *Request, conv: []u8, body: []u8) {
+	if r.members.count != 1 { r.result = .Failed; return; }
+	if !sqlite.exec(d.sql, "BEGIN;") { r.result = .Failed; return; }
+	given, ok := gift_to_member(d, r, conv, r.members[0], body);
+	if !ok || !given { sqlite.exec(d.sql, "ROLLBACK;"); if r.result == .Ok r.result = ifx ok then .No_Session else .Failed; return; }
+	if !sqlite.exec(d.sql, "COMMIT;") { sqlite.exec(d.sql, "ROLLBACK;"); r.result = .Failed; return; }
+	r.packet = copy_string(r.packets[0]);
+}
+
+// group_send_lms sends body under our LMS chain for this member set. A new chain (first send, members changed, a leaf budget or
+// expiry reached, or a state file we can't trust) is made first, signed once by BLINCS, and given to every member we have a
+// session with; the message is then signed with LMS, which writes the chain's counter to disk before the signature exists.
+group_send_lms :: (d: *Db, r: *Request, conv: []u8, body: []u8) {
+	db := d.sql;
+	if body.count + 1 > r.conv.limit - GROUP_LMS_OVERHEAD { r.result = .Too_Long; return; }
+	home := r.me.lms;
+	me := key(r.conv.carrier, r.conv.me);
+	members := members_key(r.members);
+	now := now_s();
+	c: Lms_Chain;
+	defer crypto.zero(*c);
+	l: *crypto.Lms;
+	st := sqlite.prepare(db, "SELECT id, sealed FROM lms_chains WHERE conversation = ? AND sender = ? AND members = ? AND state = 0 ORDER BY updated DESC LIMIT 1;");
+	have := sqlite.bind_all(st, conv, me, cast([]u8) members) && sqlite.step(st) == .Row
+		&& unseal(d, ad("lms_chains", sqlite.col_blob(st, 0)), sqlite.col_blob(st, 1), *c);
+	sqlite.finalize(st);
+	if have {
+		le: crypto.Lms_Error;
+		l, le = lms_handle(d, home, c.id);
+		// Rotation: the tree is used up, the expiry is near, or the state file can't be trusted. A state that won't open is
+		// never reset; the chain ends with its unused leaves.
+		if !l || crypto.lms_next(l.*) >= crypto.LMS_LEAVES || now + LMS_ROTATE_MARGIN >= c.expiry {
+			sqlite.run(db, "UPDATE lms_chains SET state = 2 WHERE conversation = ? AND sender = ? AND id = ?;", conv, me, cast([]u8) c.id);
+			lms_release(d, c.id);
+			have = false;
+		} else if crypto.lms_next(l.*) >= LMS_PREBUILD_USED || now >= c.created + LMS_PREBUILD_AGE lms_prebuild(d, home);
+	}
+	if !sqlite.exec(db, "BEGIN;") { r.result = .Failed; return; }
+	ok := true;
+	if !have {
+		c = .{};
+		ok = lms_new_chain(d, home, *c, now);
+		if ok {
+			l = lms_handle(d, home, c.id);
+			ok = l != null;
+		}
+		if ok {
+			sig, sok := lms_chain_sign(r.me, binding(r.conv, r.conv.me, ""), *c);
+			ok = sok;
+			gift := encode_body(.{content = .Sender_Key_Lms, text = lms_chain_body(c, sig)});
+			given := 0;
+			for m: r.members {
+				if !ok break;
+				g: bool;
+				g, ok = gift_to_member(d, r, conv, m, gift);
+				if g given += 1;
+			}
+			if ok && !given { sqlite.exec(db, "ROLLBACK;"); r.result = .No_Session; return; }
+		}
+		if !ok {
+			sqlite.exec(db, "ROLLBACK;");
+			if r.result == .Ok r.result = .Failed;
+			for r.packets free(it);
+			r.packets.count = 0;
+			return;
+		}
+		lms_prune(home.dir, now);
+	}
+	p: Packet;
+	p.limit = r.conv.limit;
+	pt := pad(body, p.limit - GROUP_LMS_OVERHEAD);
+	defer crypto.zero(pt);
+	sealed := group_seal_lms(*c, l.*, binding(r.conv, r.conv.me, ""), pt, *p);
+	if !sealed {
+		// The state file couldn't take the counter, so no signature exists: this chain is doubtful and ends, and the next send starts another.
+		sqlite.exec(db, "ROLLBACK;");
+		sqlite.run(db, "UPDATE lms_chains SET state = 2 WHERE conversation = ? AND sender = ? AND id = ?;", conv, me, cast([]u8) c.id);
+		lms_release(d, c.id);
+		r.result = .Failed;
+		for r.packets free(it);
+		r.packets.count = 0;
+		return;
+	}
+	packet := bytes(*p);
+	r.detached = is_detached(db, r, conv, packet.count);
+	ok = sqlite.run(db, "INSERT OR REPLACE INTO lms_chains(conversation, sender, id, sealed, members, updated, state) VALUES(?, ?, ?, ?, ?, ?, 0);",
+			conv, me, cast([]u8) c.id, seal(d, ad("lms_chains", c.id), *c), cast([]u8) members, now_ms())
+		&& store_plaintext(d, crypto.blake3(packet), in_place_target(r), body, conv, r.conv.me)
+		&& sqlite.run(db, "INSERT INTO outbox(hash, conversation, packet, replaces, silent) VALUES(?, ?, ?, nullif(?, X''), ?);", cast([]u8) crypto.blake3(packet), conv, packet, cast([]u8) in_place_target(r), r.silent || r.detached)
+		&& outbox_files(db, crypto.blake3(packet), r.uploads)
+		&& sqlite.exec(db, "COMMIT;");
+	if !ok {
+		// A signature exists whose chain position wasn't saved: its message key must never seal another message, so the chain ends.
+		sqlite.exec(db, "ROLLBACK;");
+		sqlite.run(db, "UPDATE lms_chains SET state = 2 WHERE conversation = ? AND sender = ? AND id = ?;", conv, me, cast([]u8) c.id);
+		lms_release(d, c.id);
+		r.result = .Failed;
+		for r.packets free(it);
+		r.packets.count = 0;
+		return;
+	}
+	r.packet = copy_string(xx packet);
+	array_add(*r.packets, copy_string(xx packet));
+}
+
+// lms_new_chain starts a chain: the spare tree if one is built, else a new one (seconds). The caller binds and gives it,
+// and finds its open handle with lms_handle.
+lms_new_chain :: (d: *Db, home: Lms_Home, c: *Lms_Chain, now: s64) -> bool {
+	spare: Lms_Spare;
+	got := false;
+	if take_spare(d, home, *spare) {
+		got = true;
+		c.id, c.pub = spare.id, spare.pub;
+		free(spare.dir);
+	}
+	if !got {
+		crypto.random_bytes(c.id);
+		gen, pub, ok := crypto.lms_generate(lms_path(home, c.id), home.install, c.id);
+		if !ok return false;
+		lms_adopt(d, c.id, gen);
+		c.pub = pub;
+	}
+	crypto.random_bytes(c.ck);
+	c.created, c.expiry = now, now + LMS_CHAIN_SECONDS;
+	return true;
+}
+
+// take_spare hands over the prebuilt tree for home, if there is one.
+take_spare :: (d: *Db, home: Lms_Home, out: *Lms_Spare) -> bool {
+	locks.guard(*d.mu);
+	if !d.spare.ok || d.spare.dir != home.dir return false;
+	out.* = d.spare;
+	d.spare = .{};
+	return true;
+}
+
+// lms_spare_ready is whether a prebuilt tree waits (for the tests).
+#scope_export
+lms_spare_ready :: (d: *Db) -> bool {
+	locks.guard(*d.mu);
+	return d.spare.ok;
+}
+#scope_file
+
+Prebuild :: struct { d: *Db; dir: string; install: [32]u8; }
+
+// lms_prebuild builds the next chain's tree on a thread of its own, so a rotation finds it ready: building takes seconds,
+// and the database thread serves every conversation. One at a time, and none while one waits.
+lms_prebuild :: (d: *Db, home: Lms_Home) {
+	if atomic_load(*d.prebuilding) return;
+	{
+		locks.guard(*d.mu);
+		if d.spare.ok && d.spare.dir == home.dir return;
+	}
+	if d.prebuild { thread_deinit(d.prebuild); free(d.prebuild); d.prebuild = null; }
+	job := New(Prebuild);
+	job.d, job.dir, job.install = d, copy_string(home.dir), home.install;
+	atomic_store(*d.prebuilding, 1);
+	d.prebuild = New(Thread);
+	d.prebuild.data = job;
+	thread_init(d.prebuild, (t: *Thread) -> s64 {
+		job := cast(*Prebuild) t.data;
+		d := job.d;
+		home := Lms_Home.{job.dir, job.install, true};
+		id: [16]u8;
+		crypto.random_bytes(id);
+		l, pub, ok := crypto.lms_generate(lms_path(home, id), home.install, id);
+		if ok {
+			crypto.lms_close(*l);
+			locks.guard(*d.mu);
+			free(d.spare.dir);
+			d.spare = .{true, copy_string(job.dir), id, pub};
+		}
+		free(job.dir);
+		free(job);
+		atomic_store(*d.prebuilding, 0);
+		return 0;
+	});
+	thread_start(d.prebuild);
+}
+
+// lms_prune removes state files (and leftover temporary ones) untouched for three days: a chain lives one, so nothing signs
+// from them. A prebuilt spare that old simply fails to open and a new tree is made.
+lms_prune :: (dir: string, now: s64) {
+	old: [..]string;
+	old.allocator = temp;
+	visit_files(dir, false, *old, (info: *File_Visit_Info, old: *[..]string) {
+		if ends_with(info.full_name, ".lms") || ends_with(info.full_name, ".tmp") array_add(old, copy_string(info.full_name,, temp));
+	});
+	for old {
+		modified, _, ok := file_modtime_and_size(it);
+		if ok && now - to_milliseconds(modified) / 1000 > 3 * LMS_CHAIN_SECONDS file_delete(it);
+	}
+}
+
 // store_sender_key keeps a chain a member gave us over our pairwise session (a Sender_Key message).
 store_sender_key :: (d: *Db, r: *Request, conv: []u8, from: []u8) -> bool {
 	if r.content != .Sender_Key return true;
+	if r.chain_request return end_own_lms_chains(d, r, conv, now_s() - LMS_REQUEST_MIN_AGE);
+	if r.lms_gift {
+		// The first record of a chain stands: a later copy of its gift (a replay, or the sender's own repeat) never moves its position or undoes a drop.
+		c, ok := lms_chain_of(r.out_text);
+		defer crypto.zero(*c);
+		c.created = now_s();
+		return ok && sqlite.run(d.sql, "INSERT OR IGNORE INTO lms_chains(conversation, sender, id, sealed, updated) VALUES(?, ?, ?, ?, ?);",
+			conv, from, cast([]u8) c.id, seal(d, ad("lms_chains", c.id), *c), now_ms());
+	}
 	k := sender_key_of(r.out_text);
 	defer crypto.zero(*k);
 	return sqlite.run(d.sql, "INSERT OR REPLACE INTO sender_keys(conversation, sender, id, sealed, updated) VALUES(?, ?, ?, ?, ?);",
@@ -1072,6 +1429,61 @@ receive_group :: (d: *Db, r: *Request, conv: []u8, from: []u8, hash: [32]u8) {
 		&& (ifx skipped_key then sqlite.run(db, "DELETE FROM skipped WHERE session = ? AND dh = ? AND n = ?;", cast([]u8) id, cast([]u8) dh, cast(s64) n)
 			else sqlite.run(db, "UPDATE sender_keys SET sealed = ?, updated = ? WHERE conversation = ? AND sender = ? AND id = ?;", seal(d, ad("sender_keys", id), *next), now_ms(), conv, from, cast([]u8) id)
 				&& store_skipped(d, id, skipped))
+		&& store_plaintext(d, hash, r.delivery, body, conv, r.from, r.order, r)
+		&& sqlite.exec(db, "COMMIT;");
+	for * skipped crypto.zero(*it.mk);
+	if !ok { sqlite.exec(db, "ROLLBACK;"); r.result = .Failed; }
+}
+
+// receive_group_lms opens a Group_Lms packet with the LMS chain its sender gave us. The signature is checked first, so
+// everything after it is from the chain's key. A leaf (q) used for two different packets is the reuse FEDERATED.md 16.5 warns of
+// (a copied or restored key signing twice): the chain is dropped and nothing from it opens again.
+receive_group_lms :: (d: *Db, r: *Request, conv: []u8, from: []u8, hash: [32]u8) {
+	db := d.sql;
+	packet: []u8 = xx r.packet;
+	id, n, leaf, ok := parse_group_lms(packet);
+	if !ok || leaf < 0 || leaf >= crypto.LMS_LEAVES { r.result = .Undecryptable; return; }
+	c: Lms_Chain;
+	defer crypto.zero(*c);
+	st := sqlite.prepare(db, "SELECT sealed, state FROM lms_chains WHERE conversation = ? AND sender = ? AND id = ?;");
+	found := sqlite.bind_all(st, conv, from, cast([]u8) id) && sqlite.step(st) == .Row && unseal(d, ad("lms_chains", id), sqlite.col_blob(st, 0), *c);
+	state := ifx found then sqlite.col_int(st, 1) else 0;
+	sqlite.finalize(st);
+	if !found { r.result = ifx r.from == r.conv.me then .Undecryptable else .No_Session; return; }
+	// A dropped chain (state 1) opens nothing more. One its sender ended (2) still opens what it sent before.
+	if state == 1 || !group_lms_verify(*c, packet) { r.result = .Undecryptable; return; }
+	if r.time > 0 && r.time / 1000 > c.expiry + LMS_EXPIRY_SLACK { r.result = .Undecryptable; return; }
+	st = sqlite.prepare(db, "SELECT hash FROM lms_seen WHERE conversation = ? AND sender = ? AND id = ? AND q = ?;");
+	reused := false;
+	if sqlite.bind_all(st, conv, from, cast([]u8) id, cast(s64) leaf) && sqlite.step(st) == .Row reused = !same(sqlite.col_blob(st, 0), hash);
+	sqlite.finalize(st);
+	if reused {
+		sqlite.run(db, "UPDATE lms_chains SET state = 1 WHERE conversation = ? AND sender = ? AND id = ?;", conv, from, cast([]u8) id);
+		r.result = .Chain_Reused;
+		return;
+	}
+	bind := binding(r.conv, r.from, "");
+	pt := NewArray(packet.count - GROUP_LMS_OVERHEAD, u8,, temp);
+	defer crypto.zero(pt);
+	dh: [32]u8;
+	memcpy(dh.data, id.data, 16);
+	st = sqlite.prepare(db, "SELECT sealed FROM skipped WHERE session = ? AND dh = ? AND n = ?;");
+	mk: [32]u8;
+	defer crypto.zero(*mk);
+	skipped_key := sqlite.bind_all(st, cast([]u8) id, cast([]u8) dh, cast(s64) n) && sqlite.step(st) == .Row && unseal(d, skipped_ad(id, dh, n), sqlite.col_blob(st, 0), *mk);
+	sqlite.finalize(st);
+	next := c;
+	defer crypto.zero(*next);
+	skipped: [..]Skipped;
+	skipped.allocator = temp;
+	if !skipped_key mk, ok = chain_advance(id, *next.n, *next.ck, n, *skipped);
+	body: []u8;
+	if !ok || !group_open_lms(mk, bind, packet, pt) || !opened(r, pt, *body) || r.content == .Sender_Key || r.content == .Bottle_Key { r.result = .Undecryptable; return; }
+	ok = sqlite.exec(db, "BEGIN;")
+		&& (ifx skipped_key then sqlite.run(db, "DELETE FROM skipped WHERE session = ? AND dh = ? AND n = ?;", cast([]u8) id, cast([]u8) dh, cast(s64) n)
+			else sqlite.run(db, "UPDATE lms_chains SET sealed = ?, updated = ? WHERE conversation = ? AND sender = ? AND id = ?;", seal(d, ad("lms_chains", id), *next), now_ms(), conv, from, cast([]u8) id)
+				&& store_skipped(d, id, skipped))
+		&& sqlite.run(db, "INSERT OR IGNORE INTO lms_seen(conversation, sender, id, q, hash) VALUES(?, ?, ?, ?, ?);", conv, from, cast([]u8) id, cast(s64) leaf, cast([]u8) hash)
 		&& store_plaintext(d, hash, r.delivery, body, conv, r.from, r.order, r)
 		&& sqlite.exec(db, "COMMIT;");
 	for * skipped crypto.zero(*it.mk);
@@ -1250,7 +1662,12 @@ query_int :: (db: *sqlite.DB, sql: string, args: ..Any) -> s64 {
 	return v;
 }
 
-now_ms :: () -> s64 { return to_milliseconds(current_time_consensus()); }
+#scope_export
+// clock_offset_ms moves this module's clock: the tests set it to cross a chain's expiry without waiting a day.
+clock_offset_ms: s64;
+now_ms :: () -> s64 { return to_milliseconds(current_time_consensus()) + clock_offset_ms; }
+now_s :: () -> s64 { return now_ms() / 1000; }
+#scope_file
 
 loop :: (d: *Db) {
 	if d.path != ":memory:" make_directory_if_it_does_not_exist(path_strip_filename(d.path), recursive = true);
