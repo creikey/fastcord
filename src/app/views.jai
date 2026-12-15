@@ -949,6 +949,23 @@ channel_sidebar :: (gid: dc.Snowflake) {
 	line := ui.box("hline", .Draw_Background);
 	line.semantic_size = .[ui.pct(1), ui.px(1)];
 	line.style.bg = T("--border-subtle");
+	if on_lowered_server() {
+		// FEDERATED.md 16.9: one quiet row, there as long as the server stays on v1, with no popup or toast.
+		bar := row("lowered");
+		bar.semantic_size = .[ui.pct(1), ui.px(40)];
+		{ ui.parent(bar); defer ui.pop_parent();
+			spacer(.X, 12);
+			icon("warn", "warning", 16, T("--status-warning"));
+			spacer(.X, 6);
+			p := ui.box(L("Lowered-security v1 server: ask its owner to update.##lowered"), .Draw_Text | .Wrap_Text);
+			p.semantic_size = .[ui.fill(), ui.text_size()];
+			p.style.font = F(.Normal);
+			p.style.font_size = 12;
+			p.style.line_height = 16;
+			p.style.text_color = T("--text-muted");
+			spacer(.X, 12);
+		}
+	}
 
 	list := ui.box("channels", .Scroll_Y | .Clip);
 	list.semantic_size = .[ui.pct(1), ui.fill()];

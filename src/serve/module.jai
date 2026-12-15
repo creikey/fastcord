@@ -61,6 +61,7 @@ Server :: struct {
 	unfurl_thread: *Thread;
 	proxy_protocol: bool; // -proxy-protocol: a proxy in front says who each connection is (proxy_header_read).
 	unfurl_any_address: bool; // Tests only: let link previews fetch from this machine.
+	legacy_login: bool; // Tests only: act as a server that predates suite 2 logins: no SUITES_PATH, no BLINCS login.
 	// Tests only: with record_misses set, the requests answered with a bare 404 (no route for them), under
 	// misses_mu, a leaf lock.
 	record_misses: bool;
@@ -320,6 +321,13 @@ parse_invite :: (url: string) -> Invite, bool {
 	return inv, inv.host.count > 0;
 }
 
+Login_Info :: struct {
+	v2_server: bool; // The server says it takes suite 2 logins.
+	sent2: bool;     // The login request carried the moved log.
+}
+
+SUITES_PATH :: "/api/v9/fc/suites";
+
 // member_login is the member's half of POST /api/v9/fc/login: dial the invite's server under its pin, sign
 // over this connection's exporter, and get a session token (context.allocator). On failure the token is
 // empty and status and message say why (status 0: the server couldn't be reached). Blocks for the
@@ -330,23 +338,46 @@ parse_invite :: (url: string) -> Invite, bool {
 // instead of 7856, and must send its log, which names those keys (Move2, or Genesis2 for a native identity); the
 // server refuses SLH-DSA logins of an identity whose log has moved. A native identity has no suite 1 keys: k is
 // only read for a moved one, so pass an empty Keypair with the root set.
-member_login :: (inv: Invite, k: keys.Keypair, name: string, log_update: []u8 = .[], k2: *suite2.Keys2 = null) -> token: string, status: int, message: string {
-	use2 := k2 != null && k2.cache.count == crypto.BLINCS_CACHE_BYTES && log_update.count > 0;
+//
+// Which suite logs in is the server's to say, through SUITES_PATH, and never a guess (FEDERATED.md 16.9). A server
+// that takes suite 2 gets it when k2 and log_update are ready, else the v1 login (the move to suite 2 is still
+// running: log in first). One that doesn't gets the v1 login too, with v1_update (update_v1 of the log) as its
+// history, and the answer's v2_server is false so the app can warn. moved_seen says this server already saw our
+// moved log: it is never sent a v1 login again, and one that no longer takes suite 2 is refused with status 0.
+// info.sent2 says the request carried the moved log, so the caller records moved_seen for this server.
+member_login :: (inv: Invite, k: keys.Keypair, name: string, log_update: []u8 = .[], k2: *suite2.Keys2 = null, v1_update: []u8 = .[], moved_seen := false) -> token: string, status: int, message: string, info: Login_Info {
+	info: Login_Info;
+	ready2 := k2 != null && k2.cache.count == crypto.BLINCS_CACHE_BYTES && log_update.count > 0;
 	tcp, derr := netio.dial_tcp(inv.host, inv.port);
-	if derr != .None return "", 0, "Couldn't reach the server.";
+	if derr != .None return "", 0, "Couldn't reach the server.", info;
 	under := netio.tcp_stream(tcp);
 	session, _, terr := tls.connect(under, .{alpn = .[ALPN], server_name = hex(inv.id,, temp), pin = inv.pin});
 	if !session {
 		netio.close(under);
-		return "", 0, ifx terr == .Untrusted_Certificate then "The server's certificate doesn't match the invite." else "Couldn't reach the server.";
+		return "", 0, ifx terr == .Untrusted_Certificate then "The server's certificate doesn't match the invite." else "Couldn't reach the server.", info;
 	}
 	defer tls.close(session);
+	h: http.H1_Conn;
+	http.h1_init(*h, tls.stream(session),, temp);
+	defer http.h1_destroy(*h, false);
+	{
+		resp, err := http.h1_round_trip(*h, .{method = "GET", path = SUITES_PATH, authority = hex(inv.id,, temp)},, temp);
+		if err != .None return "", 0, "Couldn't reach the server.", info;
+		v, _ := etf.from_json(cast(string) resp.body,, temp);
+		list: etf.Value;
+		if resp.status == 200 && v.kind == .Map list = etf.map_get(v.map, "login");
+		if list.kind == .List for list.list if it.kind == .Int && it.i == 2 info.v2_server = true;
+	}
+	use2 := ready2 && info.v2_server;
+	if !use2 && moved_seen return "", 0, ifx ready2 then "This server took our new keys before and now only asks for the old ones: refused, since that could be a downgrade." else "This server has our new keys on record, which aren't ready yet.", info;
+	send_log := ifx !use2 && ready2 then v1_update else log_update;
+	info.sent2 = use2;
 	msg, ok := login_message(session, inv.id);
-	if !ok return "", 0, "Couldn't reach the server.";
+	if !ok return "", 0, "Couldn't reach the server.", info;
 	sig: []u8;
 	if use2 {
 		s, sok := crypto.blincs_sign(k2.signing, k2.signing_pub, login_message2(msg), k2.cache);
-		if !sok return "", 0, "Couldn't sign the login.";
+		if !sok return "", 0, "Couldn't sign the login.", info;
 		sig = NewArray(crypto.BLINCS_SIGNATURE_BYTES, u8,, temp);
 		memcpy(sig.data, s.data, sig.count);
 	} else {
@@ -355,8 +386,8 @@ member_login :: (inv: Invite, k: keys.Keypair, name: string, log_update: []u8 = 
 	b := etf.map_builder(7,, temp);
 	etf.map_put(*b, "root", etf.vstring(hex(ifx use2 then k2.root else k.root,, temp)));
 	etf.map_put(*b, "signing_pub", etf.vstring(ifx use2 then hex(k2.signing_pub,, temp) else hex(k.signing_pub,, temp)));
-	if log_update.count {
-		etf.map_put(*b, "log", etf.vstring(base64_encode(cast(string) log_update,, temp)));
+	if send_log.count {
+		etf.map_put(*b, "log", etf.vstring(base64_encode(cast(string) send_log,, temp)));
 	} else {
 		p := keys.proof(k, .Signing);
 		proof := NewArray(2, etf.Value,, temp);
@@ -371,20 +402,17 @@ member_login :: (inv: Invite, k: keys.Keypair, name: string, log_update: []u8 = 
 	etf.to_json(etf.vmap(etf.map_done(*b)), *sb);
 	body := builder_to_string(*sb,, temp);
 
-	h: http.H1_Conn;
-	http.h1_init(*h, tls.stream(session),, temp);
-	defer http.h1_destroy(*h, false);
 	req := http.Request.{method = "POST", path = "/api/v9/fc/login", authority = hex(inv.id,, temp), body = cast([]u8) body,
 		headers = .[.{"content-type", "application/json"}, .{"content-length", tprint("%", body.count)}]};
 	resp, err := http.h1_round_trip(*h, req,, temp);
-	if err != .None return "", 0, "Couldn't reach the server.";
+	if err != .None return "", 0, "Couldn't reach the server.", info;
 	v, _ := etf.from_json(cast(string) resp.body,, temp);
 	field := ifx resp.status == 200 then "token" else "message";
 	f: etf.Value;
 	if v.kind == .Map f = etf.map_get(v.map, field);
 	text := ifx f.kind == .String then f.s else "";
-	if resp.status != 200 || !text return "", resp.status, ifx resp.status != 200 && text then copy_string(text) else "The server refused the login.";
-	return copy_string(text), 200, "";
+	if resp.status != 200 || !text return "", resp.status, ifx resp.status != 200 && text then copy_string(text) else "The server refused the login.", info;
+	return copy_string(text), 200, "", info;
 }
 
 // login_message2 is what a BLINCS key signs to log in: BLINCS takes no context, so LOGIN_CONTEXT leads the message.
@@ -615,6 +643,7 @@ login :: (c: *Conn, session: *tls.Session, req: http.Request) -> bool {
 	p, _ := etf.map_get(v.map, "proof");
 	key_hex := field("signing_pub");
 	suite2_login := key_hex.count == 2 * crypto.BLINCS_PUBLIC_BYTES;
+	if suite2_login && s.legacy_login return json_error(c, 400, 50035, "Invalid Form Body");
 	ok := unhex(field("root"), root) && (ifx suite2_login then unhex(key_hex, pub2) else unhex(key_hex, pub));
 	update_text, update_ok := base64_decode(field("log"),, temp);
 	update := cast([]u8) update_text;
@@ -915,6 +944,11 @@ conn_requests :: (c: *Conn, session: *tls.Session, plain: bool) {
 		}
 		if req.method == "POST" && req.path == "/api/v9/fc/login" {
 			if !login(c, session, req) return;
+			continue;
+		}
+		if req.method == "GET" && req.path == SUITES_PATH && !c.server.legacy_login {
+			// What a client reads before it logs in: which suites' logins this server takes (FEDERATED.md 16.9).
+			respond(c, 200, "{\"login\": [1, 2]}");
 			continue;
 		}
 		if req.method == "POST" && req.path == "/api/v9/auth/logout" {

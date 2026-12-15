@@ -860,14 +860,33 @@ open_device :: (dir: string, k: keys.Keypair, now_ms: s64, k2: *suite2.Keys2 = n
 // update is what a follower holding sequence `after` (0: nothing) lacks: every later checkpoint, each with
 // its entries, in temp. The format: a u16 count, then each signed checkpoint, a u16 entry count and each
 // entry (u16 length). load reads update(log, 0) back.
-update :: (log: *Log, after: u64) -> []u8 {
+update :: (log: *Log, after: u64) -> []u8 { return update_to(log, after, log.signed.count); }
+
+// update_v1 is update(log, 0) cut before the first checkpoint that holds a suite 2 entry or is signed by a suite 2
+// key: the history a server that predates suite 2 can read (FEDERATED.md 16.9).
+update_v1 :: (log: *Log) -> []u8 {
+	end, start := 0, 0;
+	for log.signed {
+		c := decode_checkpoint(array_view(it, 0, CHECKPOINT_BYTES));
+		if c.signer >= .Signing2 break;
+		bad := false;
+		for e: array_view(log.entries, start, cast(int) c.size - start) if e.count && e[0] >= xx Kind.Genesis2 bad = true;
+		if bad break;
+		start = cast(int) c.size;
+		end = it_index + 1;
+	}
+	return update_to(log, 0, end);
+}
+
+update_to :: (log: *Log, after: u64, until: int) -> []u8 {
 	out: [..]u8;
 	out.allocator = temp;
 	add_u16 :: (v: int) #expand { array_add(*`out, xx (v & 0xFF)); array_add(*`out, xx ((v >> 8) & 0xFF)); }
-	from := cast(int) min(after, cast(u64) log.signed.count);
-	add_u16(log.signed.count - from);
+	from := cast(int) min(after, cast(u64) until);
+	add_u16(until - from);
 	start := 0;
 	for log.signed {
+		if it_index >= until break;
 		c := decode_checkpoint(array_view(it, 0, CHECKPOINT_BYTES));
 		end := cast(int) c.size;
 		if it_index >= from {

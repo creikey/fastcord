@@ -223,6 +223,45 @@ main :: () {
 	status, body = rest("GET", tprint("/api/v9/users/%/e2e-bundle", bob), "", a_token);
 	check(status == 200 && contains(body, bundle), tprint("Alice fetches it: % %", status, body));
 
+	// Logging in across the move to suite 2 (FEDERATED.md 16.9): log in first, fall back on a server that
+	// doesn't take suite 2 and say so, and never send a v1 login to a server that has seen the moved log.
+	{
+		exp := to_milliseconds(current_time_consensus() - APOLLO_TIME_FOR_JAN_1_1970) + 30 * 24 * 3600 * 1000;
+		wk := keys.generate("Wes");
+		wlog, wok := auth.create(wk, exp);
+		winv, _ := serve.parse_invite(serve.invite_url(s, "127.0.0.1", port, serve.first_invite(s)));
+		wtoken, wst, wmsg, winfo := serve.member_login(winv, wk, "Wes");
+		check(wok && wst == 200 && wtoken.count == 64 && !winfo.sent2 && winfo.v2_server, tprint("login before the move: the v1 login is taken: % %", wst, wmsg));
+
+		wk2, werr := suite2.identity_rotate(wk);
+		check(werr == "" && auth.move_to_suite2(*wlog, wk, wk2, exp), "Wes moves to suite 2 in his log");
+		full := auth.update(*wlog, 0);
+		v1 := auth.update_v1(*wlog);
+		prefix, pok := auth.load(wk.root, v1);
+		check(pok && prefix.signed.count > 0 && prefix.signed.count < wlog.signed.count, "update_v1 stops before the move");
+
+		// An old-style server: no suites list, no BLINCS login. It hasn't seen the moved log, so the v1 login stands.
+		s.legacy_login = true;
+		_, wst, wmsg, winfo = serve.member_login(winv, wk, "Wes", full, *wk2, .[], false);
+		check(wst == 200 && !winfo.v2_server && !winfo.sent2, tprint("an old server gets the v1 login: % %", wst, wmsg));
+		_, wst, wmsg, winfo = serve.member_login(winv, wk, "Wes", full, *wk2, v1, false);
+		check(wst == 200 && !winfo.v2_server && !winfo.sent2, tprint("also with the log cut before the move: % %", wst, wmsg));
+
+		s.legacy_login = false;
+		_, wst, wmsg, winfo = serve.member_login(winv, wk, "Wes", full, *wk2, v1, false);
+		check(wst == 200 && winfo.v2_server && winfo.sent2, tprint("a server that takes suite 2 gets it: % %", wst, wmsg));
+
+		// It has seen the moved log: when it stops taking suite 2, or the new keys aren't ready, no v1 login goes out.
+		s.legacy_login = true;
+		wtoken, wst, wmsg, winfo = serve.member_login(winv, wk, "Wes", full, *wk2, v1, true);
+		check(wst == 0 && !wtoken && !winfo.sent2 && contains(wmsg, "downgrade"), tprint("a v1 login to a server that took suite 2 is refused: % %", wst, wmsg));
+		s.legacy_login = false;
+		wtoken, wst, wmsg, winfo = serve.member_login(winv, wk, "Wes", v1, null, v1, true);
+		check(wst == 0 && !wtoken && !winfo.sent2 && contains(wmsg, "aren't ready"), tprint("so is one before the new keys are ready: % %", wst, wmsg));
+		_, wst, wmsg, winfo = serve.member_login(winv, wk, "Wes", full, *wk2, v1, true);
+		check(wst == 200 && winfo.sent2, tprint("and suite 2 still works: % %", wst, wmsg));
+	}
+
 	// Suite 2 bundles: a Hello checked in full, a pool of single-use sets handed out once each, then the last-resort one.
 	{
 		exp := to_milliseconds(current_time_consensus() - APOLLO_TIME_FOR_JAN_1_1970) + 30 * 24 * 3600 * 1000;

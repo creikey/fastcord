@@ -16,6 +16,8 @@ Hosted_Server :: struct {
 	retry_at: float64; // When a failed login of a joined server is tried again; 0 when none is due.
 	key_root: string;  // The keypair (root, hex) chosen for this server in Settings > Keys; "" for the default.
 	forget: bool;      // Remove Server: dropped, without contacting it, once a login in flight ends.
+	moved_seen: bool;  // This server has seen our suite 2 log: it is never sent a v1 login again (FEDERATED.md 16.9). Kept in settings.json.
+	lowered: bool;     // The server doesn't take suite 2 logins, so we log in with the old keys and warn (set by the login thread).
 	backoff: float64;
 	// What mirror_presence last told status_client, which a re-login replaces.
 	status_sent: dc.Status;
@@ -27,12 +29,13 @@ hosted: [..]*Hosted_Server;
 
 // hosted_join adds a server by invite and logs in on a thread. False, with the reason, on a bad invite
 // or one already joined.
-hosted_join :: (url: string) -> bool, string {
+hosted_join :: (url: string, moved_seen := false) -> bool, string {
 	inv, ok := serve.parse_invite(url);
 	if !ok return false, L("That isn't a valid fastcord invite.");
 	for hosted if it.inv.id_hex == inv.id_hex return false, L("You're already in that server.");
 	h := New(Hosted_Server);
 	h.invite = copy_string(url);
+	h.moved_seen = moved_seen;
 	h.inv = serve.parse_invite(h.invite);
 	me := "";
 	if app.discord && app.discord.store.ready me = dc.user_name(*app.discord.store, app.discord.store.me);
@@ -186,8 +189,8 @@ hosted_invites :: () -> []string {
 }
 
 // names: each server's last known name by server ID, drawn while it is down.
-hosted_restore :: (invites: []string, names: *Table(string, string)) {
-	for invites if hosted_join(it) {
+hosted_restore :: (invites: []string, names: *Table(string, string), moved: *Table(string, string) = null) {
+	for invites if hosted_join(it, moved != null && table_find_pointer(moved, serve.parse_invite(it).id_hex) != null) {
 		h := hosted[hosted.count - 1];
 		h.joined = true;
 		title := table_find_pointer(names, h.inv.id_hex);
@@ -200,6 +203,14 @@ hosted_keys_restore :: (chosen: *Table(string, string)) {
 		root := table_find_pointer(chosen, it.inv.id_hex);
 		if root it.key_root = copy_string(root.*);
 	}
+}
+
+// hosted_moved_snapshot: the servers that have seen our moved log, by server ID.
+hosted_moved_snapshot :: () -> Table(string, string) {
+	out: Table(string, string);
+	out.allocator = temp;
+	for hosted if it.moved_seen && !it.forget table_set(*out, it.inv.id_hex, "2");
+	return out;
 }
 
 hosted_keys_snapshot :: () -> Table(string, string) {
@@ -322,6 +333,12 @@ hosted_invite_address :: () -> dc.Hosted {
 // Whether the selected connection is a self-hosted server, which has no DMs or friends yet.
 on_hosted :: () -> bool { return app.client && app.client.cfg.hosted.host != ""; }
 
+// Whether the selected server logged us in with v1 keys because it doesn't take suite 2 (FEDERATED.md 16.9).
+on_lowered_server :: () -> bool {
+	for hosted if app.client && it.client == app.client return it.lowered;
+	return false;
+}
+
 // The client to load url through. A hosted client sends every request to its own server, so only URLs on
 // that server (host = its ID, as serve writes them) go through it; Discord's CDN and assets go through Discord's,
 // and while a hosted server is selected with no Discord login, nowhere (null): they load offline or not at all.
@@ -389,22 +406,39 @@ hosted_login :: (h: *Hosted_Server) {
 	while !atomic_load(*idk.done) sleep_milliseconds(50);
 	i := identity_for(h.key_root);
 	if i >= 0 {
-		// The move to suite 2 changes who the log names to log in: wait for it, a few seconds when the keys were made.
-		while identity_on_disk && (idk.v2[i].status == .None || idk.v2[i].status == .Working) sleep_milliseconds(100);
-		k := idk.list[i];
-		k2 := identity_k2(i);
-		update: []u8;
-		if k.rotated || k2 {
-			// Read from disk: a key job may be replacing idk.logs on the UI thread.
-			log, st := auth.read_log(app_data_dir("keys"), k.root);
-			if st == .Ok update = auth.update(*log, 0);
-			auth.free_log(*log);
-		}
-		if (k.rotated || k2) && !update.count {
-			h.error = copy_string(L("This identity's authority log can't be read. See Settings > Keys."));
-		} else {
-			token, status, message := serve.member_login(h.inv, k, h.name, update, k2);
+		// Log in first (FEDERATED.md 16.9): the move to suite 2 runs on in the background, and a server that has
+		// never seen our moved log takes the v1 login meanwhile. One that has can't, so that login waits for the move.
+		move_running :: (i: int) -> bool { return identity_on_disk && (idk.v2[i].status == .None || idk.v2[i].status == .Working); }
+		while h.moved_seen && move_running(i) sleep_milliseconds(100);
+		for attempt: 0..1 {
+			k := idk.list[i];
+			k2 := identity_k2(i);
+			update, v1_update: []u8;
+			if k.rotated || k2 {
+				// Read from disk: a key job may be replacing idk.logs on the UI thread.
+				log, st := auth.read_log(app_data_dir("keys"), k.root);
+				if st == .Ok {
+					update = auth.update(*log, 0);
+					if k.rotated v1_update = auth.update_v1(*log); // An unrotated identity's v1 login sends a key proof.
+				}
+				auth.free_log(*log);
+			}
+			if (k.rotated || k2) && !update.count {
+				h.error = copy_string(L("This identity's authority log can't be read. See Settings > Keys."));
+				break;
+			}
+			token, status, message, info := serve.member_login(h.inv, k, h.name, ifx k2 then update else v1_update, k2, v1_update, h.moved_seen);
 			h.token, h.status, h.error = token, status, copy_string(message);
+			if info.sent2 h.moved_seen = true;
+			if status == 200 h.lowered = !info.v2_server;
+			// A v1 login refused by a server that takes suite 2: it may already hold our moved log, from another
+			// device. Wait for our move and try once with the new keys.
+			if status == 401 && attempt == 0 && info.v2_server && !info.sent2 && move_running(i) {
+				while move_running(i) sleep_milliseconds(100);
+				free(h.error);
+				continue;
+			}
+			break;
 		}
 	} else if idk.problems.count {
 		h.error = copy_string(L("Your keys can't be opened. See Settings > Keys."));
