@@ -1,10 +1,13 @@
 # Runs on system_messages.jsonl. System messages read as the client's one-line notices (checked in the
 # shot): boosts (with no Boost prompt), a channel follow, a thread created, stage events and Discovery.
-# A join has "Wave to say hi!", and a newcomer's sprout opens a popout with Mention.
+# A join has "Wave to say hi!", its reactions and, on hover, the reaction toolbar; and a newcomer's sprout opens a popout with Mention.
 wait 5
 settle 1
 expect_visible "Wave to say hi!"
 shot build/ui-system_messages.png
+move 700 473
+wait 1
+shot build/ui-system_messages-hover.png
 # the sprout after Sam's name
 click 490 588
 wait 5

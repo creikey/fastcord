@@ -1710,7 +1710,19 @@ message_row :: (m: *dc.Message, in_group: bool, new_day: bool, show_new: bool, s
 			system_notice(m);
 			if m.kind == MSG_POLL_RESULT poll_result_card(m);
 			if m.kind == MSG_MEMBER_JOIN wave_button(m);
+			if m.reactions && chat_pref(13) { // join messages collect reactions too
+				rr := row("rxrow");
+				rr.semantic_size = .[ui.pct(1), ui.children()];
+				ui.parent(rr); defer ui.pop_parent();
+				spacer(.X, notice_gutter());
+				rc := ui.box("rxcol");
+				rc.semantic_size = .[ui.fill(), ui.children()];
+				rc.layout_axis = .Y;
+				{ ui.parent(rc); defer ui.pop_parent(); reactions_view(m); }
+				spacer(.X, cast(float32) MSG_PAD_R);
+			}
 			spacer(.Y, 2);
+			if hovered || ma.menu_msg == m.id hover_toolbar(m, li); // react to a join, like the client
 			return r0;
 		}
 		body := row("body");
@@ -1804,16 +1816,19 @@ message_row :: (m: *dc.Message, in_group: bool, new_day: bool, show_new: bool, s
 			spacer(.X, ifx editing then cast(float32) MSG_EDIT_PAD_R else cast(float32) MSG_PAD_R); // the edit form reaches further right
 		}
 		spacer(.Y, 2);
-		if (hovered || ma.menu_msg == m.id) && !editing {
-			// the toolbar hangs 16px above the item's top edge (official: top -16, right 14); declared
-			// last, floating at the top, so it draws over the reply line and the content
-			anchor := ui.box("tbanchor", .Floating_X | .Floating_Y);
-			anchor.semantic_size = .[ui.px(li.rect.x1 - li.rect.x0), ui.px(0)];
-			anchor.fixed_pos = .{0, 0};
-			{ ui.parent(anchor); defer ui.pop_parent(); message_toolbar(m); }
-		}
+		if (hovered || ma.menu_msg == m.id) && !editing hover_toolbar(m, li);
 	}
 	return r0;
+}
+
+// The toolbar hangs 16px above the item's top edge (official: top -16, right 14); declared
+// last, floating at the top, so it draws over the reply line and the content.
+hover_toolbar :: (m: *dc.Message, li: *ui.Box) {
+	anchor := ui.box("tbanchor", .Floating_X | .Floating_Y);
+	anchor.semantic_size = .[ui.px(li.rect.x1 - li.rect.x0), ui.px(0)];
+	anchor.fixed_pos = .{0, 0};
+	ui.parent(anchor); defer ui.pop_parent();
+	message_toolbar(m);
 }
 
 // System notices: "Name started a call that lasted a few seconds. 4:43 AM" (phone icon),
