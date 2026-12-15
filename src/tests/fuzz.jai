@@ -40,6 +40,7 @@ altsvc :: #import "quic_altsvc";
 authority :: #import "authority";
 crypto :: #import "crypto";
 dc :: #import "discord";
+dht :: #import "dht";
 DAVE :: #import "voice_dave";
 e2e :: #import "e2e";
 sqlite :: #import "sqlite";
@@ -122,6 +123,7 @@ TARGETS :: Target.[
 	.{"import_recovery", run_import_recovery, "\x01", "", .Bytes},
 	.{"verify_device_cert", run_verify_device_cert, "\x01", "", .Bytes},
 	.{"read_log_file", run_read_log, "\x01", "", .Bytes},
+	.{"dht", run_dht, "\x03\x01\0\0\0", "", .Bytes},
 	.{"page", run_page, "<html><head><title>a &amp; b</title><meta property=\"og:title\" content='x'><meta name=description content=\"d\"></head>", "", .Bytes},
 ];
 
@@ -537,6 +539,61 @@ run_verify_device_cert :: (data: []u8) {
 
 // The authority log file. Mode 0: raw bytes as the file. Mode 1: the bytes framed as a valid file (magic and
 // hash), so the update parser and checker see them. Mode 2: the real log with bytes changed and the hash fixed.
+// The DHT's wire parser and request handler. The bases are one valid message of each type, a Store of a real
+// signed checkpoint among them; byte 0 picks the base and how the rest changes it (raw bytes, or patches).
+dht_base: [..][]u8;
+dht_node: dht.Node;
+dht_clock :: () -> s64 { return 1000000; }
+dht_setup :: () {
+	if dht_base.count return;
+	identity_setup();
+	s := *identity_base;
+	dht.start(*dht_node, s.k.root, 0, .{family = 4, port = 4000}, .{}, 0);
+	dht_node.clock = dht_clock;
+	from := dht.Contact.{s.k.root, 0, .{family = 4, port = 4001}};
+	from.root[0] ^= 1;
+	for t: 0..9 {
+		m: dht.Message;
+		m.from = from;
+		m.target = s.k.root;
+		m.kind = ifx t % 2 then .Chunk else .Record;
+		m.contact_count = 2;
+		m.contacts[0], m.contacts[1] = from, from;
+		m.record = .{s.k.root, dht.CHECKPOINT_TAG, 2, 8000000000, s.log_body};
+		m.chunk = s.log_body;
+		m.has_value = true;
+		m.type = .Ping;
+		if t == 8 m.type = .Find_Node;
+		if t == 9 m.type = .Pong;
+		if t == 2 m.type = .Find_Value;
+		if t == 3 m.type = .Store;
+		if t == 4 m.type = .Value;
+		if t == 5 m.type = .Nodes;
+		if t == 6 m.type = .Store;
+		if t == 7 m.type = .Stored;
+		if m.type == .Store m.kind = ifx t == 3 then .Record else .Chunk;
+		array_add(*dht_base, array_copy(dht.encode(*m)));
+	}
+}
+
+run_dht :: (data: []u8) {
+	dht_setup();
+	if data.count < 2 return;
+	base := dht_base[data[0] % dht_base.count];
+	rest := array_view(data, 2, data.count - 2);
+	b := ifx data[1] % 3 == 0 then rest else overlay(base, rest);
+	m, ok := dht.parse(b);
+	if took("parse", ok) {
+		again := dht.encode(*m);
+		oracle(again.count == b.count && memcmp(again.data, b.data, b.count) == 0, "dht: a parsed message doesn't encode back to its bytes");
+	}
+	resp := dht.handle(*dht_node, b);
+	if took("handled", resp.count > 0) {
+		r, rok := dht.parse(resp);
+		oracle(rok && r.type == cast(dht.Type) (cast(u8) m.type | 0x80), "dht: the handler's answer doesn't parse as its request's response");
+	}
+}
+
 run_read_log :: (data: []u8) {
 	identity_setup();
 	s := *identity_base;
@@ -2415,6 +2472,7 @@ run_one :: (target: Target, input: []u8) {
 	hang_limit_s = ifx fence || target.name == "ui" then HANG_FENCE_S else HANG_S;
 	if target.name == "suite2_packets" suite2_packets_setup();
 	else if target.name == "import_keypair" || target.name == "import_recovery" || target.name == "verify_device_cert" || target.name == "read_log_file" identity_setup();
+	else if target.name == "dht" dht_setup();
 	memset(cov_map, 0, cov_blocks);
 	atomic_swap(*input_started, now_ms());
 	{
