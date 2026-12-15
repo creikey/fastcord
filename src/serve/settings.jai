@@ -422,12 +422,22 @@ owner_transfer :: (c: *Conn, req: http.Request) -> bool {
 		if req.method == "PUT" {
 			st := sqlite.prepare(s.db, "SELECT signing_pub FROM users WHERE id = ?;");
 			sqlite.bind_all(st, user);
-			pub: [32]u8;
-			have := sqlite.step(st) == .Row && sqlite.col_blob(st, 0).count == 32;
-			if have memcpy(pub.data, sqlite.col_blob(st, 0).data, 32);
+			pub: [crypto.BLINCS_PUBLIC_BYTES]u8; // 32 bytes of SLH-DSA key, or a suite 2 member's 48 of BLINCS.
+			pub_n := 0;
+			if sqlite.step(st) == .Row && (sqlite.col_blob(st, 0).count == 32 || sqlite.col_blob(st, 0).count == pub.count) {
+				pub_n = sqlite.col_blob(st, 0).count;
+				memcpy(pub.data, sqlite.col_blob(st, 0).data, pub_n);
+			}
 			sqlite.finalize(st);
 			msg := owner_accept_message(s.id, cast(string) meta_get(s, "pending_owner_nonce"), user);
-			if !have || !crypto.slhdsa_verify(pub, OWNER_CONTEXT, msg, cast([]u8) sig) return json_error(c, 403, 50013, "Missing Permissions");
+			signed_ok := pub_n == 32 && crypto.slhdsa_verify(array_view(pub, 0, 32), OWNER_CONTEXT, msg, cast([]u8) sig);
+			if pub_n == pub.count {
+				m := NewArray(OWNER_CONTEXT.count + msg.count, u8,, temp);
+				memcpy(m.data, OWNER_CONTEXT.data, OWNER_CONTEXT.count);
+				memcpy(m.data + OWNER_CONTEXT.count, msg.data, msg.count);
+				signed_ok = crypto.blincs_verify(pub, m, cast([]u8) sig);
+			}
+			if !signed_ok return json_error(c, 403, 50013, "Missing Permissions");
 		}
 		ok := sqlite.exec(s.db, "BEGIN;") && sqlite.run(s.db, "DELETE FROM meta WHERE k IN ('pending_owner', 'pending_owner_nonce');");
 		if ok && req.method == "PUT" {

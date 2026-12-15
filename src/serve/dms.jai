@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS dm_messages(id INTEGER PRIMARY KEY, dm INTEGER NOT NU
 CREATE INDEX IF NOT EXISTS dm_messages_dm ON dm_messages(dm, id);
 CREATE TABLE IF NOT EXISTS dm_closed(dm INTEGER NOT NULL, user INTEGER NOT NULL, PRIMARY KEY(dm, user));
 CREATE TABLE IF NOT EXISTS e2e_bundles(user INTEGER PRIMARY KEY, bundle TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS e2e_sets(user INTEGER NOT NULL, hello_id BLOB NOT NULL, bundle TEXT NOT NULL, PRIMARY KEY(user, hello_id));
 CREATE TABLE IF NOT EXISTS groups(id INTEGER PRIMARY KEY, owner INTEGER NOT NULL, name TEXT, icon TEXT, icon_type TEXT, icon_data BLOB);
 CREATE TABLE IF NOT EXISTS group_members(dm INTEGER NOT NULL, user INTEGER NOT NULL, PRIMARY KEY(dm, user));
 CREATE INDEX IF NOT EXISTS group_members_user ON group_members(user);
@@ -561,8 +562,26 @@ group_icon :: (c: *Conn, path: string) -> bool {
 
 // Each member's prekey bundle: an E2E Hello any of their DMs may answer, so a DM can start while they're
 // offline. PUT /api/v9/users/@me/e2e-bundle {bundle} replaces theirs; GET /api/v9/users/{id}/e2e-bundle
-// gives another member's. Serve checks only that it's a Hello of the member's own key: the 32 bytes after
-// the packet's version and kind are their root.
+// gives another member's. A suite 1 Hello is checked only to be of the member's own key: the 32 bytes after
+// the packet's version and kind are their root. A suite 2 Hello (version 5) is checked in full, as a client
+// would: its certificate speaks for that root, its prekey set is signed by the certified key, names the same
+// root and hasn't expired, so a carrier can't be made to hand out another member's keys or a dead set.
+//
+// A suite 2 member may also send "sets", up to MAX_SETS single-use Hellos beside the "bundle" (their reusable
+// last-resort set). Each GET takes one single-use set out and returns it, so concurrent askers get different
+// ones, and returns the bundle once none is left: every set is then used once, and the last-resort set only
+// when the pool is empty. A PUT replaces the member's whole pool.
+MAX_SETS :: 8;
+
+e2e_bundle_valid :: (packet: []u8, root: []u8) -> bool {
+	if packet.count < 34 || packet[1] != HELLO_KIND || root.count != 32 || memcmp(packet.data + 2, root.data, 32) != 0 return false;
+	if packet[0] == e2e.VERSION2 {
+		_, ok := e2e.parse_hello2(packet, e2e.unix_seconds() + 3600);
+		return ok;
+	}
+	return true;
+}
+
 e2e_bundle :: (c: *Conn, req: http.Request) -> bool {
 	s := c.server;
 	token, _ := http.header_get(req.headers, "authorization");
@@ -571,18 +590,37 @@ e2e_bundle :: (c: *Conn, req: http.Request) -> bool {
 	who := slice(req.path, "/api/v9/users/".count, req.path.count - "/api/v9/users/".count - "/e2e-bundle".count);
 	if req.method == "PUT" && who == "@me" {
 		v, err := etf.from_json(cast(string) req.body,, temp);
-		b: etf.Value;
-		if err == .None && v.kind == .Map b, _ = etf.map_get(v.map, "bundle");
-		if b.kind != .String return json_error(c, 400, 50035, "Invalid Form Body");
+		b, sets: etf.Value;
+		if err == .None && v.kind == .Map {
+			b, _ = etf.map_get(v.map, "bundle");
+			sets, _ = etf.map_get(v.map, "sets");
+		}
+		if b.kind != .String || (sets.kind != .Nil && (sets.kind != .List || sets.list.count > MAX_SETS)) return json_error(c, 400, 50035, "Invalid Form Body");
+		root: [32]u8;
+		{
+			locks.guard(*s.db_mu);
+			st := sqlite.prepare(s.db, "SELECT root FROM users WHERE id = ?;");
+			sqlite.bind(st, 1, user);
+			if sqlite.step(st) == .Row && sqlite.col_blob(st, 0).count == 32 memcpy(root.data, sqlite.col_blob(st, 0).data, 32);
+			sqlite.finalize(st);
+		}
+		// Checking a suite 2 Hello verifies BLINCS signatures: outside the database lock.
 		packet, ok := fc_text.decode(b.s, fc_text.MAX_BUNDLE);
-		if !ok || packet.count < 34 || packet[1] != HELLO_KIND return json_error(c, 400, 50035, "Invalid Form Body");
+		if !ok || !e2e_bundle_valid(packet, root) return json_error(c, 400, 50035, "Invalid Form Body");
+		ids: [..][32]u8;
+		ids.allocator = temp;
+		if sets.kind == .List for sets.list {
+			p, pok := fc_text.decode(ifx it.kind == .String then it.s else "", fc_text.MAX_BUNDLE);
+			if !pok || p.count < 2 || p[0] != e2e.VERSION2 || !e2e_bundle_valid(p, root) return json_error(c, 400, 50035, "Invalid Form Body");
+			array_add(*ids, crypto.blake3(p));
+		}
 		locks.guard(*s.db_mu);
-		st := sqlite.prepare(s.db, "SELECT root FROM users WHERE id = ?;");
-		sqlite.bind(st, 1, user);
-		mine := sqlite.step(st) == .Row && sqlite.col_blob(st, 0).count == 32 && memcmp(sqlite.col_blob(st, 0).data, packet.data + 2, 32) == 0;
-		sqlite.finalize(st);
-		if !mine return json_error(c, 400, 50035, "Invalid Form Body");
-		if !sqlite.run(s.db, "INSERT OR REPLACE INTO e2e_bundles(user, bundle) VALUES(?, ?);", user, b.s) return json_error(c, 500, 0, "500: Internal Server Error");
+		ok = sqlite.exec(s.db, "BEGIN;") && sqlite.run(s.db, "INSERT OR REPLACE INTO e2e_bundles(user, bundle) VALUES(?, ?);", user, b.s) && sqlite.run(s.db, "DELETE FROM e2e_sets WHERE user = ?;", user);
+		if sets.kind == .List for sets.list if ok ok = sqlite.run(s.db, "INSERT OR REPLACE INTO e2e_sets(user, hello_id, bundle) VALUES(?, ?, ?);", user, cast([]u8) ids[it_index], it.s);
+		if !ok || !sqlite.exec(s.db, "COMMIT;") {
+			sqlite.exec(s.db, "ROLLBACK;");
+			return json_error(c, 500, 0, "500: Internal Server Error");
+		}
 		return respond(c, 204, json = false);
 	}
 	id, ok := string_to_int(who, T = s64);
@@ -594,6 +632,19 @@ e2e_bundle :: (c: *Conn, req: http.Request) -> bool {
 		sqlite.bind(st, 1, id);
 		if sqlite.step(st) == .Row bundle = copy_string(sqlite.col_text(st, 0),, temp);
 		sqlite.finalize(st);
+		if bundle && id != user {
+			// One of the member's single-use sets, if any are left: taken out so no one else gets it. Asking for your own gives the bundle.
+			st = sqlite.prepare(s.db, "SELECT hello_id, bundle FROM e2e_sets WHERE user = ? ORDER BY rowid LIMIT 1;");
+			sqlite.bind(st, 1, id);
+			if sqlite.step(st) == .Row {
+				hid := copy_string(cast(string) sqlite.col_blob(st, 0),, temp);
+				one := copy_string(sqlite.col_text(st, 1),, temp);
+				sqlite.finalize(st);
+				if sqlite.run(s.db, "DELETE FROM e2e_sets WHERE user = ? AND hello_id = ?;", id, cast([]u8) hid) bundle = one;
+			} else {
+				sqlite.finalize(st);
+			}
+		}
 	}
 	if !bundle return json_error(c, 404, 10013, "Unknown User");
 	m := etf.map_builder(1,, temp);

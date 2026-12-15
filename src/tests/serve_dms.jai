@@ -15,6 +15,8 @@ etf :: #import "etf";
 fc_text :: #import "fc_text";
 http :: #import "http";
 keys :: #import "keys";
+auth :: #import "authority";
+suite2 :: #import "suite2";
 netio :: #import "netio";
 serve :: #import "serve";
 tls :: #import "tls";
@@ -220,6 +222,70 @@ main :: () {
 	check(status == 204, tprint("Bob publishes his: %", status));
 	status, body = rest("GET", tprint("/api/v9/users/%/e2e-bundle", bob), "", a_token);
 	check(status == 200 && contains(body, bundle), tprint("Alice fetches it: % %", status, body));
+
+	// Suite 2 bundles: a Hello checked in full, a pool of single-use sets handed out once each, then the last-resort one.
+	{
+		exp := to_milliseconds(current_time_consensus() - APOLLO_TIME_FOR_JAN_1_1970) + 30 * 24 * 3600 * 1000;
+		vk := keys.generate("Vera");
+		vlog, vok := auth.create(vk, exp);
+		vk2, verr := suite2.identity_rotate(vk);
+		check(vok && verr == "" && auth.move_to_suite2(*vlog, vk, vk2, exp), "Vera moves to suite 2 in her log");
+		vinv, _ := serve.parse_invite(serve.invite_url(s, "127.0.0.1", port, serve.first_invite(s)));
+		vtoken, vst, vmsg := serve.member_login(vinv, vk, "Vera", auth.update(*vlog, 0), *vk2);
+		check(vst == 200 && vtoken.count == 64, tprint("a suite 2 identity logs in with BLINCS and its log: % %", vst, vmsg));
+		_, vst, vmsg = serve.member_login(vinv, vk, "Vera", auth.update(*vlog, 0));
+		check(vst == 401, tprint("her suite 1 login is refused once the log moved: % %", vst, vmsg));
+		_, vst, vmsg = serve.member_login(vinv, vk, "Vera", .[], *vk2);
+		check(vst == 401, tprint("a suite 2 login with no log is refused: % %", vst, vmsg));
+		_, vst, vmsg = serve.member_login(vinv, vk, "Vera", auth.update(*vlog, 0), *vk2);
+		check(vst == 200, tprint("and she logs in again: % %", vst, vmsg));
+		vc := connect(vtoken);
+		vid := tprint("%", vc.store.me);
+		discord.client_destroy(vc);
+		vme := e2e.identity_of(vk, *vk2);
+		vd := e2e.start(":memory:");
+		make :: (op: e2e.Op, conv: string) -> string #expand {
+			r := e2e.request(op, .{"fc:test", conv, `vid, ifx op == .Hello then "peer" else "", e2e.MAX_PACKET});
+			r.me = `vme;
+			e2e.submit(`vd, r);
+			while !e2e.is_done(r) sleep_milliseconds(1);
+			p := copy_string(r.packet,, temp);
+			ok := r.result == .Ok;
+			e2e.free_request(r);
+			return ifx ok then p else "";
+		}
+		vbundle := make(.Bundle, "");
+		vsets: [3]string;
+		for i: 0..2 vsets[i] = make(.Hello, tprint("conv%", i));
+		check(vbundle != "" && vsets[0] != "" && vsets[2] != "", "she makes a bundle and three single-use Hellos");
+		put :: (bundle: string, sets: []string, token: string) -> int #expand {
+			list := "";
+			for sets list = tprint("%\"%\"%", list, fc_text.encode(xx it), ifx it_index + 1 < sets.count then "," else "");
+			st, _ := rest("PUT", "/api/v9/users/@me/e2e-bundle", tprint("{\"bundle\": \"%\", \"sets\": [%]}", fc_text.encode(xx bundle), list), token);
+			return st;
+		}
+		check(put(vbundle, .[], vtoken) == 204, "Vera publishes her bundle");
+		check(put(vbundle, vsets, vtoken) == 204, "and a pool of single-use sets");
+		torn := copy_string(vbundle,, temp);
+		torn.data[torn.count - 100] ^= 1;
+		check(put(torn, .[], vtoken) == 400, "a bundle with a bad set signature is refused");
+		torn = copy_string(vbundle,, temp);
+		torn.data[40] ^= 1;
+		check(put(torn, .[], vtoken) == 400, "a bundle of another root is refused");
+		check(put(vbundle, .[vbundle], vtoken) == 204, "a set may also be a last-resort Hello");
+		check(put(vbundle, vsets, vtoken) == 204, "the pool is replaced whole");
+		got: [4]string;
+		for i: 0..3 {
+			st, body := rest("GET", tprint("/api/v9/users/%/e2e-bundle", vid), "", a_token);
+			v := etf.from_json(body,, temp);
+			got[i] = ifx st == 200 && v.kind == .Map then etf.map_get(v.map, "bundle").s else "";
+		}
+		check(got[0] == fc_text.encode(xx vsets[0]) && got[1] == fc_text.encode(xx vsets[1]) && got[2] == fc_text.encode(xx vsets[2]), "each ask takes a different single-use set");
+		check(got[3] == fc_text.encode(xx vbundle), "once the pool is empty, the last-resort set");
+		e2e.stop(vd);
+		while !e2e.stopped(vd) sleep_milliseconds(1);
+		e2e.destroy(vd);
+	}
 
 	discord.client_destroy(a);
 	discord.client_destroy(b);

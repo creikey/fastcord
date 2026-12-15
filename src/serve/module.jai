@@ -13,6 +13,8 @@ imagefmt :: #import "imagefmt";
 media :: #import "media";
 keys :: #import "keys";
 auth :: #import "authority";
+suite2 :: #import "suite2";
+e2e :: #import "e2e";
 locks :: #import "locks";
 netio :: #import "netio";
 sqlite :: #import "sqlite";
@@ -324,7 +326,12 @@ parse_invite :: (url: string) -> Invite, bool {
 // round trip and about half a second of SLH-DSA signing, so never call it on the UI thread.
 // A rotated identity's keys no longer hash to its root, so it passes authority.update(log, 0) as log_update
 // and the server checks the keys through that history; an unrotated one sends a key proof as before.
-member_login :: (inv: Invite, k: keys.Keypair, name: string, log_update: []u8 = .[]) -> token: string, status: int, message: string {
+// An identity with suite 2 keys (k2 given, its tree filled) signs with BLINCS-128 under the same context, 6656 bytes
+// instead of 7856, and must send its log, which names those keys (Move2, or Genesis2 for a native identity); the
+// server refuses SLH-DSA logins of an identity whose log has moved. A native identity has no suite 1 keys: k is
+// only read for a moved one, so pass an empty Keypair with the root set.
+member_login :: (inv: Invite, k: keys.Keypair, name: string, log_update: []u8 = .[], k2: *suite2.Keys2 = null) -> token: string, status: int, message: string {
+	use2 := k2 != null && k2.cache.count == crypto.BLINCS_CACHE_BYTES && log_update.count > 0;
 	tcp, derr := netio.dial_tcp(inv.host, inv.port);
 	if derr != .None return "", 0, "Couldn't reach the server.";
 	under := netio.tcp_stream(tcp);
@@ -336,10 +343,18 @@ member_login :: (inv: Invite, k: keys.Keypair, name: string, log_update: []u8 = 
 	defer tls.close(session);
 	msg, ok := login_message(session, inv.id);
 	if !ok return "", 0, "Couldn't reach the server.";
-	sig := crypto.slhdsa_sign(k.signing, LOGIN_CONTEXT, msg,, temp);
+	sig: []u8;
+	if use2 {
+		s, sok := crypto.blincs_sign(k2.signing, k2.signing_pub, login_message2(msg), k2.cache);
+		if !sok return "", 0, "Couldn't sign the login.";
+		sig = NewArray(crypto.BLINCS_SIGNATURE_BYTES, u8,, temp);
+		memcpy(sig.data, s.data, sig.count);
+	} else {
+		sig = crypto.slhdsa_sign(k.signing, LOGIN_CONTEXT, msg,, temp);
+	}
 	b := etf.map_builder(7,, temp);
-	etf.map_put(*b, "root", etf.vstring(hex(k.root,, temp)));
-	etf.map_put(*b, "signing_pub", etf.vstring(hex(k.signing_pub,, temp)));
+	etf.map_put(*b, "root", etf.vstring(hex(ifx use2 then k2.root else k.root,, temp)));
+	etf.map_put(*b, "signing_pub", etf.vstring(ifx use2 then hex(k2.signing_pub,, temp) else hex(k.signing_pub,, temp)));
 	if log_update.count {
 		etf.map_put(*b, "log", etf.vstring(base64_encode(cast(string) log_update,, temp)));
 	} else {
@@ -370,6 +385,14 @@ member_login :: (inv: Invite, k: keys.Keypair, name: string, log_update: []u8 = 
 	text := ifx f.kind == .String then f.s else "";
 	if resp.status != 200 || !text return "", resp.status, ifx resp.status != 200 && text then copy_string(text) else "The server refused the login.";
 	return copy_string(text), 200, "";
+}
+
+// login_message2 is what a BLINCS key signs to log in: BLINCS takes no context, so LOGIN_CONTEXT leads the message.
+login_message2 :: (msg: []u8) -> []u8 {
+	m := NewArray(LOGIN_CONTEXT.count + msg.count, u8,, temp);
+	memcpy(m.data, LOGIN_CONTEXT.data, LOGIN_CONTEXT.count);
+	memcpy(m.data + LOGIN_CONTEXT.count, msg.data, msg.count);
+	return m;
 }
 
 id_hex :: (s: *Server, allocator := temp) -> string { return hex(s.id,, allocator); }
@@ -587,11 +610,15 @@ login :: (c: *Conn, session: *tls.Session, req: http.Request) -> bool {
 		return ifx f.kind == .String then f.s else "";
 	}
 	root, pub: [32]u8;
+	pub2: [crypto.BLINCS_PUBLIC_BYTES]u8; // A suite 2 identity's BLINCS signing key, 96 hex digits instead of 64.
 	proof: [2][32]u8;
 	p, _ := etf.map_get(v.map, "proof");
-	ok := unhex(field("root"), root) && unhex(field("signing_pub"), pub);
+	key_hex := field("signing_pub");
+	suite2_login := key_hex.count == 2 * crypto.BLINCS_PUBLIC_BYTES;
+	ok := unhex(field("root"), root) && (ifx suite2_login then unhex(key_hex, pub2) else unhex(key_hex, pub));
 	update_text, update_ok := base64_decode(field("log"),, temp);
 	update := cast([]u8) update_text;
+	if suite2_login && !update.count ok = false; // Nothing but a log can name BLINCS keys.
 	if !update.count {
 		ok = ok && p.kind == .List && p.list.count == 2
 			&& p.list[0].kind == .String && unhex(p.list[0].s, proof[0]) && p.list[1].kind == .String && unhex(p.list[1].s, proof[1]);
@@ -599,7 +626,9 @@ login :: (c: *Conn, session: *tls.Session, req: http.Request) -> bool {
 	sig, sig_ok := base64_decode(field("sig"),, temp);
 	if !ok || !sig_ok || !update_ok return json_error(c, 400, 50035, "Invalid Form Body");
 	msg, has_msg := login_message(session, s.id);
-	if !has_msg || !crypto.slhdsa_verify(pub, LOGIN_CONTEXT, msg, cast([]u8) sig) return json_error(c, 401, 0, "401: Unauthorized");
+	if !has_msg return json_error(c, 401, 0, "401: Unauthorized");
+	signed_ok := ifx suite2_login then crypto.blincs_verify(pub2, login_message2(msg), cast([]u8) sig) else crypto.slhdsa_verify(pub, LOGIN_CONTEXT, msg, cast([]u8) sig);
+	if !signed_ok return json_error(c, 401, 0, "401: Unauthorized");
 	// A history is checked outside the database lock: every checkpoint costs a signature check.
 	authority_key := tprint("authority/%", hex(root,, temp));
 	stored: []u8;
@@ -617,7 +646,12 @@ login :: (c: *Conn, session: *tls.Session, req: http.Request) -> bool {
 	} else if !keys.verify_proof(root, .Signing, pub, proof) {
 		return json_error(c, 401, 0, "401: Unauthorized");
 	}
-	if follower.current.checkpoint.sequence && memcmp(follower.current.state.key[keys.Leaf.Signing].data, pub.data, 32) return json_error(c, 401, 0, "401: Unauthorized");
+	// The log names who may log in: a BLINCS key once the identity has them (and then nothing else), else its SLH-DSA one.
+	fs := *follower.current.state;
+	if suite2_login && (!fs.has2 || memcmp(fs.key2[0].data, pub2.data, pub2.count)) return json_error(c, 401, 0, "401: Unauthorized");
+	if !suite2_login && follower.current.checkpoint.sequence && (fs.has2 || memcmp(fs.key[keys.Leaf.Signing].data, pub.data, 32)) return json_error(c, 401, 0, "401: Unauthorized");
+	pubs: []u8 = pub;
+	if suite2_login pubs = pub2;
 
 	token: [32]u8;
 	crypto.random_bytes(token);
@@ -659,7 +693,7 @@ login :: (c: *Conn, session: *tls.Session, req: http.Request) -> bool {
 			} else {
 				user = snowflake(s);
 				joined = true;
-				if !sqlite.run(s.db, "INSERT INTO users(id, root, signing_pub, name, joined_name, temporary) VALUES(?, ?, ?, ?, ?4, ?5);", user, cast([]u8) root, cast([]u8) pub, name, cast(int) temporary) user = 0;
+				if !sqlite.run(s.db, "INSERT INTO users(id, root, signing_pub, name, joined_name, temporary) VALUES(?, ?, ?, ?, ?4, ?5);", user, cast([]u8) root, pubs, name, cast(int) temporary) user = 0;
 				else { locks.guard(*s.avatar_mu); table_set(*s.handles, user, member_handle(root)); }
 				if user && owner && !meta_put(s, "owner", tprint("%", user)) user = 0;
 				if user && by_key && !sqlite.run(s.db, "DELETE FROM meta WHERE k = 'owner_root';") user = 0;
@@ -674,7 +708,7 @@ login :: (c: *Conn, session: *tls.Session, req: http.Request) -> bool {
 			else if sqlite.changes(s.db) hello = message_locked(s, welcome, nested = false);
 		}
 		// A returning member's key may have been rotated since: later checks (owner transfer) use the current one.
-		if user && !joined && !sqlite.run(s.db, "UPDATE users SET signing_pub = ? WHERE id = ?;", cast([]u8) pub, user) user = 0;
+		if user && !joined && !sqlite.run(s.db, "UPDATE users SET signing_pub = ? WHERE id = ?;", pubs, user) user = 0;
 		if user && keep_update && !meta_put(s, authority_key, update) user = 0;
 		token_hash := crypto.blake3(token);
 		if user && !sqlite.run(s.db, "INSERT INTO sessions(token_hash, user) VALUES(?, ?);", cast([]u8) token_hash, user) user = 0;
