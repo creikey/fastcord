@@ -478,9 +478,8 @@ run_import_keypair :: (data: []u8) {
 	} else {
 		file := keys.export_keypair(s.k, .[], "pw", 4);
 		changed := overlay(file, rest);
-		same_bytes := memcmp(changed.data, file.data, file.count) == 0;
 		clamp_export(changed);
-		same_bytes &&= memcmp(changed.data, file.data, file.count) == 0;
+		same_bytes := memcmp(changed.data, file.data, file.count) == 0;
 		k, extra, err := keys.import_keypair(changed, "pw");
 		if took("changed", !err) { oracle(same_bytes, "import_keypair: a changed export opened"); keys.free_keypair(*k); array_free(extra); }
 		array_free(file);
@@ -512,9 +511,8 @@ run_import_recovery :: (data: []u8) {
 		oracle(!err && probe.has_recovery && memcmp(probe.recovery.data, s.k.recovery.data, 64) == 0, "import_recovery: the real file didn't give the key back");
 	} else {
 		changed := overlay(s.recovery, rest);
-		same_bytes := memcmp(changed.data, s.recovery.data, changed.count) == 0;
 		clamp_export(changed);
-		same_bytes &&= memcmp(changed.data, s.recovery.data, changed.count) == 0;
+		same_bytes := memcmp(changed.data, s.recovery.data, changed.count) == 0;
 		err := keys.import_recovery(*probe, changed, "pw");
 		if took("changed", !err) oracle(same_bytes, "import_recovery: a changed export opened");
 	}
@@ -561,7 +559,7 @@ run_read_log :: (data: []u8) {
 	make_directory_if_it_does_not_exist(dir, recursive = true);
 	name := tprint("%/%.log", dir, keys.root_hex(s.k.root));
 	file_delete(tprint("%/copy/%.log", dir, keys.root_hex(s.k.root)));
-	oracle(write_entire_file(name, file), "authority_log: can't write the scratch file");
+	oracle(write_entire_file(name, file.data, file.count), "authority_log: can't write the scratch file");
 	log, st := authority.read_log(dir, s.k.root);
 	if took("read", st == .Ok) {
 		again := authority.update(*log, 0);
@@ -2243,7 +2241,7 @@ fence_head :: (p: *void) -> *Fence_Head {
 
 fence_alloc :: (size: s64) -> *void {
 	too_big(size);
-	rounded := (size + 15) & ~15; // Callers expect 16-byte alignment, so an overrun under that goes unseen.
+	rounded := (max(size, 1) + 15) & ~15; // A zero-byte block (an empty file read) would otherwise start on the guard page, and its free would look foreign. Callers expect 16-byte alignment, so an overrun under that goes unseen.
 	data_pages := max((rounded + PAGE - 1) & ~(PAGE - 1), PAGE);
 	mapped := PAGE + data_pages + PAGE;
 	base := map_pages(mapped);
