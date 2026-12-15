@@ -10,7 +10,7 @@ Build a new decentralized networking, naming, identity, and trust architecture t
 The system should provide:
 
 1. **Self-certifying addresses** that cryptographically identify their destination.
-2. **Post-quantum authentication** using hash-based signatures (BLINCS-144) and an ephemeral three-way hybrid key exchange (X25519, ML-KEM-1024, HQC-256), as section 16 specifies.
+2. **Post-quantum authentication** using hash-based signatures (BLINCS-128) and an ephemeral three-way hybrid key exchange (X25519, ML-KEM-1024, HQC-256), as section 16 specifies.
 3. **Hierarchical but rootless naming**, where identities can have arbitrarily many ancestors and descendants.
 4. **Downward-only trust propagation**, with no implicit trust of ancestors.
 5. **Locally controlled trust anchors**, including anchors distributed with the client and anchors acquired through invites.
@@ -1084,41 +1084,67 @@ Multiple simultaneous authorized writers require a separately defined concurrenc
 
 ## 16. Post-Quantum Cryptographic Design
 
-**Decided December 5, 2026 (suite v2).** Treat elliptic curves, RSA and finite-field discrete logs as already broken, and lattices as soon to be. No layer's secrecy may rest on one family of problems. Authenticity rests on one hash-based signature scheme, BLINCS-144.
+**Decided December 5, 2026 (suite v2).** Treat elliptic curves, RSA and finite-field discrete logs as already broken, and lattices as soon to be. No layer's secrecy may rest on one family of problems. Authenticity rests on one hash-based signature scheme, BLINCS-128.
 
 | Purpose | Primitive | Standard |
 |---|---|---|
-| Every signature: identity, recovery, devices, prekeys, checkpoints, delegations, group messages, logins | BLINCS-144 | None yet: experimental, see 16.1 |
+| Every signature: identity, recovery, devices, prekeys, checkpoints, delegations, group messages, logins | BLINCS-128 | None yet: experimental, see 16.1 |
 | Key exchange, every part ephemeral | X25519 + ML-KEM-1024 + HQC-5 (HQC-256). Not the Y-Wing draft (draft-morrison-ywing), whose third part is Classic McEliece with 1 MB public keys, too big for single-use prekeys | RFC 7748 (curve in SP 800-186); FIPS 203; NIST's 2025 HQC selection (FIPS 207 unpublished as of October 2026) |
 | Combining the three secrets | HKDF-SHA-512 over all three secrets and the transcript hash | SP 800-56C rev 2 two-step KDF; composite KEM as in SP 800-227 |
 | Transcript and KDF hashing | SHA-512 | FIPS 180-4 |
 | Authenticated encryption | ChaCha20-Poly1305 (unchanged), each key used for one message | RFC 8439; not NIST-approved, but constant-time in plain software, and AES-256-GCM would add no security (kept December 15, 2026) |
 | Merkle structures, identity roots | BLAKE3 (unchanged) | None: kept because the identity format is frozen and BLINCS itself rests on BLAKE3 |
 | Pairwise messaging | Double Ratchet + SPQR, plus a periodic full re-handshake (16.4) | Signal's specifications |
-| Group messaging | Sender keys, each chain signed with BLINCS-144 (16.5) | Signal's design |
+| Group messaging | Sender keys, each chain signed with BLINCS-128 (16.5) | Signal's design |
 
-Prefer NIST-standardised primitives, but NIST approval is not required: an IETF RFC or another published, widely reviewed specification is acceptable when it serves better, as for ChaCha20-Poly1305, BLAKE3, HQC (FIPS 207 still pending) and BLINCS-144. Use each primitive only in its specified mode and parameter set, through a vendored, constant-time implementation with known-answer tests (AGENTS.md's vendoring rules). No custom primitives, no tweaked parameters, no algorithm negotiation: the suite is fixed, and a packet naming any other suite is refused, so nothing can be downgraded.
+Prefer NIST-standardised primitives, but NIST approval is not required: an IETF RFC or another published, widely reviewed specification is acceptable when it serves better, as for ChaCha20-Poly1305, BLAKE3, HQC (FIPS 207 still pending) and BLINCS-128. Use each primitive only in its specified mode and parameter set, through a vendored, constant-time implementation with known-answer tests (AGENTS.md's vendoring rules). No custom primitives, no tweaked parameters, no algorithm negotiation: the suite is fixed, and a packet naming any other suite is refused, so nothing can be downgraded.
 
-### 16.1 BLINCS-144
+### 16.1 BLINCS-128
 
-BLINCS is a stateless hash-based signature scheme built on BLAKE3, by Servil Software Factory (https://servil-software-factory.github.io/blincs-paper/). BLINCS-144 is its parameter set with a 144-bit security target.
+BLINCS is a stateless hash-based signature scheme built on BLAKE3, by Servil Software Factory (https://servil-software-factory.github.io/blincs-paper/). BLINCS-128 is its normative profile, SLINCS-128[BLAKE3], with a 128-bit security target and at most 10^9 signatures per key. A 144-bit sibling was in the first drafts and is gone from the repository (status below).
 
-| | BLINCS-144 | SLH-DSA-SHA2-128s (suite v1) |
+| | BLINCS-128 | SLH-DSA-SHA2-128s (suite v1) |
 |---|---|---|
-| Public key | 40 B | 32 B |
-| Signature | 9,712 B | 7,856 B |
-| Sign | about 2 ms | hundreds of ms |
-| Verify | about 18 µs | about 1 ms |
+| Public key | 48 B | 32 B |
+| Signature | 6,656 B | 7,856 B |
+| Sign | about 2 ms (authors), 125 to 480 ms (C reference, measured) | hundreds of ms |
+| Verify | about 18 µs (authors), 0.4 to 0.7 ms (C reference, measured) | about 1 ms |
 
-The BLINCS figures are the authors' own, on one server CPU. Measure on a phone before freezing anything.
+The authors' figures are their own, on one server CPU, from the first drafts; the measured ones are below. Measure on a phone before freezing anything.
+
+Measured December 16, 2026 on the development laptop (x86-64, Windows, MSVC `/O2`), with the vendored C reference,
+which is portable code with no SIMD. The machine was shared and capped at 70% CPU at below-normal priority, so
+treat these as upper bounds; each is the range of two runs of `src/tests/suite2.jai`. Phones are still unmeasured.
+
+| Operation | Size | Time |
+|---|---|---|
+| BLINCS key generation (builds the 524,288 B layer-2 tree) | 48 B key, 64 B seed | 2.6 to 6.2 s |
+| BLINCS sign, tree cached | 6,656 B signature | 125 to 480 ms |
+| BLINCS sign, tree rebuilt each time | | 3.3 to 7.6 s |
+| BLINCS verify | | 0.41 to 0.70 ms |
+| HQC-256 key generation | 7,237 B key, 32 B seed | 25 to 32 ms |
+| HQC-256 encapsulate | 14,421 B ciphertext | 48 to 99 ms |
+| HQC-256 decapsulate | | 113 to 161 ms |
+| ML-KEM-1024 generate, encapsulate, decapsulate | 1,568 B key, 1,568 B ciphertext | 0.3 to 1.0 ms each |
+| Whole exchange, start (X25519, ML-KEM-1024, HQC-256 encapsulations) | 16,021 B of shares | 47 to 182 ms |
+| Whole exchange, finish (three decapsulations) | | 100 to 162 ms |
+| Signed prekey set | 8,886 B body + 6,656 B signature = 15,542 B | sign 107 to 182 ms, verify 0.7 to 1.3 ms |
+
+Signing and verifying are 20 to 200 times slower than the authors' figures (about 2 ms and 18 µs), so a signature
+on every group message needs their optimised implementation (the Rust `signet`, or an AVX2 or NEON port of the C), not
+this reference. A BLINCS key must keep its tree cached while it signs; rebuilding it per signature is not usable.
 
 Why it replaces SLH-DSA: signing is cheap enough to sign every group message and every hosted message, which SLH-DSA's signing time ruled out, and it aims higher than SLH-DSA's 128-bit set with a smaller signature than its 192-bit set. Like SLH-DSA, it assumes nothing beyond its hash function.
 
-**Status at this decision:** published December 4, 2026. The v2.0 specification that defines BLINCS-144 is in an unmerged pull request. The authors call it experimental and unstandardized, its proofs await independent review, and it has no third-party cryptanalysis yet. Its only implementations are the authors' own (a C11 reference and the Rust `signet`).
+**Status at this decision:** published December 4, 2026. The v2.0 specification that defines it (then as BLINCS-144) is in an unmerged pull request. The authors call it experimental and unstandardized, its proofs await independent review, and it has no third-party cryptanalysis yet. Its only implementations are the authors' own (a C11 reference and the Rust `signet`).
 
-**Status on December 14, 2026:** the v2.0 pull request merged on December 5 and renumbered the suites: BLINCS-144 is now algorithm 0x5C with 8,912 B signatures, while the project's homepage describes a 6,656 B variant. Its reviews so far are AI models', not independent cryptographers'. A December 5 commit (`54845365`) reports a practical forgery, about 2^43 compressions, after "reuse", most likely of signing randomness. Open issue #121 claims reduced-round attacks on its BLAKE3 core.
+**Status on December 14, 2026:** the v2.0 pull request merged on December 5 and renumbered the suites: the 144-bit set is now algorithm 0x5C with 8,912 B signatures, while the project's homepage describes a 6,656 B variant. Its reviews so far are AI models', not independent cryptographers'. A December 5 commit (`54845365`) reports a practical forgery, about 2^43 compressions, after "reuse", most likely of signing randomness. Open issue #121 claims reduced-round attacks on its BLAKE3 core.
 
-**Decided December 15, 2026:** BLINCS-144 alone, with no SLH-DSA composite.
+**Status on December 16, 2026 (what is vendored):** the December 14 description no longer matches the authors' repositories. Their December 10 to 14 rewrite (revision 2026-12-10-r2, `servil-software-factory/blincs-paper` commit `6402297f`) specifies one profile, BLINCS = SLINCS-128[BLAKE3]: 48 B public key, 6,656 B signature, 10^9 signatures per key, with a C11 reference and known answers. SLINCS-144 (8,348 B) and SLINCS-160 are "informative siblings" whose wire encodings are outside the specification, with no code, and there is no 0x5C or 8,912 B variant any more. The vendored scheme is therefore the 128-bit profile, and every size and time in this section that said BLINCS-144 now means it. If the authors ship a 144-bit sibling, it would be a new algorithm identifier.
+
+The rewrite also answers the repeated-randomness requirement: signing is hedged. The per-signature salt comes from the secret key, 32 fresh random bytes and the message, and the specification says unforgeability holds if those bytes repeat. `src/tests/suite2.jai` checks that two messages signed with identical randomness both verify, with different salts.
+
+**Decided December 15, 2026:** BLINCS alone, with no SLH-DSA composite. **Decided December 15, 2026 (later that day):** BLINCS-128, as BLINCS-144 has no upstream reference; swap by algorithm identifier if 144 returns.
 
 Therefore:
 
@@ -1132,9 +1158,9 @@ Therefore:
 
 The stable identity is still a root: the BLAKE3 Merkle commitment to a genesis manifest (section 2).
 
-- A suite v2 manifest holds a BLINCS-144 signing key, a BLINCS-144 recovery key and the policy leaf. It holds no exchange key: every exchange key is ephemeral and signed by BLINCS (16.3).
-- Device keys are BLINCS-144 keys certified by the signing key (section 5), so a device signs without holding the identity's own key.
-- An existing suite v1 identity (SLH-DSA-SHA2-128s signing and recovery keys and an X25519 exchange key, shipped since v0.6) keeps its root. Its SLH-DSA recovery key signs one Rotate record that moves signing and recovery to new BLINCS-144 keys, and each new key also signs it, proving possession. Peers show "keys rotated", not the root-changed warning. If the recovery key was exported off the device, the move waits until the user brings it back.
+- A suite v2 manifest holds a BLINCS-128 signing key, a BLINCS-128 recovery key and the policy leaf. It holds no exchange key: every exchange key is ephemeral and signed by BLINCS (16.3).
+- Device keys are BLINCS-128 keys certified by the signing key (section 5), so a device signs without holding the identity's own key.
+- An existing suite v1 identity (SLH-DSA-SHA2-128s signing and recovery keys and an X25519 exchange key, shipped since v0.6) keeps its root. Its SLH-DSA recovery key signs one Rotate record that moves signing and recovery to new BLINCS-128 keys, and each new key also signs it, proving possession. Peers show "keys rotated", not the root-changed warning. If the recovery key was exported off the device, the move waits until the user brings it back.
 - After the move nothing new is signed with SLH-DSA, and the v1 X25519 key only opens sessions that already exist. No old key is deleted: they still verify what they signed (AGENTS.md).
 
 ### 16.3 Session establishment
@@ -1160,7 +1186,7 @@ What this gives:
 - Authenticity rests on BLINCS alone.
 - The handshake is no longer deniable. PQXDH authenticated with Diffie-Hellman, which either side could have forged; a BLINCS signature proves to anyone that Alice started a session with Bob. Message contents stay deniable, being authenticated by keys both sides hold.
 
-Costs: a signed set is about 8.9 KB of shares plus a 9,712 B signature, about 19 KB with the key and its proof (suite v1's Hello is 9,298 B). Alice's reply is about 16 KB of shares and ciphertexts plus her signature, about 26 KB. Both travel as attachments on Discord. The exchange runs on the database thread, never the UI thread.
+Costs: a signed set is 8,886 B of shares and header plus a 6,656 B signature, 15,542 B, about 16 KB with the key and its proof (suite v1's Hello is 9,298 B). Alice's reply is about 16 KB of shares and ciphertexts plus her signature, about 23 KB. Both travel as attachments on Discord. The exchange runs on the database thread, never the UI thread.
 
 ### 16.4 Ratcheting
 
@@ -1170,7 +1196,7 @@ Costs: a signed set is about 8.9 KB of shares plus a 9,712 B signature, about 19
 
 ### 16.5 Group messaging
 
-Sender keys stay, after Signal's design. Each chain's signing key becomes a BLINCS-144 key instead of Ed25519, its public key given to members inside the pairwise session as today. Each group message then carries a 9,712 B signature instead of 64 B; see section 20.
+Sender keys stay, after Signal's design. Each chain's signing key becomes a BLINCS-128 key instead of Ed25519, its public key given to members inside the pairwise session as today. Each group message then carries a 6,656 B signature instead of 64 B; see section 20.
 
 Established MLS constructions should still be studied before replacing sender keys with an MLS-like protocol.
 
@@ -1495,8 +1521,8 @@ The following remain unresolved and should not be represented as final choices.
 
 ### Security and cryptography
 
-- Which BLINCS specification revision to freeze (0x5C's 8,912 B or the homepage's 6,656 B variant), whether its signer survives repeated randomness, and its secret key size and key generation time on a phone.
-- Group and hosted messages carry a 9,712 B signature each (16.5, Hosting 5). If that proves too heavy, the alternative is a BLINCS-signed chain key with per-recipient MACs through the pairwise sessions, which costs bytes per member instead.
+- BLINCS key generation time and tree cache size on a phone (the revision is pinned and its signer is hedged; 16.1), and whether to adopt a 144-bit profile if the authors ship one.
+- Group and hosted messages carry a 6,656 B signature each (16.5, Hosting 5). If that proves too heavy, the alternative is a BLINCS-signed chain key with per-recipient MACs through the pairwise sessions, which costs bytes per member instead.
 - HQC's FIPS status, and which HQC implementation is constant-time enough to vendor; earlier reference code had timing leaks.
 - Exact wire encoding of 16.3's handshake and 16.6's `fc/2`.
 - Recovery-signature policies.
@@ -1749,7 +1775,7 @@ This allows a usable default without pretending all first-use connections have e
 
 The intended architecture can be summarized as follows.
 
-**Identity layer:** Stable self-certifying Merkle commitments to BLINCS-144 identity keys and recovery policies; every exchange key is ephemeral and signed by them.
+**Identity layer:** Stable self-certifying Merkle commitments to BLINCS-128 identity keys and recovery policies; every exchange key is ephemeral and signed by them.
 
 **Transport layer:** Direct IP/port connections authenticated against those commitments, with protocol-magic and transcript binding.
 

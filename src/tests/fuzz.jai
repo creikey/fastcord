@@ -55,6 +55,7 @@ mls :: #import "voice_mls";
 netio :: #import "netio";
 protobuf :: #import "protobuf";
 serve :: #import "serve";
+suite2 :: #import "suite2";
 stt :: #import "stt";
 ui :: #import "ui";
 vault :: #import "vault";
@@ -114,6 +115,8 @@ TARGETS :: Target.[
 	.{"scrypt", run_scrypt, "\x01\x0a\x01\x03\x01\x01\x08password\x04NaCl\x40", "", .Choices},
 	.{"hpke", run_hpke, "\x00\x07fc test\x06item 7\x01\x20the item key, 32 bytes long ....\x00", "", .Choices},
 	.{"vault", run_vault, "\x00\x05pass1\x01\x00\x02\x03\x03\x01\x02\x05\x03\x02\x01\x0f\x02\x0e\x07\x0f", "", .Choices},
+	.{"blincs", run_blincs, "\x01", "", .Bytes},
+	.{"prekey_set", run_prekey_set, "\x01", "", .Bytes},
 	.{"page", run_page, "<html><head><title>a &amp; b</title><meta property=\"og:title\" content='x'><meta name=description content=\"d\"></head>", "", .Bytes},
 ];
 
@@ -263,6 +266,85 @@ run_e2e :: (data: []u8) {
 	took("header", ok);
 	_, _, ok = e2e.parse_group(data);
 	took("group", ok);
+}
+
+// Overlays the input on a known-good base: a pair of offset bytes and a value, repeated. An empty overlay is the base
+// itself, so the accepting path stays reachable, and every other input is a few bytes of damage to it.
+overlay :: (base: []u8, d: []u8) -> []u8 {
+	out := array_copy(base,, temp);
+	i := 0;
+	while i + 2 < d.count {
+		out[((cast(int) d[i] << 8) | d[i + 1]) % out.count] = d[i + 2];
+		i += 3;
+	}
+	return out;
+}
+
+// BLINCS verification of untrusted signatures, messages and keys. The base is the known-answer file's vector 1, so
+// verification takes seconds to set up nowhere: it is read once. The first byte picks what the rest changes.
+blincs_base: struct { pk, msg, sig: []u8; };
+run_blincs :: (data: []u8) {
+	if !blincs_base.pk.count {
+		text, ok := read_entire_file("vendor/blincs/blincs_v2_kat.json");
+		oracle(ok, "blincs: the known-answer file is missing");
+		hex :: (text: string, key: string, pos: *s64) -> []u8 {
+			i := find_index_from_left(text, key, pos.*);
+			start := i + key.count;
+			end := start;
+			while text[end] != #char "\"" end += 1;
+			pos.* = end;
+			out := NewArray((end - start) / 2, u8, false);
+			val :: (c: u8) -> int { return ifx c <= #char "9" then c - #char "0" else c - #char "a" + 10; }
+			for 0..out.count - 1 out[it] = xx (val(text[start + 2 * it]) * 16 + val(text[start + 2 * it + 1]));
+			return out;
+		}
+		pos: s64;
+		blincs_base.pk = hex(text, "\"pk\": \"", *pos);
+		for 0..1 { blincs_base.msg = hex(text, "\"msg_hex\": \"", *pos); hex(text, "\"opt_rand\": \"", *pos); blincs_base.sig = hex(text, "\"sig_hex\": \"", *pos); }
+	}
+	if !data.count return;
+	mode := data[0] % 4;
+	rest := array_view(data, 1, data.count - 1);
+	ok: bool;
+	if mode == 0 ok = crypto.blincs_verify(blincs_base.pk, blincs_base.msg, rest);
+	else if mode == 1 {
+		sig := overlay(blincs_base.sig, rest);
+		ok = crypto.blincs_verify(blincs_base.pk, blincs_base.msg, sig);
+		oracle(ok == (memcmp(sig.data, blincs_base.sig.data, sig.count) == 0), "blincs: a changed signature verified, or the real one didn't");
+	} else if mode == 2 {
+		msg := overlay(blincs_base.msg, rest);
+		ok = crypto.blincs_verify(blincs_base.pk, msg, blincs_base.sig);
+		oracle(ok == (msg.count == blincs_base.msg.count && memcmp(msg.data, blincs_base.msg.data, msg.count) == 0), "blincs: a changed message verified");
+	} else {
+		pk := overlay(blincs_base.pk, rest);
+		ok = crypto.blincs_verify(pk, blincs_base.msg, blincs_base.sig);
+		oracle(ok == (memcmp(pk.data, blincs_base.pk.data, pk.count) == 0), "blincs: a changed key verified");
+	}
+	took(ifx mode == 0 then "raw" else ifx mode == 1 then "signature" else ifx mode == 2 then "message" else "key", ok);
+}
+
+// The signed prekey set's parser, and its verifier under a key that signed nothing (so it must always refuse).
+// Mode 0 reads the input as the whole set; the others change a valid one, built once.
+prekey_base: []u8;
+run_prekey_set :: (data: []u8) {
+	if !prekey_base.count {
+		root: [32]u8;
+		set, _ := suite2.prekey_set_generate(root, 1, 5000);
+		body := suite2.prekey_set_body(*set);
+		prekey_base = NewArray(suite2.SIGNED_PREKEY_SET_BYTES, u8, true);
+		memcpy(prekey_base.data, body.data, body.count);
+	}
+	if !data.count return;
+	b := ifx data[0] % 3 == 0 then array_view(data, 1, data.count - 1) else overlay(prekey_base, array_view(data, 1, data.count - 1));
+	set, ok := suite2.prekey_set_parse(b);
+	if took("parse", ok) {
+		again := suite2.prekey_set_body(*set);
+		oracle(memcmp(again.data, b.data, again.count) == 0, "prekey_set: a parsed set doesn't encode back to its bytes");
+		oracle(set.expires >= 0 && crypto.mlkem1024_valid_public(set.mlkem), "prekey_set: a parsed set breaks its own rules");
+	}
+	key: [crypto.BLINCS_PUBLIC_BYTES]u8;
+	_, vok := suite2.prekey_set_verify(b, key, 0);
+	oracle(!vok, "prekey_set: a set verified under a key that signed nothing");
 }
 
 run_fc_text :: (data: []u8) {
