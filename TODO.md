@@ -104,6 +104,7 @@
   - Device certificates (`authority.issue_device_cert`, `renew_device_cert`) exist with tests, but nothing issues or renews one in the app yet: that needs device sync. Wire renewal when it lands.
   - A rotated identity can't log in to a server yet: `serve.member_login` proves the key against the root with `keys.proof`, which only holds for unrotated keys. Hosting 2 must send the authority log (or its latest checkpoint and a state proof) instead.
   - The recovery key's export is a file only: add the printout. Offer the portable backup before the first server join. A log's checkpoint is renewed only at startup (`open_log`, within 60 days of expiry): renew in a long-running session too.
+  - Fuzz targets (`src/tests/fuzz.jai`) for the new parsers: `keys.import_keypair`, `keys.import_recovery`, `authority.verify_device_cert` and `authority.read_log_file`. Only byte-flip and truncation checks in `src/tests` cover them so far.
   - `--print-key` (`app_main.jai`) still says "no key yet" when key files exist but can't be opened; E2E and the owner's signing still use the first key, not the server's chosen one; Settings > Keys isn't in the user menu yet; the export takes a typed file path (no file dialog).
   - Later:
     - Easy device sync, by QR code or an encrypted export. The new device shows the QR (a one-time public key) and the old one encrypts the keys to it, so a photographed QR leaks nothing. Both carry `fastcord.db` too (beside the keys, in `e2e/`), whose sessions and stored plaintexts are every encrypted DM.
