@@ -441,7 +441,8 @@ plan_import :: (cur: *Store, ex: *Export) -> Plan {
 	pl: Plan;
 	sw: witness.Witness;
 	restore(*sw, cur);
-	add :: (pl: *Plan, kind: Change_Kind, text: string) #expand { array_add(*pl.changes, .{kind, text}); }
+	// The text is copied: a plan made on a worker thread outlives that thread's temporary storage.
+	add :: (pl: *Plan, kind: Change_Kind, text: string) #expand { array_add(*pl.changes, .{kind, copy_string(text)}); }
 	for e: ex.entries {
 		name := ifx e.label then tprint("% (%)", e.label, short(e.root)) else short(e.root);
 		if e.kind == .Server {

@@ -135,6 +135,7 @@ hosted_check :: (h: *Hosted_Server, m: *dc.Message) -> serve.Verdict {
 		if pinned.* != m.fc_root return .Bad;
 	} else {
 		table_set(*hosted_authors, copy_string(key), copy_string(m.fc_root));
+		trust_note_author(h.inv.root, tprint("%", m.author_id), author);
 	}
 	server := h.inv.root;
 	bytes: []u8;
@@ -205,6 +206,7 @@ hosted_join :: (url: string, moved_seen := false) -> bool, string {
 // hosted_frame finishes logins and keeps every connection that isn't app.client polled.
 hosted_frame :: () {
 	identity_frame(); // The key jobs finish here, whether or not Settings > Keys is open.
+	trust_frame();
 	for h: hosted {
 		if h.forget && (!h.thread || thread_is_done(h.thread)) {
 			if h.thread {
@@ -229,7 +231,7 @@ hosted_frame :: () {
 			thread_deinit(h.thread);
 			free(h.thread);
 			h.thread = null;
-			if h.inv.has_root settings_save(); // The login may have advanced the server's record.
+			if h.inv.has_root { settings_save(); trust_note_server(h); } // The login may have advanced the server's record.
 			if h.forked toast_show(tprint(L("% has two histories and stays blocked until its owner's recovery key signs a continuation."), ifx h.title then h.title else h.inv.host), false);
 			if h.token {
 				h.joined, h.backoff, h.retry_at = true, 0, 0;
@@ -293,6 +295,7 @@ hosted_frame :: () {
 			if g && g.name != h.title {
 				free(h.title);
 				h.title = copy_string(g.name);
+				trust_note_server(h);
 			}
 			if g hosted_follow_address(h, g.fc_address);
 		}
@@ -597,6 +600,8 @@ hosted_start :: (h: *Hosted_Server) {
 
 hosted_login :: (h: *Hosted_Server) {
 	while !atomic_load(*idk.done) sleep_milliseconds(50);
+	// The records fastcord.db holds are in the witness before any server is asked: a login would otherwise accept a rollback.
+	while e2e_db && !atomic_load(*trs.loaded) sleep_milliseconds(20);
 	i := identity_for(h.key_root);
 	if i >= 0 {
 		// Log in first (FEDERATED.md 16.9): the move to suite 2 runs on in the background, and a server that has

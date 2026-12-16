@@ -648,7 +648,7 @@ settings_modal :: () {
 				settings_nav_search(); // view_settings_prefs.jai: filters the items below
 				spacer(.Y, 8);
 				// 0.0.419: Streamer Mode is a section of Appearance (its sub-nav), not a page
-				items := Settings_Item.[.{"Account", "user-circle", L("Account")}, .{"Profiles", "pencil", L("Profiles")}, .{"Data & Privacy", "eye-slash", L("Data & Privacy")}, .{"Messaging Permissions", "lock", L("Messaging Permissions")}, .{"Appearance", "paint-palette", L("Appearance")}, .{"Voice & Video", "microphone", L("Voice & Video")}, .{"Chat", "chat", L("Chat")}, .{"Notifications", "bell", L("Notifications")}, .{"Keybinds", "key", L("Keybinds")}, .{"Accessibility", "eye", L("Accessibility")}, .{"System", "screen", L("System")}, .{"Language & Time", "clock", L("Language & Time")}, .{"Devices", "phone", L("Devices")}, .{"Keys", "key", L("Keys")}, .{"Connected Apps", "link", L("Connected Apps")}, .{"Activity Privacy", "game-controller", L("Activity Privacy")}, .{"Developer", "angle-brackets", L("Developer")}];
+				items := Settings_Item.[.{"Account", "user-circle", L("Account")}, .{"Profiles", "pencil", L("Profiles")}, .{"Data & Privacy", "eye-slash", L("Data & Privacy")}, .{"Messaging Permissions", "lock", L("Messaging Permissions")}, .{"Appearance", "paint-palette", L("Appearance")}, .{"Voice & Video", "microphone", L("Voice & Video")}, .{"Chat", "chat", L("Chat")}, .{"Notifications", "bell", L("Notifications")}, .{"Keybinds", "key", L("Keybinds")}, .{"Accessibility", "eye", L("Accessibility")}, .{"System", "screen", L("System")}, .{"Language & Time", "clock", L("Language & Time")}, .{"Devices", "phone", L("Devices")}, .{"Keys", "key", L("Keys")}, .{"Trusted Identities", "lock", L("Trusted Identities")},.{"Connected Apps", "link", L("Connected Apps")}, .{"Activity Privacy", "game-controller", L("Activity Privacy")}, .{"Developer", "angle-brackets", L("Developer")}];
 				for items {
 					if it.name == "System" && OS == .MACOS continue; // the client's System panel: Windows and Linux
 					if !settings_nav_match(it.name) && !(it.name == "Appearance" && settings_nav_match("Streamer Mode")) { continue; }
@@ -728,6 +728,8 @@ settings_modal :: () {
 					devices_page();
 				} else if settings_page == "Keys" {
 					keys_page(); // view_settings_keys.jai
+				} else if settings_page == "Trusted Identities" {
+					trust_page(); // trust.jai
 				} else if settings_page == "Messaging Permissions" {
 					messaging_page();
 				} else if settings_page == "Activity Privacy" {

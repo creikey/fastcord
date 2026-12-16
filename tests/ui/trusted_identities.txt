@@ -1,0 +1,41 @@
+# Settings > Trusted Identities: a server joined by a root invite is listed as pinned from the invite, exports a file signed by
+# the identity (written under build/), shows what importing it would change (nothing: it is the same), and Remove drops it.
+wait 5
+suite2_move
+serve_root
+serve_join
+settle 3
+click 36 157
+settle 3
+click 700 683
+type hello trusted
+key enter
+settle 4
+expect_verified
+settle 2
+click 338 683
+settle 3
+move 160 500
+scroll 0 -600
+settle 2
+click_text "Trusted Identities"
+settle 3
+shot build/ui-trusted_identities.png
+expect_visible "Pinned from an invite."
+click_text "A new file's path, or an export to import"
+type build/ui-trusted_identities.fctrust
+click_text "Export, Signed by Your Identity"
+settle 3
+shot build/ui-trusted_identities_export.png
+expect_visible "Exported 1 entries, signed by your identity."
+click_text "Import: Show What Would Change"
+settle 3
+expect_visible "Nothing in that file would change anything."
+shot build/ui-trusted_identities_import.png
+click_text "Cancel"
+settle 1
+click_text "Remove"
+settle 2
+shot build/ui-trusted_identities_removed.png
+expect_visible "Removed. You are still in that server, and its invite pins it again the next time it connects."
+shot build/ui-trusted_identities_removed.png
