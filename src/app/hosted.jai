@@ -547,24 +547,21 @@ use_guild_client :: (gid: dc.Snowflake) -> *dc.Client {
 #scope_file
 
 hosted_free :: (h: *Hosted_Server) {
-	serve.free_signer(h.signer);
-	free(h.invite);
-	free(h.name);
 	if h.renew {
 		while !thread_is_done(h.renew) sleep_milliseconds(20);
 		thread_deinit(h.renew);
 		free(h.renew);
 	}
-	free(h.title);
+	serve.free_signer(h.signer);
 	serve.free_signer(h.signer_next);
+	free(h.invite);
+	free(h.name);
+	free(h.title);
 	free(h.error);
 	free(h.custom_sent);
 	free(h);
 }
 
-hosted_start :: (h: *Hosted_Server) {
-	free(h.error);
-	h.error, h.status = "", 0;
 // hosted_new_chain makes a chain for h's server and files it there; null when it can't (seconds: off the UI thread).
 hosted_new_chain :: (h: *Hosted_Server, k2: *suite2.Keys2, update: []u8, token: string) -> *serve.Msg_Signer {
 	sg := serve.make_chain(lms_home(), k2, update, h.inv.root);
@@ -592,6 +589,9 @@ hosted_renew :: (h: *Hosted_Server) {
 	platform.request_frame();
 }
 
+hosted_start :: (h: *Hosted_Server) {
+	free(h.error);
+	h.error, h.status = "", 0;
 	h.thread = dc.spawn(h, hosted_login);
 }
 

@@ -174,7 +174,6 @@ encrypted_frame :: () {
 					t := table_find_pointer(*ee.shown, dc.parse_snowflake(r.target));
 					if t && !t.pending t.stale = true;
 				}
-				if r.result == .Ok && (r.content == .React || r.content == .Unreact) reaction_note(dc.parse_snowflake(r.target), dc.parse_snowflake(r.from), r.out_text, id, r.content == .React);
 				if r.result == .Chain_Reused && r.from != r.conv.me {
 					// A leaf of their LMS chain signed two messages: the chain is dropped, and they're asked for a new one.
 					cv := r.conv;
@@ -185,6 +184,7 @@ encrypted_frame :: () {
 					array_add(*q.members, copy_string(r.from));
 					e2e_submit(q);
 				}
+				if r.result == .Ok && (r.content == .React || r.content == .Unreact) reaction_note(dc.parse_snowflake(r.target), dc.parse_snowflake(r.from), r.out_text, id, r.content == .React);
 				if r.result == .Ok && r.content == .Accept && r.from != r.conv.me {
 					ee.generation += 1;
 					ch.has_session, ch.loaded = true, false; // Reload for the peer's root.
@@ -222,9 +222,9 @@ encrypted_frame :: () {
 				dm := dc.channel_get(store(), dc.parse_snowflake(r.conv.id));
 				if dm && dm.kind == .Group_DM && !ch.hello_asked && !begins_with(r.conv.carrier, HOSTED) send_hello(dm.id);
 			case .Send;
+				if r.content == .Chain_Request { if r.result == .Ok send_packet(r, .Ok, "", .Sender_Key); continue; } // hidden like a chain
 				if r.content == .Bottle_Key && r.result == .No_Session { bottle_no_session(r); continue; }
 				if r.result != .Ok {
-				if r.content == .Chain_Request { if r.result == .Ok send_packet(r, .Ok, "", .Sender_Key); continue; } // hidden like a chain
 					if r.content == .Delete delete_committed(dc.parse_snowflake(r.target)); // not deleted: it shows again
 					toast_show(ifx r.result == .Too_Long then L("That's too long to send encrypted.") else L("Couldn't encrypt the message."), false);
 					_, atts := table_remove(*ee.attachments, r);
@@ -764,8 +764,8 @@ encrypted_body :: (m: *dc.Message) -> handled: bool, plaintext: string {
 			if adm_button("rekey", L("Send New Key"), .Secondary) && identity_ready() && net_action() send_hello(m.channel_id);
 		}
 		return true, "";
-	if sh.result == .Chain_Reused { muted(tprint(L("%'s group key was used twice, so it was dropped and a new one was asked for. Its messages don't open."), name)); return true, ""; }
 	}
+	if sh.result == .Chain_Reused { muted(tprint(L("%'s group key was used twice, so it was dropped and a new one was asked for. Its messages don't open."), name)); return true, ""; }
 	if sh.result != .Hello { muted(L("Encrypted message")); return true, ""; }
 	if mine || sh.accepted { muted(tprint(L("% turned on encryption."), name)); return true, ""; }
 	r := row("hello");
@@ -943,16 +943,17 @@ encrypted_warning :: (dm: *dc.Channel) {
 		spacer(.X, 16);
 		icon("warn", "warning", 18, T("--status-warning"));
 		spacer(.X, 8);
-		p := ui.box(tprint(L("%'s encryption key changed. Compare safety numbers before trusting new messages.##text"), dm_name(dm)), .Draw_Text | .Wrap_Text);
+		p := ui.box(ifx rotated then tprint(L("%'s keys rotated. Their safety number is the same, so a verified chat stays verified.##text"), dm_name(dm))
+			else tprint(L("%'s encryption key changed. Compare safety numbers before trusting new messages.##text"), dm_name(dm)), .Draw_Text | .Wrap_Text);
 		p.semantic_size = .[ui.fill(), ui.text_size()];
 		p.style.font = F(.Normal);
 		p.style.font_size = 14;
 		p.style.line_height = 18;
 		p.style.text_color = T("--text-default");
 		spacer(.X, 12);
-		if adm_button("compare", L("Compare"), .Primary) app.view.hide_dm_profile = false;
+		if !rotated && adm_button("compare", L("Compare"), .Primary) app.view.hide_dm_profile = false;
 		spacer(.X, 8);
-		if adm_button("dismiss", L("Dismiss"), .Secondary) encrypted_verify(dm.id, false);
+		if adm_button("dismiss", L("Dismiss"), .Secondary) encrypted_verify(dm.id, rotated && ch.verified);
 		spacer(.X, 12);
 	}
 	sep := ui.box("keysep", .Draw_Background);
@@ -1000,6 +1001,11 @@ my_identity :: () -> e2e.Identity {
 	return me;
 }
 
+// This installation's LMS state folder and ID (keys/lms, keys/install_id). The key job opens it, off the UI thread, before
+// any identity is ready to sign.
+lms_home_cache: e2e.Lms_Home;
+lms_home :: () -> e2e.Lms_Home { return lms_home_cache; }
+
 e2e_submit :: (r: *e2e.Request) {
 	array_add(*ee.inflight, r);
 	e2e.submit(e2e_db, r);
@@ -1027,11 +1033,6 @@ send_packet :: (r: *e2e.Request, result: e2e.Result, text: string, content := e2
 			own := find_or_add(*ee.shown, post_packet(c, channel, r.conv.carrier, r.packet, true));
 			own.* = .{result = .Ok, content = .Edit, detached = true, sent = true}; // hidden while it's on its way
 		} else {
-// This installation's LMS state folder and ID (keys/lms, keys/install_id). The key job opens it, off the UI thread, before
-// any identity is ready to sign.
-lms_home_cache: e2e.Lms_Home;
-lms_home :: () -> e2e.Lms_Home { return lms_home_cache; }
-
 			dc.edit_message(c, channel, target, carrier_text(r.conv.carrier, r.packet));
 		}
 		sh := table_find_pointer(*ee.shown, target);

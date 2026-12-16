@@ -770,7 +770,6 @@ script_command :: (path: string, f: []string, t: *float64, depth := 0) {
 		want := unquote(join_args(f));
 		if text_shown(want) != (f[0] == "expect_visible") script_fail(path, "% failed: \"%\"", f[0], want);
 		return;
-	case "never_visible";
 	case "expect_verified";
 		// expect_verified: a message on the selected server has a signature that checked out (and none has a bad one).
 		good := 0;
@@ -785,6 +784,7 @@ script_command :: (path: string, f: []string, t: *float64, depth := 0) {
 			script_fail(path, "expect_verified: no message verified (id:verdict:chain length) %", seen);
 		}
 		return;
+	case "never_visible";
 		// never_visible <seconds> "<text>": real-time frames, none of which may show it (a one-frame flash fails)
 		want := unquote(join_args(array_view(f, 1)));
 		start := current_time_monotonic();
@@ -1136,18 +1136,17 @@ script_command :: (path: string, f: []string, t: *float64, depth := 0) {
 			why := serve.ensure_root(s, "127.0.0.1", s.listener.port);
 			if why script_fail(path, "serve_join: %", why);
 		}
-		hosted_join(serve.invite_url(s, "127.0.0.1", s.listener.port, serve.owner_invite(s)));
 		if script_dht {
 			why := serve.start_dht(s, 40000 + cast(int) (to_milliseconds(current_time_consensus()) % 20000), "127.0.0.1", "");
 			if why script_fail(path, "serve_join: %", why);
 		}
 		script_server = s;
+		hosted_join(serve.invite_url(s, "127.0.0.1", s.listener.port, serve.owner_invite(s)));
 		return;
 	case "serve_root";
 		// serve_root: the next serve_join gives its server a root, so its invite is fc://<root>/<code>?hint= (run suite2_move first).
 		script_root = true;
 		return;
-		// serve_member <name> [bundle]: another member joins the serve_join server with a fresh key, on a
 	case "serve_dht";
 		// serve_dht: the next serve_join also runs a DHT node (loopback, a random UDP port), so members can file and fetch key bundles.
 		script_dht = true;
@@ -1185,6 +1184,7 @@ script_command :: (path: string, f: []string, t: *float64, depth := 0) {
 		if !serve.dht_holds(script_server, idk.v2[0].keys.root, "kb1") script_fail(path, "expect_directory: no bundle was filed");
 		return;
 	case "serve_member";
+		// serve_member <name> [bundle]: another member joins the serve_join server with a fresh key, on a
 		// thread; with bundle, serve also keeps an E2E prekey bundle of theirs.
 		if !script_server || f.count < 2 script_fail(path, "serve_member: needs serve_join and a name");
 		Member :: struct { invite: string; name: string; bundle: bool; }
@@ -1234,8 +1234,8 @@ script_command :: (path: string, f: []string, t: *float64, depth := 0) {
 		}
 		if idk.v2[0].status != .Ready script_fail(path, "suite2_move: % %", idk.v2[0].status, idk.v2[0].message);
 		return;
-		if !script_server script_fail(path, "expect_served: no serve_join");
 	case "expect_served";
+		if !script_server script_fail(path, "expect_served: no serve_join");
 		locks.guard(*script_server.misses_mu);
 		if script_server.misses.count script_fail(path, "expect_served: % request(s) had no route: %", script_server.misses.count, script_server.misses);
 		return;
@@ -1525,9 +1525,9 @@ script_fail :: (path: string, what: string, args: ..Any) {
 
 script_t: float64; // headless clock for scripts run outside run_script (the sweep)
 script_root: bool; // serve_root's
-
 script_dht: bool; // serve_dht's
 script_server: *serve.Server; // serve_join's
+
 // Runs script lines, by default on the shared clock (the sweep replays per-screen setup this way).
 script_exec :: (lines: []string, path: string, t := *script_t) {
 	for line: lines {
