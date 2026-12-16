@@ -316,10 +316,10 @@ Records :: struct {
 }
 
 // parse_invite_root reads fc://<root hex>/<code>?hint=<host:port>. host, id_hex and code point into url. Linear, no
-// regex; the hint is the only query key read.
+// regex; the hint must come first, and the keys after it (anchor and name, read by invite_name) are skipped here.
 parse_invite_root :: (url: string) -> Invite, bool {
 	inv: Invite;
-	if url.count > 512 return inv, false;
+	if url.count > INVITE_MAX return inv, false;
 	rest := advance(url, "fc://".count);
 	if rest.count < 66 || rest[64] != #char "/" || !unhex(slice(rest, 0, 64), inv.root) return inv, false;
 	inv.id_hex = slice(rest, 0, 64);
@@ -332,6 +332,8 @@ parse_invite_root :: (url: string) -> Invite, bool {
 	query := advance(rest, q + 1);
 	if !begins_with(query, "hint=") return inv, false;
 	hostport := advance(query, "hint=".count);
+	amp := find_index_from_left(hostport, #char "&");
+	if amp >= 0 hostport = slice(hostport, 0, amp);
 	colon := find_index_from_right(hostport, #char ":");
 	if colon <= 0 return inv, false;
 	inv.host = slice(hostport, 0, colon);
@@ -342,6 +344,67 @@ parse_invite_root :: (url: string) -> Invite, bool {
 	inv.port = port;
 	inv.has_root = true;
 	return inv, true;
+}
+
+INVITE_MAX :: 2048;
+
+// An invite may carry a name: ...&anchor=<root hex>&name=<path>, where path is '/'-separated labels written with %XX
+// for every byte but letters, digits and "-._~/". It says "under that anchor this server is called path". It proves
+// nothing until the reader resolves it (FEDERATED.md 4) and finds that it leads to the invite's root.
+invite_url_named :: (url: string, anchor: [32]u8, path: string, allocator := temp) -> string {
+	b: String_Builder;
+	b.allocator = temp;
+	append(*b, url);
+	append(*b, "&anchor=");
+	append(*b, hex(anchor,, temp));
+	append(*b, "&name=");
+	digits := "0123456789abcdef";
+	for path {
+		if is_alnum(it) || it == #char "-" || it == #char "." || it == #char "_" || it == #char "~" || it == #char "/" {
+			append(*b, string.{1, *path[it_index]});
+		} else {
+			append(*b, "%");
+			append(*b, string.{1, *digits[it >> 4]});
+			append(*b, string.{1, *digits[it & 15]});
+		}
+	}
+	return copy_string(builder_to_string(*b,, temp),, allocator);
+}
+
+// invite_name reads the anchor and the name path an invite carries (path in temp). ok is false if it carries none, or a damaged one.
+invite_name :: (url: string) -> anchor: [32]u8, path: string, ok: bool {
+	anchor: [32]u8;
+	if url.count > INVITE_MAX return anchor, "", false;
+	q := find_index_from_left(url, #char "?");
+	if q < 0 return anchor, "", false;
+	have_anchor, path := false, "";
+	rest := advance(url, q + 1);
+	while rest.count {
+		amp := find_index_from_left(rest, #char "&");
+		part := ifx amp >= 0 then slice(rest, 0, amp) else rest;
+		rest = ifx amp >= 0 then advance(rest, amp + 1) else "";
+		if begins_with(part, "anchor=") {
+			have_anchor = unhex(advance(part, "anchor=".count), anchor);
+		} else if begins_with(part, "name=") {
+			text := advance(part, "name=".count);
+			out := alloc_string(text.count,, temp);
+			n, i := 0, 0;
+			while i < text.count {
+				c := text[i];
+				if c == #char "%" {
+					v: [1]u8;
+					if i + 2 >= text.count || !unhex(slice(text, i + 1, 2), v) return anchor, "", false;
+					c = v[0];
+					i += 2;
+				}
+				out[n] = c;
+				n += 1;
+				i += 1;
+			}
+			path = slice(out, 0, n);
+		}
+	}
+	return anchor, path, have_anchor && path.count > 0;
 }
 
 // A Resolved is what resolve_record found out about a server's root.

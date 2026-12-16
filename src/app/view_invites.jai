@@ -278,6 +278,7 @@ fc_invite_cards_view :: (m: *dc.Message) {
 				if g name = g.name;
 			}
 			label(ifx name then name else tprint("%:%", inv.host, inv.port), .Semibold, 20, T("--text-strong"), 24);
+			if inv.has_root names_card(url, inv.root);
 			spacer(.Y, 16);
 			text := ifx ready then L("Go to Server") else ifx h then L("Joining…") else L("Join Server");
 			if wide_button("join", text, T("--status-positive-background")) {

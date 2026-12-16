@@ -1,0 +1,36 @@
+# Delegated names (Federation 2): our identity names the first server "paypal" in its DHT node, and the invite carries the
+# name; after joining, the name checks out through the server and is pinned, so the server is trusted as delegated. A
+# second server gets a local name written with look-alike letters, which the Trusted Identities page flags (mixed
+# alphabets, looks like ASCII, and the same look as "paypal").
+wait 5
+suite2_move
+serve_root
+serve_dht
+serve_name paypal
+serve_join
+settle 3
+expect_name paypal
+serve_join other
+settle 3
+click 36 157
+settle 3
+click 338 683
+settle 3
+move 160 500
+scroll 0 -600
+settle 2
+click_text "Trusted Identities"
+settle 3
+shot build/ui-names_page.png
+expect_visible "Delegated: a name from an identity you trust led to it."
+expect_visible "Named paypal by your identity."
+click_text "Set Name"
+settle 1
+click_text "A name only you see"
+type раураl
+click_text "Save Name"
+settle 2
+shot build/ui-names_lookalike.png
+expect_visible "Its name mixes letters of different alphabets, a common way to fake a name."
+expect_visible "Its name isn't plain ASCII but looks like it. Check that it is the name you meant."
+expect_visible "Its name looks like \"paypal\", the name of another identity you trust."

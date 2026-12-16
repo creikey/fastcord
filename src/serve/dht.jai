@@ -252,3 +252,22 @@ names_fetch :: (host: string, port: int, pin: [32]u8, sni: string, token: string
 	bytes, ok := base64_decode(ifx f.kind == .String then f.s else "",, temp);
 	return ifx ok && bytes.count <= dht.MAX_VALUE then cast([]u8) bytes else .[];
 }
+
+// A host a client may ask for grants (the hosted servers it is logged in to).
+Names_Host :: struct { host: string; port: int; pin: [32]u8; sni: string; token: string; }
+
+// names_source is a names.Source that asks each host in turn and takes the first answer that checks out: it is the
+// grant the issuer made for that label, its log verifies and hasn't expired. A host that lies or errs costs only its
+// turn. Blocks on the network: resolve on a thread. hosts must outlive the resolution.
+names_source :: (hosts: *[]Names_Host) -> names.Source {
+	return .{hosts, (user: *void, issuer: [32]u8, label: string) -> []u8 {
+		hosts := cast(*[]Names_Host) user;
+		for hosts.* {
+			blob := names_fetch(it.host, it.port, it.pin, it.sni, it.token, issuer, label);
+			if !blob.count continue;
+			c, r := names.check_proof(blob, issuer, 0, unix_ms());
+			if r == .Ok && c.d.label == label return blob;
+		}
+		return .[];
+	}};
+}

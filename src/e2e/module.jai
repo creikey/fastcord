@@ -376,6 +376,12 @@ SQL,
 CREATE TABLE trust_roots(id BLOB PRIMARY KEY, kind INTEGER NOT NULL, root BLOB NOT NULL, how INTEGER NOT NULL, added INTEGER NOT NULL, label TEXT NOT NULL, history BLOB, other BLOB) WITHOUT ROWID;
 CREATE TABLE trust_authors(server BLOB NOT NULL, author TEXT NOT NULL, root BLOB NOT NULL, PRIMARY KEY(server, author)) WITHOUT ROWID;
 SQL,
+	// Delegated names (src/names, Federation 2): the names pinned (under a trusted anchor, a path led to a root), and the
+	// names the person gave a root themselves.
+	#string SQL
+CREATE TABLE trust_names(anchor BLOB NOT NULL, path TEXT NOT NULL, root BLOB NOT NULL, added INTEGER NOT NULL, PRIMARY KEY(anchor, path)) WITHOUT ROWID;
+CREATE TABLE trust_aliases(root BLOB PRIMARY KEY, alias TEXT NOT NULL) WITHOUT ROWID;
+SQL,
 ];
 
 // The entries that wiped users' sessions and history, before E2E shipped in v0.6.2. Never add to this:

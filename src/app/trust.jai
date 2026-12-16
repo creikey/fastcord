@@ -2,7 +2,7 @@
 // exports and imports a signed file, and Settings > Trusted Identities. Nothing here waits on disk or on signature checks
 // on the UI thread: the database thread and a worker do that, and the frame polls them.
 
-Trust_Op :: enum u8 { Load; Refresh; Save; Remove; Verify; }
+Trust_Op :: enum u8 { Load; Refresh; Save; Remove; Verify; Forget_Alias; }
 
 Trust_Job :: struct {
 	#as using job: e2e.Job;
@@ -66,6 +66,7 @@ trust_submit :: (op: Trust_Op, store := trust.Store.{}, kind := trust.Kind.None,
 			case .Save; j.ok = trust.db_save(d.sql, j.store);
 			case .Remove; j.ok = trust.db_remove(d.sql, j.kind, j.id);
 			case .Verify; j.ok = trust.db_verify_peers(d.sql, j.peers);
+			case .Forget_Alias; j.ok = j.id.count == 32 && trust.db_forget_alias(d.sql, (cast(*[32]u8) j.id.data).*);
 		}
 	};
 	array_add(*trs.jobs, j);
@@ -96,7 +97,7 @@ trust_frame :: () {
 		} else if (j.op == .Remove || j.op == .Verify) && !j.failed {
 			trust_submit(.Refresh);
 		}
-		if j.op == .Save || j.op == .Remove || j.op == .Verify if !j.ok || j.failed trust_say(L("Couldn't save the trust store."), false);
+		if j.op == .Save || j.op == .Remove || j.op == .Verify || j.op == .Forget_Alias if !j.ok || j.failed trust_say(L("Couldn't save the trust store."), false);
 		if j.op == .Save trust.free_store(*j.store);
 		for *j.peers trust.free_entry(it);
 		free(j.peers.data);
@@ -104,6 +105,7 @@ trust_frame :: () {
 		free(j);
 	}
 	if trs.work && thread_is_done(trs.work.thread) trust_work_done();
+	names_frame();
 }
 
 // trust_merge_first takes what fastcord.db held: its histories go into the witness (which refuses anything older from
@@ -134,6 +136,10 @@ trust_merge_peers :: (fresh: trust.Store) {
 	array_free(fresh.entries);
 	for fresh.pins free(it.author);
 	array_free(fresh.pins);
+	for fresh.names free(it.path);
+	array_free(fresh.names);
+	for fresh.aliases free(it.text);
+	array_free(fresh.aliases);
 	trs.refreshed = platform.time_now();
 }
 
@@ -152,6 +158,7 @@ trust_note_server :: (h: *Hosted_Server) {
 		dirty = true;
 	}
 	if dirty trust_save();
+	names_check_joined(h);
 }
 
 // trust_note_author pins the root a member of a server was first seen under (the caller checked it isn't pinned yet).
@@ -288,6 +295,7 @@ trust_how :: (e: trust.Entry) -> string {
 		case .Verified; return L("Verified: you compared safety numbers.");
 		case .First_Seen; return L("Key taken when the conversation began; safety numbers not compared.");
 		case .Imported; return L("Imported from your trust export.");
+		case .Delegated; return L("Delegated: a name from an identity you trust led to it.");
 	}
 	return "";
 }
@@ -314,10 +322,12 @@ trust_page :: () {
 		r.semantic_size = .[ui.pct(1), ui.children()];
 		r.layout_axis = .Y;
 		{ ui.parent(r); defer ui.pop_parent();
-			name := ifx e.label then e.label else tprint("%…", slice(keys.root_hex(e.root), 0, 16));
+			name := names_title(e);
 			set_para("name", tprint("%  %", ifx e.kind == .Server then L("Server") else L("Person"), name), .Semibold, 16, 20, T("--text-strong"));
 			set_para("root", tprint("%…", slice(keys.root_hex(e.root), 0, 32)), .Normal, 12, 16, T("--text-muted"));
 			set_para("how", trust_how(e), .Normal, 12, 16, T("--text-muted"));
+			for n, ni: trs.store.names if same_root(n.root, e.root) set_para(tprint("named%", ni), tprint(L("Named %1 by %2."), n.path, names_root_text(n.anchor)), .Normal, 12, 16, T("--text-muted"));
+			for w, wi: names_warnings(e.root) set_para(tprint("warn%", wi), w, .Normal, 12, 16, T("--text-feedback-critical"));
 			if e.kind == .Server {
 				if e.other.count set_para("forked", L("This server showed two histories. It stays blocked until its owner's recovery key signs a continuation."), .Normal, 12, 16, T("--text-feedback-critical"));
 				for hosted if it.inv.has_root && memcmp(it.inv.root.data, e.root.data, 32) == 0 {
@@ -328,6 +338,20 @@ trust_page :: () {
 			}
 			spacer(.Y, 4);
 			if set_button(ifx e.kind == .Server then L("Remove##trustremove") else L("Mark Not Verified##trustremove"), .Secondary, !trs.work) trust_remove(e);
+			spacer(.Y, 4);
+			if nms.alias_open && same_root(nms.alias_root, e.root) {
+				set_input("alias", *nms.alias_ed, L("A name only you see"));
+				spacer(.Y, 4);
+				if set_button(L("Save Name##alias"), .Primary) {
+					names_alias_set(e.root, ui.editor_text(*nms.alias_ed));
+					nms.alias_open = false;
+				}
+				spacer(.Y, 4);
+				if set_button(L("Cancel##alias"), .Secondary) nms.alias_open = false;
+			} else if set_button(L("Set Name##alias"), .Secondary) {
+				nms.alias_open, nms.alias_root = true, e.root;
+				ui.editor_set_text(*nms.alias_ed, names_alias_of(e.root));
+			}
 			spacer(.Y, 12);
 		}
 	}

@@ -1141,7 +1141,42 @@ script_command :: (path: string, f: []string, t: *float64, depth := 0) {
 			if why script_fail(path, "serve_join: %", why);
 		}
 		script_server = s;
-		hosted_join(serve.invite_url(s, "127.0.0.1", s.listener.port, serve.owner_invite(s)));
+		invite := serve.invite_url(s, "127.0.0.1", s.listener.port, serve.owner_invite(s));
+		if script_name {
+			// The grant our identity makes for this server's root goes into its DHT node, and the invite carries the name.
+			i := identity_for("");
+			k2 := identity_k2(i);
+			mine: [32]u8;
+			if i >= 0 mine = idk.list[i].root;
+			log, st := auth.read_log(app_data_dir("keys"), mine);
+			if !k2 || st != .Ok || !s.dht script_fail(path, "serve_name: needs suite2_move, serve_root and serve_dht before serve_join");
+			now := serve.unix_ms();
+			grant := names.issue2(k2, .{label = script_name, child = serve.root_of(s), types = names.REC_SERVER, seq = 1, issued = now - 600000, expiry = now + 90 * 24 * 3600 * 1000});
+			names.publish(s.dht.node, grant, auth.update(*log, 0));
+			if !grant.count || !serve.dht_holds(s, k2.root, names.tag_of(script_name)) script_fail(path, "serve_name: the grant wasn't stored");
+			invite = serve.invite_url_named(invite, k2.root, script_name);
+			auth.free_log(*log);
+			script_name = "";
+		}
+		hosted_join(invite);
+		return;
+	case "serve_name";
+		// serve_name <label>: the next serve_join also names its server <label> under our identity, so its invite carries anchor and name.
+		script_name = copy_string(f[1],, context.default_allocator);
+		return;
+	case "expect_name";
+		// expect_name <path>: a name is pinned in the trust store, and its server is delegated, within 60 s.
+		if f.count < 2 script_fail(path, "expect_name: needs a path");
+		start := current_time_monotonic();
+		pinned :: (want: string) -> bool {
+			for n: trs.store.names if n.path == want for trs.store.entries if it.kind == .Server && it.how == .Delegated && memcmp(it.root.data, n.root.data, 32) == 0 return true;
+			return false;
+		}
+		while !pinned(f[1]) && to_float64_seconds(current_time_monotonic() - start) < 60 {
+			script_frame(t);
+			sleep_milliseconds(16);
+		}
+		if !pinned(f[1]) script_fail(path, "expect_name: % wasn't pinned as delegated", f[1]);
 		return;
 	case "serve_root";
 		// serve_root: the next serve_join gives its server a root, so its invite is fc://<root>/<code>?hint= (run suite2_move first).
@@ -1526,6 +1561,7 @@ script_fail :: (path: string, what: string, args: ..Any) {
 script_t: float64; // headless clock for scripts run outside run_script (the sweep)
 script_root: bool; // serve_root's
 script_dht: bool; // serve_dht's
+script_name: string; // serve_name's, heap
 script_server: *serve.Server; // serve_join's
 
 // Runs script lines, by default on the shared clock (the sweep replays per-screen setup this way).

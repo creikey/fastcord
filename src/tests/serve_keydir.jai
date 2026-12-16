@@ -154,6 +154,80 @@ main :: () {
 	for 0..299 long[it] = #char "a";
 	check(serve.names_fetch("127.0.0.1", bp, pb, inv_b.id_hex, b_token, k_alice.root, long).count == 0, "a label over the cap is refused");
 
+	// Resolving through hosts, as the app does (serve.names_source): the host's answer is checked again, a host that
+	// errs is skipped, and one that lies is refused.
+	bad_host := serve.Names_Host.{"127.0.0.1", bp, pb, inv_b.id_hex, "not-a-token"};
+	good_host := serve.Names_Host.{"127.0.0.1", bp, pb, inv_b.id_hex, b_token};
+	both: []serve.Names_Host = .[bad_host, good_host];
+	only_bad: []serve.Names_Host = .[bad_host];
+	ctx: names.Context;
+	ctx.source = serve.names_source(*both);
+	got_name, nr := names.resolve(*ctx, k_alice.root, "Friend", names.REC_SERVER, wall());
+	check(nr == .Ok && memcmp(got_name.root.data, bob.root.data, 32) == 0, tprint("alice/friend resolves to bob's root through B: %", nr));
+	ctx.source = serve.names_source(*only_bad);
+	_, nr = names.resolve(*ctx, k_alice.root, "friend", names.REC_SERVER, wall());
+	check(nr == .Not_Found, tprint("a host that refuses gives nothing: %", nr));
+	ctx.source = serve.names_source(*both);
+	_, nr = names.resolve(*ctx, k_alice.root, "nobody", names.REC_SERVER, wall());
+	check(nr == .Not_Found, tprint("an unknown name isn't found: %", nr));
+
+	Liar :: struct { real: names.Source; mode: int; swap: []u8; }
+	lying :: (user: *void, issuer: [32]u8, label: string) -> []u8 {
+		l := cast(*Liar) user;
+		if l.mode == 3 || l.mode == 4 return l.swap;
+		blob := l.real.fetch(l.real.user, issuer, label);
+		if !blob.count return blob;
+		out := array_copy(blob);
+		if l.mode == 1 out[20] ^= 1;                 // A byte of the grant itself.
+		if l.mode == 2 out[out.count - 7] ^= 1;      // A byte of the issuer's log.
+		return out;
+	}
+	liar := Liar.{real = serve.names_source(*both)};
+	ctx.source = .{*liar, lying};
+	for mode: 0..4 {
+		liar.mode = mode;
+		if mode == 3 {
+			other_grant := names.issue2(*k_alice, .{label = "other", child = bob.root, issued = wall() - 600000, expiry = wall() + 30 * 24 * 3600 * 1000});
+			liar.swap = array_copy(names.pack_proof(other_grant, alice_log));
+		}
+		if mode == 4 {
+			k_mallory := suite2.identity_generate();
+			mlog, mok := auth.create2(*k_mallory, serve.unix_ms() + auth.LOG_LIFETIME);
+			check(mok, "mallory's log");
+			mgrant := names.issue2(*k_mallory, .{label = "friend", child = k_mallory.root, issued = wall() - 600000, expiry = wall() + 30 * 24 * 3600 * 1000});
+			liar.swap = array_copy(names.pack_proof(mgrant, auth.update(*mlog, 0)));
+		}
+		_, nr = names.resolve(*ctx, k_alice.root, "friend", names.REC_SERVER, wall());
+		if mode == 0 check(nr == .Ok, tprint("an honest relay still resolves: %", nr));
+		else check(nr != .Ok, tprint("lie %: %", mode, nr));
+	}
+	check(nr == .Bad_Log || nr == .Malformed, tprint("another identity's grant under alice's name is refused: %", nr));
+
+	// A name pinned to bob's root is reported as repointed when alice's newer grant leads elsewhere.
+	carol_root := suite2.identity_generate().root;
+	ctx.source = serve.names_source(*both);
+	check(names.pin(*ctx, k_alice.root, "friend", bob.root), "a name is pinned");
+	newer := names.issue2(*k_alice, .{label = "friend", child = carol_root, seq = 2, issued = wall() - 600000, expiry = wall() + 30 * 24 * 3600 * 1000});
+	check(serve.names_put("127.0.0.1", ap, pa, inv_a.id_hex, a_token, newer, alice_log), "alice files a newer grant");
+	got_name, nr = names.resolve(*ctx, k_alice.root, "friend", names.REC_SERVER, wall());
+	check(nr == .Repointed, tprint("a pinned name that now leads elsewhere is reported: %", nr));
+	ctx.pins.count = 0;
+	got_name, nr = names.resolve(*ctx, k_alice.root, "friend", names.REC_SERVER, wall());
+	check(nr == .Ok && memcmp(got_name.root.data, carol_root.data, 32) == 0, tprint("unpinned, the newer grant is followed: %", nr));
+
+	// Invites carry anchor and name; the hint stays first and a name that is cut short is refused.
+	base_url := serve.invite_url_root(bob.root, "127.0.0.1", 7000, "abc123");
+	named := serve.invite_url_named(base_url, k_alice.root, "my-server/café &x");
+	pinv, pok := serve.parse_invite(named);
+	check(pok && pinv.port == 7000 && pinv.host == "127.0.0.1" && pinv.code == "abc123", "a named invite still parses");
+	an, apath, nok := serve.invite_name(named);
+	check(nok && apath == "my-server/café &x" && memcmp(an.data, k_alice.root.data, 32) == 0, tprint("the name comes back: %", apath));
+	_, _, nok = serve.invite_name(base_url);
+	check(!nok, "an invite with no name has none");
+	serve.invite_name(slice(named, 0, named.count - 1));
+	_, _, nok = serve.invite_name(tprint("%1%2", base_url, "&name=a%2"));
+	check(!nok, "a damaged escape is refused");
+
 	// The About Me line that ties a Discord account to a root.
 	line := keydir.fingerprint_line(k_alice.root);
 	check(line.count == keydir.FINGERPRINT_TAG.count + 43, "a line is the tag and 43 characters");

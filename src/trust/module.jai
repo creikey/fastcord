@@ -22,6 +22,7 @@ How :: enum u8 {
 	Verified;   // A DM peer whose safety number was compared.
 	First_Seen; // A DM peer's root, taken when the conversation began and never compared.
 	Imported;   // Brought in from a trust export.
+	Delegated;  // Named by a root already trusted (Federation 2): the invite's name led to it, and the name is pinned.
 }
 
 Entry :: struct {
@@ -42,13 +43,32 @@ Pin :: struct {
 	root: [32]u8;
 }
 
+// A name pinned: under anchor (a root trusted already), path leads to root, because it did when the person saw it
+// (names.Pin). If the grants later lead somewhere else, resolving reports it.
+Name_Pin :: struct {
+	anchor: [32]u8;
+	path: string;
+	root: [32]u8;
+	added: s64;
+}
+
+// A name the person gave a root themselves; it shows beside the root wherever fastcord shows it.
+Alias :: struct {
+	root: [32]u8;
+	text: string;
+}
+
 Store :: struct {
 	entries: [..]Entry;
 	pins: [..]Pin;
+	names: [..]Name_Pin;
+	aliases: [..]Alias;
 }
 
 MAX_ENTRIES :: 4096;
 MAX_PINS :: 65536;
+MAX_NAMES :: 4096;
+MAX_ALIAS :: 128;
 MAX_BLOB :: 1 << 20;      // One history, as witness.MAX_UPDATE.
 MAX_ID :: 512;
 MAX_LABEL :: 256;
@@ -84,6 +104,8 @@ copy_store :: (s: Store) -> Store {
 	out: Store;
 	for s.entries array_add(*out.entries, copy_entry(it));
 	for s.pins { p := it; p.author = copy_string(it.author); array_add(*out.pins, p); }
+	for s.names { p := it; p.path = copy_string(it.path); array_add(*out.names, p); }
+	for s.aliases { p := it; p.text = copy_string(it.text); array_add(*out.aliases, p); }
 	return out;
 }
 
@@ -92,6 +114,10 @@ free_store :: (s: *Store) {
 	array_free(s.entries);
 	for s.pins free(it.author);
 	array_free(s.pins);
+	for s.names free(it.path);
+	array_free(s.names);
+	for s.aliases free(it.text);
+	array_free(s.aliases);
 	s.* = .{};
 }
 
@@ -126,6 +152,32 @@ db_load :: (db: *sqlite.DB) -> Store {
 			memcpy(p.root.data, b.data, 32);
 			p.author = copy_string(sqlite.col_text(st, 1));
 			array_add(*s.pins, p);
+		}
+		sqlite.finalize(st);
+	}
+	st = sqlite.prepare(db, "SELECT anchor, path, root, added FROM trust_names ORDER BY added;");
+	if st {
+		while sqlite.step(st) == .Row && s.names.count < MAX_NAMES {
+			p: Name_Pin;
+			a, b := sqlite.col_blob(st, 0), sqlite.col_blob(st, 2);
+			if a.count != 32 || b.count != 32 continue;
+			memcpy(p.anchor.data, a.data, 32);
+			memcpy(p.root.data, b.data, 32);
+			p.path = copy_string(sqlite.col_text(st, 1));
+			p.added = sqlite.col_int(st, 3);
+			array_add(*s.names, p);
+		}
+		sqlite.finalize(st);
+	}
+	st = sqlite.prepare(db, "SELECT root, alias FROM trust_aliases;");
+	if st {
+		while sqlite.step(st) == .Row && s.aliases.count < MAX_NAMES {
+			p: Alias;
+			a := sqlite.col_blob(st, 0);
+			if a.count != 32 continue;
+			memcpy(p.root.data, a.data, 32);
+			p.text = copy_string(sqlite.col_text(st, 1));
+			array_add(*s.aliases, p);
 		}
 		sqlite.finalize(st);
 	}
@@ -170,6 +222,12 @@ db_save :: (db: *sqlite.DB, s: Store) -> bool {
 	for s.pins {
 		ok = ok && sqlite.run(db, "INSERT OR IGNORE INTO trust_authors(server, author, root) VALUES(?, ?, ?);", cast([]u8) it.server, it.author, cast([]u8) it.root);
 	}
+	for s.names {
+		ok = ok && sqlite.run(db, "INSERT INTO trust_names(anchor, path, root, added) VALUES(?, ?, ?, ?) ON CONFLICT(anchor, path) DO UPDATE SET root = excluded.root;", cast([]u8) it.anchor, it.path, cast([]u8) it.root, it.added);
+	}
+	for s.aliases {
+		ok = ok && sqlite.run(db, "INSERT INTO trust_aliases(root, alias) VALUES(?, ?) ON CONFLICT(root) DO UPDATE SET alias = excluded.alias;", cast([]u8) it.root, it.text);
+	}
 	if ok return sqlite.exec(db, "COMMIT;");
 	sqlite.exec(db, "ROLLBACK;");
 	return false;
@@ -180,6 +238,7 @@ db_remove :: (db: *sqlite.DB, kind: Kind, id: []u8) -> bool {
 	if kind == .Peer return sqlite.run(db, "UPDATE peers SET verified = 0 WHERE party = ?;", id);
 	if !sqlite.exec(db, "BEGIN;") return false;
 	ok := sqlite.run(db, "DELETE FROM trust_roots WHERE id = ?;", id) && sqlite.run(db, "DELETE FROM trust_authors WHERE server = ?;", id);
+	ok = ok && sqlite.run(db, "DELETE FROM trust_names WHERE root = ? OR anchor = ?;", id, id) && sqlite.run(db, "DELETE FROM trust_aliases WHERE root = ?;", id);
 	if ok return sqlite.exec(db, "COMMIT;");
 	sqlite.exec(db, "ROLLBACK;");
 	return false;
@@ -190,6 +249,11 @@ db_verify_peers :: (db: *sqlite.DB, peers: []Entry) -> bool {
 	ok := true;
 	for peers ok = ok && sqlite.run(db, "UPDATE peers SET verified = 1, changed = 0, rotated = 0 WHERE party = ? AND root = ?;", it.id, cast([]u8) it.root);
 	return ok;
+}
+
+// db_forget_alias drops a root's local name (db_save only writes names, so a cleared one goes this way).
+db_forget_alias :: (db: *sqlite.DB, root: [32]u8) -> bool {
+	return sqlite.run(db, "DELETE FROM trust_aliases WHERE root = ?;", cast([]u8) root);
 }
 
 // ---- The witness ----
@@ -249,6 +313,14 @@ forget_server :: (w: *witness.Witness, s: *Store, root: [32]u8) {
 	for < s.pins if memcmp(it.server.data, root.data, 32) == 0 {
 		free(it.author);
 		array_ordered_remove_by_index(*s.pins, it_index);
+	}
+	for < s.names if memcmp(it.root.data, root.data, 32) == 0 || memcmp(it.anchor.data, root.data, 32) == 0 {
+		free(it.path);
+		array_ordered_remove_by_index(*s.names, it_index);
+	}
+	for < s.aliases if memcmp(it.root.data, root.data, 32) == 0 {
+		free(it.text);
+		array_ordered_remove_by_index(*s.aliases, it_index);
 	}
 }
 
@@ -376,7 +448,7 @@ export_parse :: (data: []u8) -> Export, string {
 		e.added = xx get_u64(*r);
 		e.label = cast(string) get_bytes(*r, MAX_LABEL);
 		e.update, e.other = get_bytes(*r, MAX_BLOB), get_bytes(*r, MAX_BLOB);
-		if r.bad || e.kind != .Server && e.kind != .Peer || e.how > .Imported || !e.id.count break;
+		if r.bad || e.kind != .Server && e.kind != .Peer || e.how > .Delegated || !e.id.count break;
 		if e.kind == .Server && (e.id.count != 32 || !bytes_equal(e.id, cast([]u8) e.root) || !e.update.count) { r.bad = true; break; }
 		array_add(*ex.entries, e);
 	}
