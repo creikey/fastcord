@@ -131,12 +131,13 @@ TARGETS :: Target.[
 	.{"read_log_file", run_read_log, "\x01", "", .Bytes},
 	.{"dht", run_dht, "\x03\x01\0\0\0", "", .Bytes},
 	.{"witness", run_witness, "u\0\0\0\0", "", .Bytes},
-	.{"page", run_page, "<html><head><title>a &amp; b</title><meta property=\"og:title\" content='x'><meta name=description content=\"d\"></head>", "", .Bytes},
 	.{"names", run_names, "\x02\0\0\x7f", "", .Bytes},
 	.{"fingerprint", run_fingerprint, "\x01", "", .Bytes},
 	.{"directory_bundle", run_directory_bundle, "\x01", "", .Bytes},
 	.{"hosted_root", run_hosted_root, "\x01", "", .Bytes},
+	.{"invite_name", run_invite_name, "\x01", "", .Bytes},
 	.{"fc2_handshake", run_fc2_handshake, "\x01", "", .Bytes},
+	.{"page", run_page, "<html><head><title>a &amp; b</title><meta property=\"og:title\" content='x'><meta name=description content=\"d\"></head>", "", .Bytes},
 ];
 
 oracle :: (ok: bool, what: string, args: ..Any) {
@@ -756,12 +757,141 @@ run_witness :: (data: []u8) {
 	took("notice", r != .Invalid);
 }
 
-run_read_log :: (data: []u8) {
+// A prekey directory bundle (e2e.parse_bundle2): raw bytes, or a real signed bundle with bytes changed, which must verify
+// only when it is byte for byte the original. What parses must also yield a Hello that parses.
+bundle_base: []u8;
+directory_bundle_setup :: () {
+	suite2_packets_setup();
+	if bundle_base.count return;
+	me := e2e.identity_v2_of(*suite2_base.key);
+	sets: [..][]u8;
+	sets.allocator = temp;
+	for 0..1 {
+		signed, priv, ok := e2e.make_signed_set(me, e2e.unix_seconds() + 3600);
+		oracle(ok, "directory_bundle: no set");
+		crypto.zero(*priv);
+		array_add(*sets, signed);
+	}
+	bundle, ok := e2e.make_bundle2(me, 7, e2e.unix_seconds() * 1000 + 1800000, sets, e2e.MAX_HANDSHAKE);
+	oracle(ok, "directory_bundle: no bundle");
+	bundle_base = array_copy(bundle);
+}
+
+run_directory_bundle :: (data: []u8) {
+	if !data.count return;
+	rest := array_view(data, 1, data.count - 1);
+	b := ifx data[0] % 2 == 0 then rest else overlay(bundle_base, rest);
+	same_bytes := b.count == bundle_base.count && memcmp(b.data, bundle_base.data, b.count) == 0;
+	r, ok := e2e.parse_bundle2(b, e2e.unix_seconds() * 1000);
+	if took("bundle", ok) {
+		oracle(same_bytes, "directory_bundle: a changed bundle verified");
+		oracle(r.count >= 1 && r.count <= e2e.BUNDLE_MAX_SETS && r.expiry > 0, "directory_bundle: a parsed bundle breaks its own rules");
+		p: e2e.Packet;
+		oracle(e2e.bundle2_hello(*r, 0, *p), "directory_bundle: no Hello from a verified bundle");
+		_, hok := e2e.parse_hello2(e2e.bytes(*p), 0);
+		oracle(hok, "directory_bundle: the Hello of a verified bundle doesn't parse");
+	}
+}
+
+// The About Me line that names a root (keydir.fingerprint_root), read from a stranger's bio. Raw, or overlaid on a bio that
+// holds a good line. Whatever it accepts must be a root whose own line is in the text.
+fingerprint_base: []u8;
+
+run_fingerprint :: (data: []u8) {
+	if !data.count return;
+	if !fingerprint_base.count {
+		good: [32]u8;
+		for 0..31 good[it] = xx (it * 7 + 3);
+		fingerprint_base = array_copy(cast([]u8) tprint("a bio: % and more", keydir.fingerprint_line(good)),, context.default_allocator);
+	}
+	rest := array_view(data, 1, data.count - 1);
+	b := ifx data[0] % 2 == 0 then rest else overlay(fingerprint_base, rest);
+	root, ok := keydir.fingerprint_root(cast(string) b);
+	if took("fingerprint", ok) {
+		line := keydir.fingerprint_line(root);
+		oracle(contains(cast(string) b, line), "fingerprint: an accepted root's own line isn't in the text");
+		again, aok := keydir.fingerprint_root(line);
+		oracle(aok && memcmp(again.data, root.data, 32) == 0, "fingerprint: a line doesn't read back as its root");
+	}
+}
+
+// Delegated names (src/names). The first byte picks the parser: a label, a path, a delegation overlaid on a
+// well-formed unsigned one (so the accepting path is reachable), or a packed grant with its log.
+names_template: []u8;
+
+run_names :: (data: []u8) {
+	if !names_template.count {
+		z: [32]u8;
+		names_template = names.delegation_body(z, .BLINCS_128, 1, .{label = "community", delegable = true, depth = 2, types = names.REC_ALL, seq = 1, issued = 1000, expiry = 2000});
+	}
+	if !data.count return;
+	rest := array_view(data, 1, data.count - 1);
+	mode := data[0] % 4;
+	if mode == 0 {
+		label, e := names.normalize_label(cast(string) rest);
+		if took("label", e == .None) {
+			again, e2 := names.normalize_label(label);
+			oracle(e2 == .None && again == label && label.count <= names.MAX_LABEL, "names: a folded label folds to something else");
+			for 0..label.count - 1 oracle(label[it] != #char "/", "names: a label holds a slash");
+			names.label_flags(label);
+		}
+	} else if mode == 1 {
+		p, r := names.normalize_path(cast(string) rest);
+		if took("path", r == .Ok) {
+			again, r2 := names.normalize_path(p);
+			oracle(r2 == .Ok && again == p, "names: a folded path folds to something else");
+		}
+		if rest.count > 2 names.confusable(cast(string) array_view(rest, 0, rest.count / 2), cast(string) array_view(rest, rest.count / 2, rest.count - rest.count / 2));
+	} else if mode == 2 {
+		d, body, sig, r := names.parse_delegation(overlay(names_template, rest));
+		if took("delegation", r == .Ok) {
+			l, e := names.normalize_label(d.label);
+			oracle(e == .None && l == d.label && d.depth <= names.MAX_DEPTH && (d.delegable || d.depth == 0) && d.expiry > d.issued, "names: a parsed delegation breaks its own rules");
+			oracle(body.count + sig.count == names_template.count, "names: a parsed delegation has the wrong size");
+		}
+	} else {
+		a, b, ok := names.unpack_proof(rest);
+		if took("proof", ok) {
+			again := names.pack_proof(a, b);
+			oracle(again.count == rest.count && memcmp(again.data, rest.data, rest.count) == 0, "names: a packed grant doesn't pack back to its bytes");
+		}
+		z: [32]u8;
+		_, r := names.check_proof(rest, z, 0, 1500);
+		oracle(r != .Ok, "names: junk verified as a grant");
+	}
+}
+
 // A hosted server's root invites and chain records (src/serve root.jai, signed.jai). The first byte picks the parser:
 // an invite (raw, or overlaid on a well-formed one), a chain record overlaid on a well-formed unsigned one, or a message
 // signature checked against a chain with a made-up key.
 hosted_invite: string;
 hosted_record: []u8;
+
+// The anchor and name an invite carries (serve.invite_name), and the root form (serve.parse_invite_root): raw text, or a real
+// named invite with bytes changed. What reads must write back to something that reads the same.
+named_invite: string;
+
+run_invite_name :: (data: []u8) {
+	if !named_invite.count {
+		root: [32]u8;
+		anchor: [32]u8;
+		for 0..31 { root[it] = xx (it + 1); anchor[it] = xx (it * 5 + 2); }
+		named_invite = serve.invite_url_named(serve.invite_url_root(root, "127.0.0.1", 7000, "code123"), anchor, "alice/chat%x", context.default_allocator);
+	}
+	if !data.count return;
+	rest := array_view(data, 1, data.count - 1);
+	text := cast(string) ifx data[0] % 2 == 0 then rest else overlay(cast([]u8) named_invite, rest);
+	anchor, path, ok := serve.invite_name(text);
+	if took("invite_name", ok) {
+		oracle(path.count > 0, "invite_name: accepted an empty name");
+		back, back_path, bok := serve.invite_name(serve.invite_url_named("fc://x/y?hint=h:1", anchor, path));
+		oracle(bok && memcmp(back.data, anchor.data, 32) == 0 && back_path == path, "invite_name: a name doesn't read back as itself");
+	}
+	inv, rok := serve.parse_invite_root(text);
+	if took("invite_root", rok) {
+		oracle(inv.has_root && inv.port > 0 && inv.port < 65536 && inv.id_hex.count == 64 && inv.code.count <= 64, "invite_root: a parsed invite breaks its own rules");
+	}
+}
 
 run_hosted_root :: (data: []u8) {
 	if !hosted_record.count {
@@ -851,6 +981,7 @@ run_fc2_handshake :: (data: []u8) {
 	}
 }
 
+run_read_log :: (data: []u8) {
 	identity_setup();
 	s := *identity_base;
 	if !data.count return;
@@ -911,110 +1042,6 @@ Memory_Stream :: struct { rest: []u8; chunk: int; }
 memory_stream :: (data: []u8, chunk: int) -> netio.Stream {
 	m := New(Memory_Stream,, temp);
 	m.* = .{data, chunk};
-// A prekey directory bundle (e2e.parse_bundle2): raw bytes, or a real signed bundle with bytes changed, which must verify
-// only when it is byte for byte the original. What parses must also yield a Hello that parses.
-bundle_base: []u8;
-directory_bundle_setup :: () {
-	suite2_packets_setup();
-	if bundle_base.count return;
-	me := e2e.identity_v2_of(*suite2_base.key);
-	sets: [..][]u8;
-	sets.allocator = temp;
-	for 0..1 {
-		signed, priv, ok := e2e.make_signed_set(me, e2e.unix_seconds() + 3600);
-		oracle(ok, "directory_bundle: no set");
-		crypto.zero(*priv);
-		array_add(*sets, signed);
-	}
-	bundle, ok := e2e.make_bundle2(me, 7, e2e.unix_seconds() * 1000 + 1800000, sets, e2e.MAX_HANDSHAKE);
-	oracle(ok, "directory_bundle: no bundle");
-	bundle_base = array_copy(bundle);
-}
-
-run_directory_bundle :: (data: []u8) {
-	if !data.count return;
-	rest := array_view(data, 1, data.count - 1);
-	b := ifx data[0] % 2 == 0 then rest else overlay(bundle_base, rest);
-	same_bytes := b.count == bundle_base.count && memcmp(b.data, bundle_base.data, b.count) == 0;
-	r, ok := e2e.parse_bundle2(b, e2e.unix_seconds() * 1000);
-	if took("bundle", ok) {
-		oracle(same_bytes, "directory_bundle: a changed bundle verified");
-		oracle(r.count >= 1 && r.count <= e2e.BUNDLE_MAX_SETS && r.expiry > 0, "directory_bundle: a parsed bundle breaks its own rules");
-		p: e2e.Packet;
-		oracle(e2e.bundle2_hello(*r, 0, *p), "directory_bundle: no Hello from a verified bundle");
-		_, hok := e2e.parse_hello2(e2e.bytes(*p), 0);
-		oracle(hok, "directory_bundle: the Hello of a verified bundle doesn't parse");
-	}
-}
-// The About Me line that names a root (keydir.fingerprint_root), read from a stranger's bio. Raw, or overlaid on a bio that
-// holds a good line. Whatever it accepts must be a root whose own line is in the text.
-fingerprint_base: []u8;
-
-run_fingerprint :: (data: []u8) {
-	if !data.count return;
-	if !fingerprint_base.count {
-		good: [32]u8;
-		for 0..31 good[it] = xx (it * 7 + 3);
-		fingerprint_base = array_copy(cast([]u8) tprint("a bio: % and more", keydir.fingerprint_line(good)));
-	}
-	rest := array_view(data, 1, data.count - 1);
-	b := ifx data[0] % 2 == 0 then rest else overlay(fingerprint_base, rest);
-	root, ok := keydir.fingerprint_root(cast(string) b);
-	if took("fingerprint", ok) {
-		line := keydir.fingerprint_line(root);
-		oracle(contains(cast(string) b, line), "fingerprint: an accepted root's own line isn't in the text");
-		again, aok := keydir.fingerprint_root(line);
-		oracle(aok && memcmp(again.data, root.data, 32) == 0, "fingerprint: a line doesn't read back as its root");
-	}
-}
-
-
-// Delegated names (src/names). The first byte picks the parser: a label, a path, a delegation overlaid on a
-// well-formed unsigned one (so the accepting path is reachable), or a packed grant with its log.
-names_template: []u8;
-
-run_names :: (data: []u8) {
-	if !names_template.count {
-		z: [32]u8;
-		names_template = names.delegation_body(z, .BLINCS_128, 1, .{label = "community", delegable = true, depth = 2, types = names.REC_ALL, seq = 1, issued = 1000, expiry = 2000});
-	}
-	if !data.count return;
-	rest := array_view(data, 1, data.count - 1);
-	mode := data[0] % 4;
-	if mode == 0 {
-		label, e := names.normalize_label(cast(string) rest);
-		if took("label", e == .None) {
-			again, e2 := names.normalize_label(label);
-			oracle(e2 == .None && again == label && label.count <= names.MAX_LABEL, "names: a folded label folds to something else");
-			for 0..label.count - 1 oracle(label[it] != #char "/", "names: a label holds a slash");
-			names.label_flags(label);
-		}
-	} else if mode == 1 {
-		p, r := names.normalize_path(cast(string) rest);
-		if took("path", r == .Ok) {
-			again, r2 := names.normalize_path(p);
-			oracle(r2 == .Ok && again == p, "names: a folded path folds to something else");
-		}
-		if rest.count > 2 names.confusable(cast(string) array_view(rest, 0, rest.count / 2), cast(string) array_view(rest, rest.count / 2, rest.count - rest.count / 2));
-	} else if mode == 2 {
-		d, body, sig, r := names.parse_delegation(overlay(names_template, rest));
-		if took("delegation", r == .Ok) {
-			l, e := names.normalize_label(d.label);
-			oracle(e == .None && l == d.label && d.depth <= names.MAX_DEPTH && (d.delegable || d.depth == 0) && d.expiry > d.issued, "names: a parsed delegation breaks its own rules");
-			oracle(body.count + sig.count == names_template.count, "names: a parsed delegation has the wrong size");
-		}
-	} else {
-		a, b, ok := names.unpack_proof(rest);
-		if took("proof", ok) {
-			again := names.pack_proof(a, b);
-			oracle(again.count == rest.count && memcmp(again.data, rest.data, rest.count) == 0, "names: a packed grant doesn't pack back to its bytes");
-		}
-		z: [32]u8;
-		_, r := names.check_proof(rest, z, 0, 1500);
-		oracle(r != .Ok, "names: junk verified as a grant");
-	}
-}
-
 	read :: (p: *void, dst: []u8) -> int, netio.Error {
 		m := cast(*Memory_Stream) p;
 		if !m.rest.count return 0, .Closed;

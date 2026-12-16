@@ -325,7 +325,7 @@ Records :: struct {
 // regex; the hint must come first, and the keys after it (anchor and name, read by invite_name) are skipped here.
 parse_invite_root :: (url: string) -> Invite, bool {
 	inv: Invite;
-	if url.count > INVITE_MAX return inv, false;
+	if url.count > INVITE_MAX || !begins_with(url, "fc://") return inv, false;
 	rest := advance(url, "fc://".count);
 	if rest.count < 66 || rest[64] != #char "/" || !unhex(slice(rest, 0, 64), inv.root) return inv, false;
 	inv.id_hex = slice(rest, 0, 64);
