@@ -340,15 +340,15 @@ trust_page :: () {
 			if set_button(ifx e.kind == .Server then L("Remove##trustremove") else L("Mark Not Verified##trustremove"), .Secondary, !trs.work) trust_remove(e);
 			spacer(.Y, 4);
 			if nms.alias_open && same_root(nms.alias_root, e.root) {
-				set_input("alias", *nms.alias_ed, L("A name only you see"));
+				set_input("aliasinput",*nms.alias_ed, L("A name only you see"));
 				spacer(.Y, 4);
-				if set_button(L("Save Name##alias"), .Primary) {
+				if set_button(L("Save Name##aliassave"), .Primary) {
 					names_alias_set(e.root, ui.editor_text(*nms.alias_ed));
 					nms.alias_open = false;
 				}
 				spacer(.Y, 4);
-				if set_button(L("Cancel##alias"), .Secondary) nms.alias_open = false;
-			} else if set_button(L("Set Name##alias"), .Secondary) {
+				if set_button(L("Cancel##aliascancel"), .Secondary) nms.alias_open = false;
+			} else if set_button(L("Set Name##aliasset"), .Secondary) {
 				nms.alias_open, nms.alias_root = true, e.root;
 				ui.editor_set_text(*nms.alias_ed, names_alias_of(e.root));
 			}
