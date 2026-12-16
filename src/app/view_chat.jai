@@ -2606,9 +2606,9 @@ message_body :: (m: *dc.Message, terms: []string = .[], decrypted := false, name
 	}
 	if app.client && app.client.cfg.hosted.has_root && (m.kind == 0 || m.kind == 19) && !m.webhook_name && !m.pending {
 		// FEDERATED.md 16.10: a member's post on a server with a root carries their signature; one that doesn't hold is flagged.
+		// An unsigned one is quiet: suite 1 members and old clients never sign, so flagging it would flag all of them.
 		v := hosted_verdict(app.client, m);
 		if v == .Bad || v == .Reused label(L("Signature doesn't match: the host may have changed this message."), .Normal, chat_px(10), T("--status-danger"), chat_px(22));
-		else if v == .No_Chain label(L("Not signed by its author."), .Normal, chat_px(10), T("--text-muted"), chat_px(22));
 	}
 	if m.edited_timestamp && !edited_inline {
 		ed := label(L("(edited)"), .Normal, chat_px(10), T("--text-muted"), chat_px(22));

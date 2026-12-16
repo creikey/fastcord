@@ -142,10 +142,11 @@ hosted_chain_request :: (h: *Hosted_Server, id: [16]u8) {
 		free(hosted_chain_threads[it_index]);
 		array_unordered_remove_by_index(*hosted_chain_threads, it_index);
 	}
-	if !h.token return;
+	// h.token is only set while a login is finishing: the connection's own copy is the one to use.
+	if !h.client || !h.client.token return;
 	push_allocator(context.default_allocator);
 	ask := New(Chain_Ask);
-	ask.host, ask.port, ask.pin, ask.token = copy_string(h.inv.host), h.inv.port, h.pin, copy_string(h.token);
+	ask.host, ask.port, ask.pin, ask.token = copy_string(h.inv.host), h.inv.port, h.pin, copy_string(h.client.token);
 	ask.server, ask.id = h.inv.root, id;
 	array_add(*hosted_chain_threads, dc.spawn(ask, (a: *Chain_Ask) {
 		serve.fetch_chain(a.host, a.port, a.pin, keys.root_hex(a.server), a.token, a.server, a.id, *hosted_chains);

@@ -1,0 +1,22 @@
+# A server with a root (FEDERATED.md 14, 16.10), joined by its fc://<root>/<code>?hint= invite with a suite 2 key (written
+# under build/suite2_ui_data, never the real keys). Our message is signed under an LMS chain and checks out; an unsigned
+# one from another member is quiet, not flagged.
+wait 5
+suite2_move
+serve_root
+serve_join
+serve_member Bob
+settle 3
+click 36 157
+settle 3
+click 700 683
+type hello signed
+key enter
+settle 4
+expect_visible "hello signed"
+shot build/ui-hosted_signed.png
+expect_verified
+expect_not_visible "Not signed by its author."
+expect_not_visible "Signature doesn't match"
+shot build/ui-hosted_signed.png
+expect_served

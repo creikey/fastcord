@@ -771,6 +771,20 @@ script_command :: (path: string, f: []string, t: *float64, depth := 0) {
 		if text_shown(want) != (f[0] == "expect_visible") script_fail(path, "% failed: \"%\"", f[0], want);
 		return;
 	case "never_visible";
+	case "expect_verified";
+		// expect_verified: a message on the selected server has a signature that checked out (and none has a bad one).
+		good := 0;
+		for list: store().messages for m: list.messages {
+			if m.fc_verdict == cast(u8) serve.Verdict.Verified good += 1;
+			if m.fc_verdict == cast(u8) serve.Verdict.Bad || m.fc_verdict == cast(u8) serve.Verdict.Reused script_fail(path, "expect_verified: a bad signature on %", m.id);
+		}
+		if !good {
+			seen: [..]string;
+			seen.allocator = temp;
+			for list: store().messages for m: list.messages array_add(*seen, tprint("%:%:%", m.id, cast(serve.Verdict) m.fc_verdict, m.fc_chain.count));
+			script_fail(path, "expect_verified: no message verified (id:verdict:chain length) %", seen);
+		}
+		return;
 		// never_visible <seconds> "<text>": real-time frames, none of which may show it (a one-frame flash fails)
 		want := unquote(join_args(array_view(f, 1)));
 		start := current_time_monotonic();
@@ -1119,9 +1133,17 @@ script_command :: (path: string, f: []string, t: *float64, depth := 0) {
 		s.record_misses = true;
 		if !serve.listen(s, 0) script_fail(path, "serve_join: can't listen");
 		script_server = s;
+		if script_root { // Several seconds: two BLINCS keys.
+			why := serve.ensure_root(s, "127.0.0.1", s.listener.port);
+			if why script_fail(path, "serve_join: %", why);
+		}
 		hosted_join(serve.invite_url(s, "127.0.0.1", s.listener.port, serve.owner_invite(s)));
 		return;
 	case "serve_member";
+	case "serve_root";
+		// serve_root: the next serve_join gives its server a root, so its invite is fc://<root>/<code>?hint= (run suite2_move first).
+		script_root = true;
+		return;
 		// serve_member <name> [bundle]: another member joins the serve_join server with a fresh key, on a
 		// thread; with bundle, serve also keeps an E2E prekey bundle of theirs.
 		if !script_server || f.count < 2 script_fail(path, "serve_member: needs serve_join and a name");
@@ -1133,7 +1155,8 @@ script_command :: (path: string, f: []string, t: *float64, depth := 0) {
 		m.name, m.bundle = copy_string(f[1]), f.count > 2 && f[2] == "bundle";
 		th := dc.spawn(m, (m: *Member) {
 			k := keys.generate(m.name);
-			token, status, message := serve.member_login(serve.parse_invite(m.invite), k, m.name);
+			recs: serve.Records; // A server with a root needs its record followed.
+			token, status, message := serve.member_login(serve.parse_invite(m.invite), k, m.name, recs = *recs);
 			if !token log_error("serve_member %: % %", m.name, status, message);
 			p: e2e.Packet;
 			p.limit = e2e.MAX_PACKET;
@@ -1149,7 +1172,6 @@ script_command :: (path: string, f: []string, t: *float64, depth := 0) {
 		}
 		if !thread_is_done(th) script_fail(path, "serve_member: % never joined", m.name);
 		return;
-	case "expect_served";
 	case "suite2_move";
 		// suite2_move [rotate]: the headless run's throwaway key is written, with its log, under build/suite2_ui_data (never the
 		// real keys folder), and moves to suite 2 on the key job a real start runs; waits for it (at most 180 s).
@@ -1173,6 +1195,7 @@ script_command :: (path: string, f: []string, t: *float64, depth := 0) {
 		if idk.v2[0].status != .Ready script_fail(path, "suite2_move: % %", idk.v2[0].status, idk.v2[0].message);
 		return;
 		if !script_server script_fail(path, "expect_served: no serve_join");
+	case "expect_served";
 		locks.guard(*script_server.misses_mu);
 		if script_server.misses.count script_fail(path, "expect_served: % request(s) had no route: %", script_server.misses.count, script_server.misses);
 		return;
@@ -1462,6 +1485,7 @@ script_fail :: (path: string, what: string, args: ..Any) {
 
 script_t: float64; // headless clock for scripts run outside run_script (the sweep)
 script_server: *serve.Server; // serve_join's
+script_root: bool; // serve_root's
 
 // Runs script lines, by default on the shared clock (the sweep replays per-screen setup this way).
 script_exec :: (lines: []string, path: string, t := *script_t) {
