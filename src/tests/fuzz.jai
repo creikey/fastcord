@@ -44,6 +44,7 @@ dht :: #import "dht";
 witness :: #import "witness";
 relay :: #import "relay";
 names :: #import "names";
+listing :: #import "listing";
 keydir :: #import "keydir";
 DAVE :: #import "voice_dave";
 e2e :: #import "e2e";
@@ -137,6 +138,7 @@ TARGETS :: Target.[
 	.{"hosted_root", run_hosted_root, "\x01", "", .Bytes},
 	.{"invite_name", run_invite_name, "\x01", "", .Bytes},
 	.{"fc2_handshake", run_fc2_handshake, "\x01", "", .Bytes},
+	.{"listing", run_listing, "\x01", "", .Bytes},
 	.{"page", run_page, "<html><head><title>a &amp; b</title><meta property=\"og:title\" content='x'><meta name=description content=\"d\"></head>", "", .Bytes},
 ];
 
@@ -890,6 +892,71 @@ run_invite_name :: (data: []u8) {
 	inv, rok := serve.parse_invite_root(text);
 	if took("invite_root", rok) {
 		oracle(inv.has_root && inv.port > 0 && inv.port < 65536 && inv.id_hex.count == 64 && inv.code.count <= 64, "invite_root: a parsed invite breaks its own rules");
+	}
+}
+
+// Public server listings (src/listing, Federation 7). The first byte picks: a listing body (raw, or overlaid on a well-formed
+// one), a whole value (body, signature, log update) overlaid on a well-formed one with a junk signature, a pointer overlaid on
+// one that carries its work, or two sets of pointers merged.
+listing_body: []u8;
+listing_value: []u8;
+listing_pointer: [listing.POINTER_BYTES]u8;
+listing_bucket: [32]u8;
+
+run_listing :: (data: []u8) {
+	if !listing_body.count {
+		listing.register_tags();
+		z: [32]u8;
+		spec: listing.Spec;
+		spec.name, spec.description, spec.invite, spec.tags, spec.members, spec.seq = "Alpha", "A server about chess.", "fc://aa/code", .["chess", "go"], 12, 1000;
+		listing_body = array_copy(listing.listing_body(z, spec),, context.default_allocator);
+		v: [..]u8;
+		v.allocator = context.default_allocator;
+		for 0..3 array_add(*v, xx ((listing_body.count >> (8 * it)) & 0xff));
+		array_add(*v, ..listing_body);
+		for 0..authority.BLINCS_SIG - 1 array_add(*v, xx (it * 3));
+		for 0..99 array_add(*v, xx it);
+		listing_value = v;
+		listing_bucket = listing.bucket_root("chess", 1);
+		listing_pointer = listing.make_pointer(listing_bucket, z, 1000);
+	}
+	if !data.count return;
+	rest := array_view(data, 1, data.count - 1);
+	mode := data[0] % 5;
+	if mode == 0 || mode == 1 {
+		body := ifx mode == 0 then rest else overlay(listing_body, rest);
+		l, ok := listing.parse_body(body);
+		if took("body", ok) {
+			again := listing.listing_body(l.root, l.spec);
+			oracle(again.count == body.count && memcmp(again.data, body.data, body.count) == 0, "listing: a parsed body doesn't encode back to its bytes");
+			oracle(listing.spec_ok(l.spec), "listing: a parsed body breaks its own rules");
+		}
+	} else if mode == 2 {
+		z: [32]u8;
+		_, r := listing.check_value(overlay(listing_value, rest), z, 5000 * 1000);
+		took("value", r == .Ok);
+		took("value_body", r != .Malformed);
+		_, r2 := listing.check_value(rest, z, 5000 * 1000);
+		took("raw_value", r2 != .Malformed);
+	} else if mode == 3 {
+		e := overlay(listing_pointer, rest);
+		expiry, weight := listing.pointer_check(e, listing_bucket, 2000 * 1000);
+		if took("pointer", expiry != 0) oracle(weight >= listing.DIFFICULTY && expiry > 0, "listing: an accepted pointer has too little work");
+	} else {
+		st := dht.set_of(listing.INDEX_TAG);
+		half := rest.count / 2;
+		pointer := array_view(listing_pointer, 0, listing.POINTER_BYTES);
+		a, b: [..]u8;
+		a.allocator, b.allocator = temp, temp;
+		array_add(*a, ..pointer);
+		array_add(*a, ..overlay(pointer, array_view(rest, 0, half)));
+		array_add(*b, ..overlay(pointer, array_view(rest, half, rest.count - half)));
+		array_add(*b, ..pointer);
+		m := dht.set_merge(st, listing_bucket, a, b, 2000 * 1000);
+		oracle(m.count % st.entry_size == 0 && m.count <= st.entry_size * st.max_entries, "listing: a merged set breaks its size rules");
+		again := dht.set_merge(st, listing_bucket, m, m, 2000 * 1000);
+		oracle(again.count == m.count && memcmp(again.data, m.data, m.count) == 0, "listing: merging a set with itself changes it");
+		took("merge", m.count > 0);
 	}
 }
 

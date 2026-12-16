@@ -1921,3 +1921,34 @@ These notes, from October 28, 2026, set how keys work for users at first, before
 - An everyday private key cannot sign a rotate record. Otherwise a thief who stole it could rotate the user's keys on every server at once. Only the recovery key signs rotations.
 - There are no revoke records, only rotate records.
 - Open question: should a private key be able to revoke itself? That would let users kill a stolen key everywhere at once. It would also let a thief who exfiltrated the key deny the user service. A thief holding the key can already impersonate the user, so self-revocation adds little to what the attacker can do. PGP's revocation certificates are the precedent for allowing it. Undecided.
+
+## 27. Public Server Listing (Federation 7)
+
+A server that wants strangers to find it lists itself. Nothing is listed unless its owner starts the server with `-list:<topics>` (and `-list-about:<line>`); a server never lists itself by default, and a client never asks about a server it is not in.
+
+### 27.1 The problem
+
+A DHT record is one value per (root, tag), and `keep` holds only the highest seq, so many servers cannot all announce under one key: the newest announce would replace every other. Hashing a tag into a key has the same trouble. Two parts fix it: each server's listing lives under its own root, and the shared part is a set that nodes merge.
+
+### 27.2 Two kinds of record
+
+- The listing: tag `lsr` under the server's own root, so one record per server and no clash. The body (name, description, up to 4 topics, a public invite, member count, seq, expiry) is signed with the root's BLINCS key. The value carries the root's authority log update beside it, so anyone follows the log from nothing and finds the key that signed. A reader needs no trust in the node that served it. This record is the opt-in proof: only the owner of the root can make it, and it names the topics.
+- The pointer: 48 bytes (root, seq, nonce) in a set. A set tag (`dht.register_set`) holds many entries under one key. Each entry is checked alone by the tag's check (here: seq not from the future, and the proof of work below). Nodes merge sets instead of replacing them: the union, one entry per name (the root) at its highest seq, expired entries dropped, the heaviest 128 kept, sorted by name. The merge is idempotent, so replicas that missed each other converge, and a store that changes nothing is not counted as stored.
+
+### 27.3 Buckets and proof of work
+
+- A topic has 4 buckets, each a set under the key `H(topic, bucket)`. A server files its pointer in the one bucket its root hashes to, so a set holds a share of the topic and a flood has to be spread to be heard.
+- A pointer carries a proof: BLAKE3 of (bucket, entry) with 18 leading zero bits, about a quarter of a million hashes (a moment for one server). The work is per bucket and per announce (the seq is in the entry), so a stored pointer cannot be moved to another set and a fake costs work each time. A full set keeps the heaviest proofs.
+- Pointers last 3 days; a server announces again every 12 hours.
+
+### 27.4 Reading
+
+A reader fetches a topic's buckets, takes the heaviest pointers (up to 32), and fetches each root's `lsr` record. It keeps a pointer only if the listing verifies end to end, names the topic, and is filed in the bucket its root hashes to. A pointer to nothing, a misfiled one or one with no work is dropped. Ranking: servers you are already in first, then the pointer's work, then the member count. Weight and member count are the server's own claims, so they only order the list; they are never trusted for anything else.
+
+In the app a member of a fastcord server searches through it: `GET /api/v9/fc/listing/<topic>` on that server returns what its own DHT node found, and the client checks every listing again with `listing.check_value`, so the server it asks can hide listings but cannot forge one. Add a Server > Browse Public Servers shows the result with a Join button for the listing's invite.
+
+### 27.5 What it does not do
+
+- It does not stop a determined spammer with many roots and CPU: each listing costs one root and one proof, and the buckets bound what a flood displaces. Ranking by servers you are already in is the main defence.
+- A server that lists a misleading name or topic is found; the list is not moderation. Nothing here vouches for a server beyond its key.
+- Search is by exact topic word. There is no free-text search, and no browsing without a server of your own to ask.

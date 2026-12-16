@@ -169,8 +169,112 @@ register_verifier :: (tag: string, verify: (r: *Record, now_ms: s64) -> s64, max
 
 // value_cap is the largest value a tag's records may carry: its verifier's own cap, at most MAX_VALUE.
 value_cap :: (tag: string) -> int {
+	st := set_of(tag);
+	if st return st.entry_size * st.max_entries;
 	for verifiers if tag_matches(it.tag, tag) && it.max_value > 0 return min(it.max_value, MAX_VALUE);
 	return MAX_VALUE;
+}
+
+// A set tag's records are many entries under one key, for what no single owner can publish: a listing's index (src/listing)
+// is filed under a key everyone who lists under a topic shares. One record holds up to max_entries entries of entry_size
+// bytes: the entry's first 32 bytes name it (a root) and the next 8 are a u64 seq, little-endian, of which a node keeps
+// the highest per name. The tag's check judges one entry alone, with no signature to rely on, so what it can cost an
+// attacker is the entry's proof of work: it returns when the entry ends (0: it is not valid, a time already past: it is
+// over) and its weight, which decides who stays when a set is full. A node merges what it is handed into what it holds
+// (set_merge) and never takes a set from anyone as a whole, so a store can only add entries or refresh them; a lookup
+// merges what each node returned, since no node holds all of them. Entries are never signed by whoever stores them: what
+// a reader trusts must be checked from the entry's own name (the listing's signed record).
+// A Set_Check answers (expiry, weight): when the entry ends, in unix ms (0 when it is not valid), and how much it counts.
+Set_Check :: #type (entry: []u8, bucket: [32]u8, now_ms: s64) -> s64, int;
+
+Set_Tag :: struct {
+	tag: string;
+	entry_size: int;
+	max_entries: int;
+	check: Set_Check;
+}
+set_tags: [..]Set_Tag;
+
+register_set :: (tag: string, entry_size: int, max_entries: int, check: Set_Check) {
+	assert(entry_size >= 40 && entry_size * max_entries <= MAX_VALUE, "dht: a set tag's size");
+	array_add(*set_tags, .{copy_string(tag), entry_size, max_entries, check});
+}
+
+set_of :: (tag: string) -> *Set_Tag {
+	for *set_tags if it.tag == tag return it;
+	return null;
+}
+
+entry_seq :: (e: []u8) -> u64 {
+	s: u64;
+	memcpy(*s, e.data + 32, 8);
+	return s;
+}
+
+// set_expiry is the latest end of any entry in value, 0 when one isn't valid.
+set_expiry :: (st: *Set_Tag, bucket: [32]u8, value: []u8, now_ms: s64) -> s64 {
+	if value.count < st.entry_size || value.count % st.entry_size != 0 || value.count > st.entry_size * st.max_entries return 0;
+	latest: s64;
+	for 0..value.count / st.entry_size - 1 {
+		expiry, _ := st.check(array_view(value, it * st.entry_size, st.entry_size), bucket, now_ms);
+		if !expiry return 0;
+		latest = max(latest, expiry);
+	}
+	return latest;
+}
+
+// set_merge returns, in temp, the entries of a and b that are valid and not over, one per name (the highest seq), the
+// heaviest max_entries of them, in order of name.
+set_merge :: (st: *Set_Tag, bucket: [32]u8, a: []u8, b: []u8, now_ms: s64) -> []u8 {
+	Cand :: struct { e: []u8; weight: int; }
+	list: [..]Cand;
+	list.allocator = temp;
+	both: [2][]u8;
+	both[0], both[1] = a, b;
+	for v: both {
+		if v.count % st.entry_size != 0 continue;
+		for 0..v.count / st.entry_size - 1 {
+			e := array_view(v, it * st.entry_size, st.entry_size);
+			expiry, weight := st.check(e, bucket, now_ms);
+			if expiry <= now_ms continue;
+			at := -1;
+			for list if memcmp(it.e.data, e.data, 32) == 0 { at = it_index; break; }
+			if at < 0 array_add(*list, .{e, weight});
+			else if entry_seq(e) > entry_seq(list[at].e) list[at] = .{e, weight};
+		}
+	}
+	// Heaviest first, then the newest, until the set is full.
+	for i: 1..list.count - 1 {
+		x := list[i];
+		j := i;
+		while j > 0 && (list[j - 1].weight < x.weight || (list[j - 1].weight == x.weight && entry_seq(list[j - 1].e) < entry_seq(x.e))) { list[j] = list[j - 1]; j -= 1; }
+		list[j] = x;
+	}
+	if list.count > st.max_entries list.count = st.max_entries;
+	for i: 1..list.count - 1 {
+		x := list[i];
+		j := i;
+		while j > 0 && memcmp(list[j - 1].e.data, x.e.data, 32) > 0 { list[j] = list[j - 1]; j -= 1; }
+		list[j] = x;
+	}
+	out: [..]u8;
+	out.allocator = temp;
+	for list array_add(*out, ..it.e);
+	return out;
+}
+
+// find_set is find_record for a set tag, with what this node itself holds merged in.
+find_set :: (n: *Node, root: [32]u8, tag: string, paths := 3) -> Record_Result {
+	res := find_record(n, root, tag, paths);
+	st := set_of(tag);
+	local, have := local_record(n, root, tag);
+	if st && have {
+		merged := set_merge(st, root, ifx res.found then res.record.value else .[], local.value, now_ms(n));
+		if !res.found res.record = local;
+		res.record.value = merged;
+		res.found = merged.count > 0;
+	}
+	return res;
 }
 
 // A verifier's tag ending in '*' covers every tag that starts with the rest (src/names puts a label's hash in the tag).
@@ -182,7 +286,9 @@ tag_matches :: (pattern: string, tag: string) -> bool {
 verify_record :: (r: *Record, now_ms: s64) -> s64 {
 	if r.expiry <= now_ms || r.value.count > value_cap(r.tag) return 0;
 	valid: s64;
-	if r.tag == CHECKPOINT_TAG valid = verify_checkpoint(r, now_ms);
+	st := set_of(r.tag);
+	if st valid = set_expiry(st, r.root, r.value, now_ms);
+	else if r.tag == CHECKPOINT_TAG valid = verify_checkpoint(r, now_ms);
 	else for verifiers if tag_matches(it.tag, r.tag) { valid = it.verify(r, now_ms); break; }
 	return min(min(valid, r.expiry), now_ms + MAX_TTL_MS);
 }
@@ -404,7 +510,24 @@ keep :: (n: *Node, key: [32]u8, kind: Kind, root: [32]u8, tag: string, seq: u64,
 store_record :: (n: *Node, r: *Record, sender: *[32]u8 = null) -> u8 {
 	valid := verify_record(r, now_ms(n));
 	if !valid return 1;
-	return keep(n, record_key(r.root, r.tag), .Record, r.root, r.tag, r.seq, valid, r.value, sender);
+	key := record_key(r.root, r.tag);
+	st := set_of(r.tag);
+	if st {
+		// The record a set tag keeps is the merge of what it held and what came, under a seq the node counts itself.
+		now := now_ms(n);
+		old: []u8;
+		old_seq: u64;
+		{
+			locks.guard(*n.mu);
+			it := table_find_pointer(*n.items, Key32.{key});
+			if it && it.kind == .Record && it.expiry > now { old = array_copy(it.value,, temp); old_seq = it.seq; }
+		}
+		merged := set_merge(st, r.root, old, r.value, now);
+		if !merged.count return 1;
+		if merged.count == old.count && memcmp(merged.data, old.data, merged.count) == 0 return 0;
+		return keep(n, key, .Record, r.root, r.tag, old_seq + 1, min(set_expiry(st, r.root, merged, now), now + MAX_TTL_MS), merged, sender);
+	}
+	return keep(n, key, .Record, r.root, r.tag, r.seq, valid, r.value, sender);
 }
 
 store_chunk :: (n: *Node, data: []u8, sender: *[32]u8 = null) -> u8 {
@@ -673,6 +796,18 @@ iterative :: (n: *Node, target: [32]u8, want_value: bool, kind: Kind, seeds: []C
 					found.have = true;
 					found.chunk = array_copy(m.chunk,, temp);
 					if !exhaustive return .[];
+				} else if set_of(m.record.tag) {
+					// Every node holds only some of a set: what each returned is merged, and no reply ends the lookup.
+					st := set_of(m.record.tag);
+					merged := set_merge(st, m.record.root, ifx found.have then found.record.value else .[], m.record.value, now_ms(n));
+					if merged.count {
+						rec := m.record;
+						rec.tag = copy_string(rec.tag,, temp);
+						rec.value = merged;
+						if found.have rec.seq = max(rec.seq, found.record.seq);
+						found.have = true;
+						found.record = rec;
+					}
 				} else if !found.have || m.record.seq > found.record.seq {
 					found.have = true;
 					found.record = m.record;
@@ -769,6 +904,12 @@ find_record :: (n: *Node, root: [32]u8, tag: string, paths := 1) -> Record_Resul
 		if !res.found || it.record.seq > res.record.seq { res.found = true; res.record = it.record; }
 	}
 	for best if it.record.seq == res.record.seq res.agree += 1;
+	st := set_of(tag);
+	if st && res.found {
+		merged: []u8;
+		for best merged = set_merge(st, root, merged, it.record.value, now_ms(n));
+		res.record.value = merged;
+	}
 	return res;
 }
 
