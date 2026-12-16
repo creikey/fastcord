@@ -42,6 +42,12 @@ unix_ms :: () -> s64 { return to_milliseconds(current_time_consensus() - APOLLO_
 // existing one takes a few, to rebuild the signing key's tree. "" or why not. Never makes new keys for a file whose
 // keys or log won't read.
 ensure_root :: (s: *Server, host := "", port := 0, preset: *suite2.Keys2 = null) -> string {
+	// The maintenance thread starts with listen and uses the same connection (backups), so the file's statements wait their turn.
+	locks.guard(*s.db_mu);
+	return ensure_root_locked(s, host, port, preset);
+}
+
+ensure_root_locked :: (s: *Server, host: string, port: int, preset: *suite2.Keys2) -> string {
 	if s.root return "";
 	r := New(Server_Root);
 	blob := meta_get(s, "root_keys");
