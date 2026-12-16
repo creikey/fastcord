@@ -256,7 +256,7 @@ conversation :: (dir: string, max: int) {
 	r = ask(*a, .Receive, reposted.packet, from = *a, peer = *b);
 	check(r.result == .Ok && r.out_text == "mine", "our echo still claims it");
 
-	most := e2e.max_text(limit);
+	most := e2e.max_text(limit, false);
 	long := send(*a, *b, repeat("x", most + 1));
 	check(long.result == .Too_Long, "text over the carrier's packet refused");
 	full := send(*a, *b, repeat("x", most));

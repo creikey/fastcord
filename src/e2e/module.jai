@@ -11,6 +11,7 @@ locks :: #import "locks";
 sqlite :: #import "sqlite";
 suite2 :: #import "suite2";
 #load "protocol.jai";
+#load "triple.jai";
 
 // A Job runs on the database thread, in the order submitted, so a write submitted before a send is
 // committed before anything submitted after it runs. Embed it with #as and add the job's own fields:
@@ -216,6 +217,9 @@ Request :: struct {
 	has_session: bool;
 	suite: int; // Load: the suite (1 or 2) of the conversation's newest session, 0 with none. Receive of a Hello: the suite it speaks. A suite 2 Hello answered in a conversation whose newest session is suite 1 upgrades it (FEDERATED.md 16.9).
 	accepted: bool;
+	lms_missing: bool; // Send to a group: an LMS chain was due but keys/lms/ can't be used, so the send fell back to Ed25519. The caller shows a warning.
+	spqr_epoch: int; // Load: the newest session's SPQR epoch both sides hold (0 until the first epoch completes), or -1 for a session without SPQR.
+	rehandshake: bool; // Load: the conversation's newest session is a Triple Ratchet one due a new handshake (7 days or 1,000 messages, FEDERATED.md 16.4): post a Hello. The session keeps working and every message it made stays readable.
 	has_peer: bool;
 	key_changed: bool; // Load: the peer's root replaced an earlier one. Receive: a Hello with a root other than the peer's.
 	key_rotated: bool; // Load: the peer's keys changed under the same root, which keeps its verification. Receive: a Hello of the peer's root with another signing key.
@@ -442,7 +446,17 @@ run_request :: (d: *Db, r: *Request) {
 		case .Load;
 			r.encrypted = query_int(db, "SELECT encrypted FROM conversations WHERE id = ?;", conv) == 1;
 			r.has_session = query_int(db, "SELECT 1 FROM sessions WHERE conversation = ? LIMIT 1;", conv) == 1;
-			if r.has_session r.suite = xx query_int(db, "SELECT suite FROM sessions WHERE conversation = ? ORDER BY updated DESC LIMIT 1;", conv);
+			if r.has_session {
+				r.suite = xx query_int(db, "SELECT suite FROM sessions WHERE conversation = ? ORDER BY updated DESC LIMIT 1;", conv);
+				ns := sqlite.prepare(db, "SELECT id, state FROM sessions WHERE conversation = ? ORDER BY updated DESC LIMIT 1;");
+				newest: Session3;
+				if sqlite.bind_all(ns, conv) && sqlite.step(ns) == .Row && unseal_session(d, sqlite.col_blob(ns, 0), sqlite.col_blob(ns, 1), *newest) {
+					r.rehandshake = pq_due(*newest, now_s());
+					r.spqr_epoch = ifx newest.v3 then cast(int) newest.pq.send_epoch else -1;
+				}
+				sqlite.finalize(ns);
+				crypto.zero(*newest);
+			}
 			st :=sqlite.prepare(db, "SELECT p.root, p.verified, p.changed, p.rotated FROM sessions s JOIN peers p ON p.party = s.peer WHERE s.conversation = ? ORDER BY s.updated DESC LIMIT 1;");
 			if sqlite.bind_all(st, conv) && sqlite.step(st) == .Row && sqlite.col_blob(st, 0).count == 32 {
 				r.has_peer = true;
@@ -501,7 +515,9 @@ run_request :: (d: *Db, r: *Request) {
 			if !ok { r.result = .Failed; return; }
 			free(r.packet);
 			r.packet = copy_string(xx bytes(*p));
-			if !commit_sent(d, r, conv, *s, true, hello.root, hello.id, encode_body(.{content = .Accept})) r.result = .Failed;
+			s3 := plain(s);
+			defer crypto.zero(*s3);
+			if !commit_sent(d, r, conv, *s3, true, hello.root, hello.id, encode_body(.{content = .Accept})) r.result = .Failed;
 		case .Send;
 			text := r.text;
 			if r.content == .Bottle_Key {
@@ -532,9 +548,9 @@ run_request :: (d: *Db, r: *Request) {
 				return;
 			}
 			st := sqlite.prepare(db, "SELECT id, state FROM sessions WHERE conversation = ? ORDER BY updated DESC LIMIT 1;");
-			s: Session;
+			s: Session3;
 			found := sqlite.bind_all(st, conv) && sqlite.step(st) == .Row
-				&& unseal(d, ad("sessions", sqlite.col_blob(st, 0)), sqlite.col_blob(st, 1), *s);
+				&& unseal_session(d, sqlite.col_blob(st, 0), sqlite.col_blob(st, 1), *s);
 			sqlite.finalize(st);
 			defer crypto.zero(*s);
 			if !found {
@@ -551,13 +567,11 @@ run_request :: (d: *Db, r: *Request) {
 			if needs_handshake(r.me, query_int(db, "SELECT suite FROM sessions WHERE id = ?;", cast([]u8) s.id)) { r.result = .No_Session; return; }
 			p: Packet;
 			p.limit = r.conv.limit;
-			pt := pad(body, p.limit - MSG_PREFIX_BYTES - HEADER_BYTES - TAG_BYTES);
+			if body.count + 1 > msg_room(*s, p.limit) { r.result = .Too_Long; return; }
+			pt := pad(body, msg_room(*s, p.limit));
 			defer crypto.zero(pt);
-			head: [2]u8 = .[VERSION, xx Kind.Msg];
-			memcpy(p.data.data, head.data, 2);
-			memcpy(p.data.data + 2, s.id.data, 16);
-			p.count = MSG_PREFIX_BYTES;
-			if !encrypt(*s, pt, *p) { r.result = .Failed; return; }
+			begin_msg(*s, *p);
+			if !encrypt_msg(*s, pt, *p) { r.result = .Failed; return; }
 			r.packet = copy_string(xx bytes(*p));
 			r.detached = is_detached(db, r, conv, p.count);
 			none: [32]u8;
@@ -670,17 +684,29 @@ store_bottle_key :: (d: *Db, r: *Request, from: []u8) -> bool {
 		digest, from, seal(d, ad("bottle_keys", digest), array_view(cast([]u8) r.out_text, 32, 32)), now_ms());
 }
 
+// seal_session seals a session for the sessions table: a Triple Ratchet one whole, an older one as the bare Session it was
+// stored as before, so a row of either kind opens (unseal_session tells them by size).
+seal_session :: (d: *Db, s: *Session3) -> []u8 {
+	if s.v3 return seal(d, ad("sessions", s.id), s);
+	return seal(d, ad("sessions", s.id), *s.s);
+}
+
+unseal_session :: (d: *Db, id: []u8, blob: []u8, s: *Session3) -> bool {
+	if blob.count == SEAL_BYTES + size_of(Session3) return unseal(d, ad("sessions", id), blob, s) && s.v3;
+	return unseal(d, ad("sessions", id), blob, *s.s);
+}
+
 // commit_sent stores the advanced session, our plaintext and the outbox entry in one transaction, before
 // the packet can leave: a crash after the send but before the save would encrypt the next message with
 // the same key.
-commit_sent :: (d: *Db, r: *Request, conv: []u8, s: *Session, new: bool, peer_root: [32]u8, hello_id: [32]u8, body: []u8, suite := 1, peer_key: []u8 = .[]) -> bool {
+commit_sent :: (d: *Db, r: *Request, conv: []u8, s: *Session3, new: bool, peer_root: [32]u8, hello_id: [32]u8, body: []u8, suite := 1, peer_key: []u8 = .[]) -> bool {
 	db := d.sql;
 	hash := crypto.blake3(xx r.packet);
 	peer := key(r.conv.carrier, r.conv.peer);
 	ok := sqlite.exec(db, "BEGIN;")
 		&& (ifx new then sqlite.run(db, "INSERT INTO sessions(id, conversation, peer, peer_root, hello_id, state, updated, suite, peer_key) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?);",
-				cast([]u8) s.id, conv, peer, cast([]u8) peer_root, cast([]u8) hello_id, seal(d, ad("sessions", s.id), s), now_ms(), suite, peer_key)
-			else sqlite.run(db, "UPDATE sessions SET state = ?, updated = ? WHERE id = ?;", seal(d, ad("sessions", s.id), s), now_ms(), cast([]u8) s.id))
+				cast([]u8) s.id, conv, peer, cast([]u8) peer_root, cast([]u8) hello_id, seal_session(d, s), now_ms(), suite, peer_key)
+			else sqlite.run(db, "UPDATE sessions SET state = ?, updated = ? WHERE id = ?;", seal_session(d, s), now_ms(), cast([]u8) s.id))
 		&& store_plaintext(d, hash, in_place_target(r), body, conv, r.conv.me)
 		&& sqlite.run(db, "INSERT INTO outbox(hash, conversation, packet, replaces, silent) VALUES(?, ?, ?, nullif(?, X''), ?);", cast([]u8) hash, conv, cast([]u8) r.packet, cast([]u8) in_place_target(r), r.silent || r.detached)
 		&& outbox_files(db, hash, r.uploads)
@@ -735,8 +761,17 @@ accept_v2 :: (d: *Db, r: *Request, conv: []u8) {
 	p: Packet;
 	r.content = .Accept;
 	body := encode_body(.{content = .Accept});
-	s: Session;
-	s, ok = accept2(r.me, *hello, binding(r.conv, r.conv.me, r.conv.peer), pad(body, MAX_HANDSHAKE), *p);
+	// Every new suite 2 session is a Triple Ratchet one. A newest session of ours that already is one is the one this
+	// re-handshake follows: its SPQR secret goes into the new keys, and it stays in the table, still opening what arrives for it.
+	prev: Prev;
+	st := sqlite.prepare(d.sql, "SELECT id, state FROM sessions WHERE conversation = ? AND peer = ? ORDER BY updated DESC LIMIT 1;");
+	old: Session3;
+	defer crypto.zero(*old);
+	if sqlite.bind_all(st, conv, key(r.conv.carrier, r.conv.peer)) && sqlite.step(st) == .Row && unseal_session(d, sqlite.col_blob(st, 0), sqlite.col_blob(st, 1), *old) prev = pq_anchor(*old);
+	sqlite.finalize(st);
+	s: Session3;
+	if legacy_v2_sessions || !hello.triple s.s, ok = accept2(r.me, *hello, binding(r.conv, r.conv.me, r.conv.peer), pad(body, MAX_HANDSHAKE), *p);
+	else s, ok = accept3(r.me, *hello, binding(r.conv, r.conv.me, r.conv.peer), pad(body, MAX_HANDSHAKE), prev, *p);
 	defer crypto.zero(*s);
 	if !ok { r.result = .Failed; return; }
 	free(r.packet);
@@ -768,19 +803,42 @@ receive_init_v2 :: (d: *Db, r: *Request, conv: []u8, from: []u8, hash: [32]u8) {
 	if !found { r.result = .Undecryptable; return; }
 	hello, hok := parse_hello2(xx stored, 0);
 	if !hok { r.result = .Undecryptable; return; }
-	s: Session;
-	s, ok = receive_init2(r.me, *pre, *hello, *i, binding(r.conv, r.from, r.conv.me));
+	s: Session3;
 	defer crypto.zero(*s);
-	if !ok { r.result = .Undecryptable; return; }
 	skipped: [..]Skipped;
 	skipped.allocator = temp;
-	pt := NewArray(i.message.count - HEADER_BYTES - TAG_BYTES, u8,, temp);
-	defer crypto.zero(pt);
 	body: []u8;
-	if !decrypt(*s, i.message, pt, *skipped) || !opened(r, pt, *body) { r.result = .Undecryptable; return; }
+	pt: []u8;
+	defer crypto.zero(pt);
+	bind := binding(r.conv, r.from, r.conv.me);
+	if i.triple {
+		// A re-handshake names the session it follows; its SPQR secret for the named epoch is mixed in. Without that session
+		// (or that epoch, retired after PQ_KEEP newer ones) the Init can't be opened.
+		prev: Prev;
+		none: [16]u8;
+		if !same(i.prev_id, none) {
+			st = sqlite.prepare(db, "SELECT state FROM sessions WHERE id = ? AND conversation = ? AND peer = ?;");
+			old: Session3;
+			defer crypto.zero(*old);
+			if sqlite.bind_all(st, cast([]u8) i.prev_id, conv, from) && sqlite.step(st) == .Row && unseal_session(d, i.prev_id, sqlite.col_blob(st, 0), *old) prev = pq_anchor_at(*old, i.prev_epoch);
+			sqlite.finalize(st);
+			if !prev.present { r.result = .Undecryptable; return; }
+		}
+		s, ok = receive_init3(r.me, *pre, *hello, *i, bind, prev);
+		if !ok { r.result = .Undecryptable; return; }
+		_, _, hlen, pok := parse_msg3(i.message);
+		if !pok { r.result = .Undecryptable; return; }
+		pt = NewArray(i.message.count - hlen - TAG_BYTES, u8,, temp);
+		if !decrypt3(*s, i.message, pt, *skipped, null, null) || !opened(r, pt, *body) { r.result = .Undecryptable; return; }
+	} else {
+		s.s, ok = receive_init2(r.me, *pre, *hello, *i, bind);
+		if !ok { r.result = .Undecryptable; return; }
+		pt = NewArray(i.message.count - HEADER_BYTES - TAG_BYTES, u8,, temp);
+		if !decrypt(*s.s, i.message, pt, *skipped) || !opened(r, pt, *body) { r.result = .Undecryptable; return; }
+	}
 	ok = sqlite.exec(db, "BEGIN;")
 		&& sqlite.run(db, "INSERT INTO sessions(id, conversation, peer, peer_root, hello_id, state, updated, suite, peer_key) VALUES(?, ?, ?, ?, ?, ?, ?, 2, ?);",
-			cast([]u8) s.id, conv, from, cast([]u8) i.root, cast([]u8) i.hello_id, seal(d, ad("sessions", s.id), *s), now_ms(), cast([]u8) i.signer)
+			cast([]u8) s.id, conv, from, cast([]u8) i.root, cast([]u8) i.hello_id, seal_session(d, *s), now_ms(), cast([]u8) i.signer)
 		&& store_skipped(d, s.id, skipped)
 		&& store_plaintext(d, hash, r.delivery, body, conv, r.from, r.order, r)
 		&& (r.quiet || set_encrypted(db, conv, true))
@@ -835,7 +893,8 @@ outbox_files :: (db: *sqlite.DB, hash: [32]u8, files: []string) -> bool {
 receive :: (d: *Db, r: *Request, conv: []u8) {
 	db := d.sql;
 	mine := r.from == r.conv.me;
-	handshake2 := r.packet.count > 0 && r.packet[0] == VERSION2;
+	triple := r.packet.count > 1 && r.packet[0] == VERSION3;
+	handshake2 := r.packet.count > 0 && (r.packet[0] == VERSION2 || (triple && r.packet[1] == xx Kind.Init));
 	cap := ifx handshake2 then MAX_HANDSHAKE else r.conv.limit;
 	if !r.delivery.count || r.packet.count > cap { r.result = .Undecryptable; return; }
 	hash := crypto.blake3(xx r.packet);
@@ -862,7 +921,7 @@ receive :: (d: *Db, r: *Request, conv: []u8) {
 	}
 	sqlite.finalize(st);
 
-	if r.packet.count < 2 || (r.packet[0] != VERSION && !handshake2) { r.result = .Undecryptable; return; }
+	if r.packet.count < 2 || (r.packet[0] != VERSION && !handshake2 && !triple) { r.result = .Undecryptable; return; }
 	from := key(r.conv.carrier, r.from);
 	packet: []u8 = xx r.packet;
 	kind := cast(Kind) packet[1];
@@ -919,6 +978,7 @@ receive :: (d: *Db, r: *Request, conv: []u8) {
 			if !ok { sqlite.exec(db, "ROLLBACK;"); r.result = .Failed; }
 			prune_prekeys(db);
 		case .Msg;
+			if triple { receive_msg3(d, r, conv, from, hash); return; }
 			if packet.count < MSG_PREFIX_BYTES + HEADER_BYTES + TAG_BYTES + 1 { r.result = .Undecryptable; return; }
 			id: [16]u8;
 			memcpy(id.data, packet.data + 2, 16);
@@ -973,6 +1033,57 @@ receive :: (d: *Db, r: *Request, conv: []u8) {
 		case;
 			r.result = .Undecryptable;
 	}
+}
+
+// receive_msg3 opens a version 6 Msg of a Triple Ratchet session (triple.jai). The Double Ratchet part and the SPQR part each
+// find their key (a stored skipped one, else the chain advanced), both are needed, and nothing is stored unless the packet
+// opened. A session's `updated` is not bumped by receiving, so after a re-handshake the new session stays the newest
+// however many late messages the old one still opens.
+receive_msg3 :: (d: *Db, r: *Request, conv: []u8, from: []u8, hash: [32]u8) {
+	db := d.sql;
+	packet: []u8 = xx r.packet;
+	if packet.count < MSG_PREFIX_BYTES + HEADER_BYTES + PQ_HEAD + TAG_BYTES + 1 { r.result = .Undecryptable; return; }
+	id: [16]u8;
+	memcpy(id.data, packet.data + 2, 16);
+	m := array_view(packet, MSG_PREFIX_BYTES, packet.count - MSG_PREFIX_BYTES);
+	st := sqlite.prepare(db, "SELECT state FROM sessions WHERE id = ? AND conversation = ? AND peer = ?;");
+	s: Session3;
+	found := sqlite.bind_all(st, cast([]u8) id, conv, from) && sqlite.step(st) == .Row && unseal_session(d, id, sqlite.col_blob(st, 0), *s) && s.v3;
+	sqlite.finalize(st);
+	defer crypto.zero(*s);
+	if !found { r.result = ifx r.from == r.conv.me then .Undecryptable else .No_Session; return; }
+	h, pm, hlen, hok := parse_msg3(m);
+	if !hok { r.result = .Undecryptable; return; }
+	pt := NewArray(m.count - hlen - TAG_BYTES, u8,, temp);
+	defer crypto.zero(pt);
+	dr_mk, pq_mk: [32]u8;
+	defer { crypto.zero(*dr_mk); crypto.zero(*pq_mk); }
+	st = sqlite.prepare(db, "SELECT sealed FROM skipped WHERE session = ? AND dh = ? AND n = ?;");
+	has_dr := sqlite.bind_all(st, cast([]u8) id, cast([]u8) h.dh, cast(s64) h.n) && sqlite.step(st) == .Row
+		&& unseal(d, skipped_ad(id, h.dh, h.n), sqlite.col_blob(st, 0), *dr_mk);
+	sqlite.finalize(st);
+	pq_dh := pq_skip_dh(pm.chain_epoch);
+	st = sqlite.prepare(db, "SELECT sealed FROM skipped WHERE session = ? AND dh = ? AND n = ?;");
+	has_pq := sqlite.bind_all(st, cast([]u8) id, cast([]u8) pq_dh, cast(s64) pm.n) && sqlite.step(st) == .Row
+		&& unseal(d, skipped_ad(id, pq_dh, pm.n), sqlite.col_blob(st, 0), *pq_mk);
+	sqlite.finalize(st);
+	next := s;
+	defer crypto.zero(*next);
+	skipped: [..]Skipped;
+	skipped.allocator = temp;
+	body: []u8;
+	if !decrypt3(*next, m, pt, *skipped, ifx has_dr then *dr_mk else null, ifx has_pq then *pq_mk else null) || !opened(r, pt, *body) || !sender_key_ok(d, r, id) { r.result = .Undecryptable; return; }
+	ok := sqlite.exec(db, "BEGIN;")
+		&& (!has_dr || sqlite.run(db, "DELETE FROM skipped WHERE session = ? AND dh = ? AND n = ?;", cast([]u8) id, cast([]u8) h.dh, cast(s64) h.n))
+		&& (!has_pq || sqlite.run(db, "DELETE FROM skipped WHERE session = ? AND dh = ? AND n = ?;", cast([]u8) id, cast([]u8) pq_dh, cast(s64) pm.n))
+		&& sqlite.run(db, "UPDATE sessions SET state = ? WHERE id = ?;", seal_session(d, *next), cast([]u8) id)
+		&& store_skipped(d, id, skipped)
+		&& store_plaintext(d, hash, r.delivery, body, conv, r.from, r.order, r)
+		&& store_sender_key(d, r, conv, from)
+		&& store_bottle_key(d, r, from)
+		&& sqlite.exec(db, "COMMIT;");
+	for * skipped crypto.zero(*it.mk);
+	if !ok { sqlite.exec(db, "ROLLBACK;"); r.result = .Failed; }
 }
 
 // take_plaintext reads a Content byte and Body into the request's outputs.
@@ -1070,8 +1181,8 @@ group_send :: (d: *Db, r: *Request, conv: []u8, body: []u8) {
 		for m: r.members {
 			peer := key(r.conv.carrier, m);
 			st = sqlite.prepare(db, "SELECT id, state, suite FROM sessions WHERE conversation = ? AND peer = ? ORDER BY updated DESC LIMIT 1;");
-			s: Session;
-			found := sqlite.bind_all(st, conv, peer) && sqlite.step(st) == .Row && unseal(d, ad("sessions", sqlite.col_blob(st, 0)), sqlite.col_blob(st, 1), *s);
+			s: Session3;
+			found := sqlite.bind_all(st, conv, peer) && sqlite.step(st) == .Row && unseal_session(d, sqlite.col_blob(st, 0), sqlite.col_blob(st, 1), *s);
 			suite := sqlite.col_int(st, 2);
 			sqlite.finalize(st);
 			defer crypto.zero(*s);
@@ -1094,16 +1205,13 @@ group_send :: (d: *Db, r: *Request, conv: []u8, body: []u8) {
 			}
 			p: Packet;
 			p.limit = r.conv.limit;
-			if gift.count + 1 > p.limit - MSG_PREFIX_BYTES - HEADER_BYTES - TAG_BYTES { ok = false; r.result = .Too_Long; break; }
-			pt := pad(gift, p.limit - MSG_PREFIX_BYTES - HEADER_BYTES - TAG_BYTES);
-			head: [2]u8 = .[VERSION, xx Kind.Msg];
-			memcpy(p.data.data, head.data, 2);
-			memcpy(p.data.data + 2, s.id.data, 16);
-			p.count = MSG_PREFIX_BYTES;
-			ok = ok && encrypt(*s, pt, *p);
+			if gift.count + 1 > msg_room(*s, p.limit) { ok = false; r.result = .Too_Long; break; }
+			pt := pad(gift, msg_room(*s, p.limit));
+			begin_msg(*s, *p);
+			ok = ok && encrypt_msg(*s, pt, *p);
 			crypto.zero(pt);
 			packet := bytes(*p);
-			ok = ok && sqlite.run(db, "UPDATE sessions SET state = ?, updated = ? WHERE id = ?;", seal(d, ad("sessions", s.id), *s), now_ms(), cast([]u8) s.id)
+			ok = ok && sqlite.run(db, "UPDATE sessions SET state = ?, updated = ? WHERE id = ?;", seal_session(d, *s), now_ms(), cast([]u8) s.id)
 				&& store_plaintext(d, crypto.blake3(packet), "", gift, conv, r.conv.me)
 				&& sqlite.run(db, "INSERT INTO outbox(hash, conversation, packet) VALUES(?, ?, ?);", cast([]u8) crypto.blake3(packet), conv, packet);
 			array_add(*r.packets, copy_string(xx packet));
@@ -1140,7 +1248,7 @@ group_send :: (d: *Db, r: *Request, conv: []u8, body: []u8) {
 // keys) and every member we have a session with has a suite 2 one, whose BLINCS key checks the chain's record. Otherwise the
 // chain is an Ed25519 one as before: a suite 1 member can't read an LMS chain, and nothing else is made with Ed25519.
 lms_members :: (d: *Db, r: *Request, conv: []u8) -> bool {
-	if !r.me.lms.ok || !r.me.v2.present return false;
+	if !r.me.v2.present return false;
 	any := false;
 	for m: r.members {
 		st := sqlite.prepare(d.sql, "SELECT suite FROM sessions WHERE conversation = ? AND peer = ? ORDER BY updated DESC LIMIT 1;");
@@ -1151,6 +1259,7 @@ lms_members :: (d: *Db, r: *Request, conv: []u8) -> bool {
 		if suite != 2 return false;
 		any = true;
 	}
+	if any && !r.me.lms.ok { r.lms_missing = true; return false; }
 	return any;
 }
 
@@ -1159,23 +1268,20 @@ lms_members :: (d: *Db, r: *Request, conv: []u8) -> bool {
 gift_to_member :: (d: *Db, r: *Request, conv: []u8, m: string, gift: []u8) -> given: bool, ok: bool {
 	db := d.sql;
 	st := sqlite.prepare(db, "SELECT id, state FROM sessions WHERE conversation = ? AND peer = ? ORDER BY updated DESC LIMIT 1;");
-	s: Session;
-	found := sqlite.bind_all(st, conv, key(r.conv.carrier, m)) && sqlite.step(st) == .Row && unseal(d, ad("sessions", sqlite.col_blob(st, 0)), sqlite.col_blob(st, 1), *s);
+	s: Session3;
+	found := sqlite.bind_all(st, conv, key(r.conv.carrier, m)) && sqlite.step(st) == .Row && unseal_session(d, sqlite.col_blob(st, 0), sqlite.col_blob(st, 1), *s);
 	sqlite.finalize(st);
 	defer crypto.zero(*s);
 	if !found return false, true;
 	p: Packet;
 	p.limit = r.conv.limit;
-	if gift.count + 1 > p.limit - MSG_PREFIX_BYTES - HEADER_BYTES - TAG_BYTES { r.result = .Too_Long; return false, false; }
-	pt := pad(gift, p.limit - MSG_PREFIX_BYTES - HEADER_BYTES - TAG_BYTES);
-	head: [2]u8 = .[VERSION, xx Kind.Msg];
-	memcpy(p.data.data, head.data, 2);
-	memcpy(p.data.data + 2, s.id.data, 16);
-	p.count = MSG_PREFIX_BYTES;
-	ok := encrypt(*s, pt, *p);
+	if gift.count + 1 > msg_room(*s, p.limit) { r.result = .Too_Long; return false, false; }
+	pt := pad(gift, msg_room(*s, p.limit));
+	begin_msg(*s, *p);
+	ok := encrypt_msg(*s, pt, *p);
 	crypto.zero(pt);
 	packet := bytes(*p);
-	ok = ok && sqlite.run(db, "UPDATE sessions SET state = ?, updated = ? WHERE id = ?;", seal(d, ad("sessions", s.id), *s), now_ms(), cast([]u8) s.id)
+	ok = ok && sqlite.run(db, "UPDATE sessions SET state = ?, updated = ? WHERE id = ?;", seal_session(d, *s), now_ms(), cast([]u8) s.id)
 		&& store_plaintext(d, crypto.blake3(packet), "", gift, conv, r.conv.me)
 		&& sqlite.run(db, "INSERT INTO outbox(hash, conversation, packet) VALUES(?, ?, ?);", cast([]u8) crypto.blake3(packet), conv, packet);
 	if ok array_add(*r.packets, copy_string(xx packet));
@@ -1665,6 +1771,9 @@ query_int :: (db: *sqlite.DB, sql: string, args: ..Any) -> s64 {
 #scope_export
 // clock_offset_ms moves this module's clock: the tests set it to cross a chain's expiry without waiting a day.
 clock_offset_ms: s64;
+// legacy_v2_sessions makes us act as a client from before the Triple Ratchet: our Hellos don't advertise it and we answer every
+// Hello with a version 5 Init. The tests use it to hold old and new peers side by side.
+legacy_v2_sessions: bool;
 now_ms :: () -> s64 { return to_milliseconds(current_time_consensus()) + clock_offset_ms; }
 now_s :: () -> s64 { return now_ms() / 1000; }
 #scope_file

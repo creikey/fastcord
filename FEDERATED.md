@@ -1198,6 +1198,14 @@ Costs: a signed set is 8,886 B of shares and header plus a 6,656 B signature, 15
 - Continuous key agreement: the Double Ratchet's X25519 step plus SPQR, Signal's Sparse Post-Quantum Ratchet (TODO E2E 6), with ML-KEM-1024.
 - A full re-handshake every 7 days or 1,000 messages, whichever comes first: a fresh signed exchange as in 16.3, mixed into the root key. Without it, healing after a device compromise would rest on curves and lattices only.
 
+As built (December 2026, `src/e2e/triple.jai`, packet version 6):
+
+- **Who:** a new suite 2 session between two clients that both read version 6. A Hello advertises it in the top bit of its prekey set ID (random and signed, so a client from before it ignores the bit and its Hello stays valid). A client answers an advertising Hello with a version 6 Init and any other with the version 5 Init, so old peers keep working with a Double Ratchet session. Existing sessions are not upgraded.
+- **Messages:** `session[16] header[40] pq ciphertext tag[16]`. The key is HKDF-SHA-512 of the Double Ratchet's message key and the SPQR chain's, both from HMAC-SHA-512 chains; the AD covers both headers. Skipped keys of both ratchets are kept for reordering.
+- **SPQR:** one epoch is an ML-KEM-1024 exchange, the roles swap each epoch, and each epoch's secret is chained through a root with HKDF-SHA-512. The first epoch's secret comes from the handshake's spare 32 bytes, so the first message already has a PQ key. The 1,568 B key and 1,568 B ciphertext cross in 25 chunks of 64 B, one per message, round-robin.
+- **Differences from the Braid spec:** no incremental ML-KEM (the vendored one has no split encapsulation), no erasure code (loss slows an epoch, and an attacker who drops chunks can stall one), and no separate MAC (every chunk is authenticated by the message it rides in).
+- **Re-handshake:** at 7 days or 1,000 messages Load reports it due and the app posts a Hello. The answer is a version 6 Init that names the old session and its current SPQR epoch (signed with the Init, so it can't be changed), whose epoch secret is mixed into the new session's keys. Every old session stays in the database and still reads; the newest session sends.
+
 ### 16.5 Group messaging
 
 Sender keys stay, after Signal's design. Each message is signed with LMS (decided 2026-12-16, replacing the interim per-message Ed25519): a hash-based signature, so group authenticity rests on hashes alone, like BLINCS.

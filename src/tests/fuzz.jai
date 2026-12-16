@@ -122,6 +122,7 @@ TARGETS :: Target.[
 	.{"blincs", run_blincs, "\x01", "", .Bytes},
 	.{"prekey_set", run_prekey_set, "\x01", "", .Bytes},
 	.{"suite2_packets", run_suite2_packets, "\x01", "", .Bytes},
+	.{"triple_packets", run_triple_packets, "\x01", "", .Bytes},
 	.{"lms", run_lms, "\x01", "", .Bytes},
 	.{"import_keypair", run_import_keypair, "\x01", "", .Bytes},
 	.{"import_recovery", run_import_recovery, "\x01", "", .Bytes},
@@ -419,6 +420,66 @@ run_suite2_packets :: (data: []u8) {
 			me := e2e.identity_v2_of(*s.key);
 			_, rok := e2e.receive_init2(me, *s.priv, *hello, *init, s.bind);
 			if took("init receive", rok) oracle(same_bytes, "suite2_packets: a changed Init was received");
+		}
+	}
+}
+
+// Triple Ratchet packets (src/e2e/triple.jai): a version 6 Init as a real one with bytes changed, or raw (it must verify only if
+// byte for byte the original), and a version 6 Msg body against a session that never saw one (parse_msg3's bounds, and decrypt3
+// refusing, on a copy of the state).
+Triple_Base :: struct {
+	ready: bool;
+	init: []u8;
+	hello: e2e.Hello2;
+	hello_bytes: []u8;
+	bind: [32]u8;
+	session: e2e.Session3;
+}
+triple_base: Triple_Base;
+triple_setup :: () {
+	suite2_packets_setup();
+	t := *triple_base;
+	if t.ready return;
+	s := *suite2_base;
+	ok: bool;
+	t.hello_bytes = array_copy(s.hello);
+	t.hello, ok = e2e.parse_hello2(t.hello_bytes, 0);
+	oracle(ok, "triple_packets: our own Hello doesn't parse");
+	other := suite2.identity_generate();
+	oracle(suite2.identity_open(*other), "triple_packets: the second identity doesn't open");
+	crypto.random_bytes(t.bind);
+	init: e2e.Packet;
+	t.session, ok = e2e.accept3(e2e.identity_v2_of(*other), *t.hello, t.bind, cast([]u8) "first", .{}, *init);
+	oracle(ok && init.data[0] == e2e.VERSION3, "triple_packets: no version 6 Init");
+	t.init = array_copy(e2e.bytes(*init));
+	t.ready = true;
+}
+
+run_triple_packets :: (data: []u8) {
+	t := *triple_base;
+	s := *suite2_base;
+	if !data.count return;
+	rest := array_view(data, 1, data.count - 1);
+	which := data[0] % 4;
+	if which < 2 {
+		b := ifx which == 0 then rest else overlay(t.init, rest);
+		same_bytes := b.count == t.init.count && memcmp(b.data, t.init.data, b.count) == 0;
+		i, ok := e2e.parse_init2(b);
+		if took("init parse", ok) {
+			me := e2e.identity_v2_of(*s.key);
+			_, rok := e2e.receive_init3(me, *s.priv, *t.hello, *i, t.bind, .{});
+			if took("init receive", rok) oracle(same_bytes, "triple_packets: a changed version 6 Init was received");
+		}
+	} else {
+		b := rest;
+		h, q, hlen, ok := e2e.parse_msg3(b);
+		if took("msg parse", ok) {
+			oracle(hlen >= e2e.HEADER_BYTES + e2e.PQ_HEAD && hlen <= b.count - e2e.TAG_BYTES && q.idx < e2e.PQ_CHUNKS, "triple_packets: a parsed message breaks its own bounds");
+			copy := t.session;
+			pt := NewArray(b.count - hlen - e2e.TAG_BYTES, u8,, temp);
+			skipped: [..]e2e.Skipped;
+			skipped.allocator = temp;
+			oracle(!e2e.decrypt3(*copy, b, pt, *skipped, null, null), "triple_packets: a random message opened");
 		}
 	}
 }
@@ -2613,6 +2674,7 @@ run_one :: (target: Target, input: []u8) {
 	fence := !MEM_DEBUG && hash_of(input) % FENCE_ONE_IN == 0 && target.name != "serve" && target.name != "dht" && target.name != "ui";
 	hang_limit_s = ifx fence || target.name == "ui" then HANG_FENCE_S else HANG_S;
 	if target.name == "suite2_packets" suite2_packets_setup();
+	else if target.name == "triple_packets" triple_setup();
 	else if target.name == "lms" lms_setup();
 	else if target.name == "import_keypair" || target.name == "import_recovery" || target.name == "verify_device_cert" || target.name == "read_log_file" identity_setup();
 	else if target.name == "dht" dht_setup();

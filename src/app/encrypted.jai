@@ -47,6 +47,7 @@ Encrypted_Channel :: struct {
 	key_changed: bool;
 	key_rotated: bool; // The peer rotated its keys under the same root: still verified, until dismissed.
 	hello_asked: bool; // A hosted DM sent its Hello by itself.
+	lms_missing: bool; // The last group send fell back to Ed25519: keys/lms/ can't be used.
 	waiting: bool; // Our keys moved to suite 2 since this conversation's session: it waits for the peer to answer a new Hello.
 	peer_v1: bool; // The peer's Hello is suite 1 and our keys are suite 2 only: they are on a release that can't answer (FEDERATED.md 16.9).
 	peers: [..]dc.Snowflake; // Who we have a session with: in a group, who gets our sender key.
@@ -150,6 +151,8 @@ encrypted_frame :: () {
 				// Rotated: the old session still reads, and a new Hello is posted once, so the peer's answer brings suite 2.
 				ch.waiting = r.has_session && identity_ready() && e2e.needs_handshake(my_identity(), r.suite);
 				if ch.waiting && !ch.hello_asked send_hello(dc.parse_snowflake(r.conv.id));
+				// A Triple Ratchet session a week old or 1,000 messages long: a new Hello starts the next one, and sending goes on meanwhile.
+				if r.rehandshake && !ch.waiting && !ch.hello_asked && identity_ready() send_hello(dc.parse_snowflake(r.conv.id));
 			case .Receive;
 				id := dc.parse_snowflake(r.delivery);
 				sh := find_or_add(*ee.shown, id);
@@ -225,6 +228,7 @@ encrypted_frame :: () {
 					continue;
 				}
 				if r.content == .Bottle_Key bottle_unwatch(dc.parse_snowflake(r.conv.id));
+				ch.lms_missing = r.lms_missing;
 				send_packet(r, .Ok, r.text, r.content);
 			case .Gifts;
 				bottle_gifts(r);
@@ -894,6 +898,24 @@ encrypted_note :: (dm: *dc.Channel) {
 	sep := ui.box("encnotesep", .Draw_Background);
 	sep.semantic_size = .[ui.pct(1), ui.px(1)];
 	sep.style.bg = T("--border-subtle");
+}
+
+// encrypted_lms_note sits atop a group's composer after a send fell back to Ed25519 because keys/lms/ can't be used. Sending goes on.
+encrypted_lms_note :: (dm: *dc.Channel) {
+	if !encrypted_dm(dm) || !encrypted_channel(dm.id).lms_missing return;
+	bar := row("lmsnote");
+	bar.semantic_size = .[ui.pct(1), ui.children()];
+	bar.cross_align = .Center;
+	{ ui.parent(bar); defer ui.pop_parent();
+		spacer(.X, 16);
+		p := ui.box(L("Can't use this device's group key folder, so group messages are signed with the older, weaker key until it can be created again.##text"), .Draw_Text | .Wrap_Text);
+		p.semantic_size = .[ui.fill(), ui.text_size()];
+		p.style.font = F(.Normal);
+		p.style.font_size = 13;
+		p.style.line_height = 18;
+		p.style.text_color = T("--text-muted");
+		spacer(.X, 12);
+	}
 }
 
 // encrypted_warning sits atop the composer while the peer's identity root is new and unconfirmed.

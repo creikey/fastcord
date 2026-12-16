@@ -289,7 +289,7 @@ sessions :: (dir: string) {
 	init, hello, ok := connect(*a, *c);
 	print("suite 2 setup: % ms\n", ms_since(t0));
 	check(ok, "a native identity and a rotated one set up a session");
-	check(hello.packet[0] == e2e.VERSION2 && init.packet[0] == e2e.VERSION2, "with version 5 handshake packets");
+	check(hello.packet[0] == e2e.VERSION2 && init.packet[0] == e2e.VERSION3, "with a version 5 Hello and a version 6 Init");
 	check(init.packet.count > limit, "the Init is an attachment, larger than the carrier's packet limit");
 	l := load(*c, *a);
 	check(l.has_session && l.suite == 2 && l.has_peer && same(l.peer_root, key_a.root), "the session is suite 2, with the peer's root");
@@ -551,7 +551,7 @@ upgrade :: (dir: string) {
 	check(talk(*c2, *e2, what = "rotated"), "and the session works");
 	check(talk(*c2, *e2, what = "new"), "new messages work");
 	nm := send(*c2, *e2, "after");
-	check(nm.packet[0] == e2e.VERSION, "a message keeps version 4 framing whichever suite made its session");
+	check(nm.packet[0] == e2e.VERSION || nm.packet[0] == e2e.VERSION3, "a message is version 4, or version 6 on a Triple Ratchet session");
 	// What was in flight on the old session still opens: every earlier session stays readable.
 	late := receive(*c2, in_flight.packet, *e2);
 	check(late.result == .Ok && late.out_text == "sent on the old session, not yet delivered", "a message sent on the old session still opens");

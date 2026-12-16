@@ -23,6 +23,7 @@
 
 VERSION :: 4;
 VERSION2 :: 5; // Suite v2's handshake packets (Hello and Init only; handshake2.jai). Msg, Group and Bottle stay version 4 under either suite.
+VERSION3 :: 6; // The Triple Ratchet (triple.jai): a suite v2 Init and every Msg of the session it makes. Hello, Group and Bottle never use it.
 MAX_PACKET :: 16384; // The most any carrier may set as its largest packet.
 MAX_HANDSHAKE :: 65536; // The most a suite v2 Hello or Init may take: they always travel as attachments.
 
@@ -71,7 +72,9 @@ BOTTLE_CONTEXT :: "fastcord 2026-10-30 e2e bottle v1";
 
 // max_text is the longest text one Msg holds on a carrier whose largest packet is limit: the rest is the
 // prefix, header and tag, the Content byte and the padding's 0x80.
-max_text :: (limit: int) -> int { return limit - MSG_PREFIX_BYTES - HEADER_BYTES - TAG_BYTES - 2; }
+// A Triple Ratchet message also carries an SPQR header and chunk (PQ_HEAD_CHUNK); max_text assumes one, as the app doesn't know
+// the session's version, and max_text(limit, false) is the longest for a session without it.
+max_text :: (limit: int, triple := true) -> int { return limit - MSG_PREFIX_BYTES - HEADER_BYTES - TAG_BYTES - 2 - (ifx triple then PQ_HEAD_CHUNK else 0); }
 max_bottle_text :: (limit: int) -> int { return limit - BOTTLE_OVERHEAD - 2; }
 
 // A Body, after the Content byte: target and reply (u8 length, then the carrier's delivery ID), a u8 count
@@ -587,30 +590,38 @@ decrypt_skipped :: (s: *Session, mk: [32]u8, m: []u8, pt: []u8) -> bool {
 decrypt :: (s: *Session, m: []u8, pt: []u8, skipped: *[..]Skipped) -> bool {
 	h, ok := parse_header(m);
 	if !ok || pt.count != m.count - HEADER_BYTES - TAG_BYTES return false;
+	mk: [32]u8;
+	mk, ok = ratchet_mk(s, h, skipped, false);
+	defer crypto.zero(*mk);
+	return ok && open_message(s, mk, m, pt);
+}
+
+// ratchet_mk is RatchetDecrypt up to the message key (section 3.5): the DH ratchet step if the header names a new key,
+// the chain advanced to message h.n, and that message's key. v3 picks the Triple Ratchet's SHA-512 chains.
+ratchet_mk :: (s: *Session, h: Header, skipped: *[..]Skipped, v3: bool) -> [32]u8, bool {
+	mk: [32]u8;
 	r := *s.ratchet;
 	if !r.has_dhr || !same(h.dh, r.dhr) {
-		if !skip_keys(r, h.pn, skipped) return false;
+		if !skip_keys(r, h.pn, skipped, v3) return mk, false;
 		// DHRatchet.
 		r.pn = r.ns;
 		r.ns, r.nr = 0, 0;
 		r.dhr, r.has_dhr = h.dh, true;
 		dh, ok := crypto.x25519(r.dhs_priv, r.dhr);
-		if !ok return false;
-		r.rk, r.ckr = kdf_rk(r.rk, dh);
+		if !ok return mk, false;
+		r.rk, r.ckr = kdf_rk(r.rk, dh, v3);
 		r.has_ckr = true;
 		crypto.zero(*r.dhs_priv);
 		r.dhs_priv, r.dhs_pub = crypto.x25519_generate();
 		dh, ok = crypto.x25519(r.dhs_priv, r.dhr);
-		if !ok return false;
-		r.rk, r.cks = kdf_rk(r.rk, dh);
+		if !ok return mk, false;
+		r.rk, r.cks = kdf_rk(r.rk, dh, v3);
 		r.has_cks = true;
 	}
-	if !skip_keys(r, h.n, skipped) return false;
-	mk: [32]u8;
-	r.ckr, mk = kdf_ck(r.ckr);
-	defer crypto.zero(*mk);
+	if !skip_keys(r, h.n, skipped, v3) return mk, false;
+	r.ckr, mk = kdf_ck(r.ckr, v3);
 	r.nr += 1;
-	return open_message(s, mk, m, pt);
+	return mk, true;
 }
 
 same :: (a: []u8, b: []u8) -> bool { return crypto.constant_time_equal(a, b); }
@@ -727,8 +738,15 @@ group_advance :: (k: *Sender_Key, n: u32, skipped: *[..]Skipped) -> [32]u8, bool
 HELLO2_HEAD :: 2 + 32 + 4;
 INIT2_HEAD :: 2 + 32 + 4;
 INIT2_CONTEXT :: "fastcord 2026-12-16 e2e suite v2 init";
+INIT3_CONTEXT :: "fastcord 2026-12-16 e2e suite v2 triple init";
+INIT3_EXTRA :: 16 + 4; // A version 6 Init's prev_id and prev_epoch, after the signature.
+
+// TRIPLE_CAP is the top bit of a Hello's prekey set ID: set when the sender reads Triple Ratchet (version 6) Inits. Clients from before
+// it ignore the ID's bits (it is random and signed), so a Hello stays valid for them, and they never get a version 6 Init.
+TRIPLE_CAP: u64 : 1 << 63;
 
 Hello2 :: struct {
+	triple: bool; // The Hello advertises Triple Ratchet support.
 	id: [32]u8;
 	root: [32]u8;
 	signer: [crypto.BLINCS_PUBLIC_BYTES]u8;
@@ -738,6 +756,9 @@ Hello2 :: struct {
 }
 
 Init2 :: struct {
+	triple: bool; // Version 6: the session is a Triple Ratchet one, and prev_id and prev_epoch are read.
+	prev_id: [16]u8; // The session this re-handshake follows, or zeros: its anchor is mixed into the new session's keys.
+	prev_epoch: u32;
 	hello_id: [32]u8;
 	root: [32]u8;
 	signer: [crypto.BLINCS_PUBLIC_BYTES]u8;
@@ -756,6 +777,7 @@ make_hello2 :: (me: Identity, out: *Packet, expires: s64) -> suite2.Prekey_Priva
 	if !me.v2.present || HELLO2_HEAD + me.v2.cert.count + suite2.SIGNED_PREKEY_SET_BYTES > MAX_HANDSHAKE return priv, false;
 	set_id: u64;
 	crypto.random_bytes(.{8, cast(*u8) *set_id});
+	set_id = (set_id & ~TRIPLE_CAP) | (ifx legacy_v2_sessions then 0 else TRIPLE_CAP);
 	set: suite2.Prekey_Set;
 	set, priv = suite2.prekey_set_generate(me.root, set_id, expires);
 	signed, ok := suite2.prekey_set_sign(*set, me.v2.sign_priv, me.v2.sign_pub, me.v2.cache,, temp);
@@ -784,6 +806,7 @@ parse_hello2 :: (p: []u8, now: s64) -> Hello2, bool {
 	h.signed_set = array_view(p, HELLO2_HEAD + cert_len, suite2.SIGNED_PREKEY_SET_BYTES);
 	h.set, ok = suite2.prekey_set_verify(h.signed_set, h.signer, now);
 	if !ok || !same(h.set.owner_root, h.root) return .{}, false;
+	h.triple = (h.set.set_id & TRIPLE_CAP) != 0;
 	return h, true;
 }
 
@@ -793,12 +816,12 @@ signer_id :: (pub: []u8) -> [32]u8 { return crypto.blake3(pub); }
 // transcript2 is what the Init's sender signs and both sides hash into the session key (16.3 step 3): the suite,
 // the conversation binding, the Hello's ID (BLAKE3 of its whole packet), both roots and signing keys, Bob's whole signed set and Alice's shares, each field
 // length-prefixed.
-transcript2 :: (bind: [32]u8, hello_id: [32]u8, alice_root: [32]u8, alice_signer: []u8, bob_root: [32]u8, bob_signer: []u8, signed_set: []u8, shares: *suite2.Shares) -> []u8 {
+transcript2 :: (bind: [32]u8, hello_id: [32]u8, alice_root: [32]u8, alice_signer: []u8, bob_root: [32]u8, bob_signer: []u8, signed_set: []u8, shares: *suite2.Shares, prev: []u8 = .[]) -> []u8 {
 	t: [..]u8;
 	t.allocator = temp;
 	array_reserve(*t, 40000);
 	assert(size_of(suite2.Shares) == suite2.SHARES_BYTES);
-	suite2.transcript_field(*t, cast([]u8) INIT2_CONTEXT);
+	suite2.transcript_field(*t, cast([]u8) (ifx prev.count then INIT3_CONTEXT else INIT2_CONTEXT));
 	suite2.transcript_field(*t, bind);
 	suite2.transcript_field(*t, hello_id);
 	suite2.transcript_field(*t, alice_root);
@@ -807,6 +830,7 @@ transcript2 :: (bind: [32]u8, hello_id: [32]u8, alice_root: [32]u8, alice_signer
 	suite2.transcript_field(*t, bob_signer);
 	suite2.transcript_field(*t, signed_set);
 	suite2.transcript_field(*t, .{suite2.SHARES_BYTES, cast(*u8) shares});
+	if prev.count suite2.transcript_field(*t, prev);
 	return t;
 }
 
@@ -853,10 +877,11 @@ accept2 :: (me: Identity, hello: *Hello2, bind: [32]u8, first: []u8, out: *Packe
 // receive_init2, which has the transcript.
 parse_init2 :: (p: []u8) -> Init2, bool {
 	i: Init2;
-	if p.count < INIT2_HEAD || p[0] != VERSION2 || p[1] != xx Kind.Init return .{}, false;
+	if p.count < INIT2_HEAD || (p[0] != VERSION2 && p[0] != VERSION3) || p[1] != xx Kind.Init return .{}, false;
+	i.triple = p[0] == VERSION3;
 	cert_len: int = xx get_u32(p, 34);
 	if cert_len > suite2.MAX_CERT_BYTES return .{}, false;
-	prefix := INIT2_HEAD + cert_len + suite2.SHARES_BYTES + crypto.BLINCS_SIGNATURE_BYTES;
+	prefix := INIT2_HEAD + cert_len + suite2.SHARES_BYTES + crypto.BLINCS_SIGNATURE_BYTES + (ifx i.triple then INIT3_EXTRA else 0);
 	if p.count < prefix + HEADER_BYTES + TAG_BYTES + 1 || p.count > MAX_HANDSHAKE return .{}, false;
 	memcpy(i.hello_id.data, p.data + 2, 32);
 	info, ok := suite2.cert_verify(array_view(p, INIT2_HEAD, cert_len));
@@ -871,6 +896,11 @@ parse_init2 :: (p: []u8) -> Init2, bool {
 	at += crypto.HQC256_CIPHERTEXT_BYTES;
 	i.signature = array_view(p, at, crypto.BLINCS_SIGNATURE_BYTES);
 	at += crypto.BLINCS_SIGNATURE_BYTES;
+	if i.triple {
+		memcpy(i.prev_id.data, p.data + at, 16);
+		i.prev_epoch = get_u32(p, at + 16);
+		at += INIT3_EXTRA;
+	}
 	assert(at == prefix);
 	i.session = session_id(array_view(p, 0, prefix));
 	i.message = array_view(p, prefix, p.count - prefix);
@@ -1088,10 +1118,11 @@ chain_advance :: (id: [16]u8, cur: *u32, ck: *[32]u8, n: u32, skipped: *[..]Skip
 	return mk, true;
 }
 
-#scope_file
+#scope_module
 
 PQXDH_INFO ::"fastcord_PQXDH_X25519_SHA-256_ML-KEM-768";
 RK_INFO :: "fastcord_DoubleRatchet_RootKey";
+RK_INFO3 :: "fastcord_TripleRatchet_RootKey";
 MK_INFO :: "fastcord_DoubleRatchet_MessageKey";
 
 put :: (p: *Packet, b: []u8) {
@@ -1150,7 +1181,17 @@ pqxdh_kdf :: (dh1: [32]u8, dh2: [32]u8, dh3: [32]u8, ss: [32]u8, bind: [32]u8) -
 }
 
 // Double Ratchet section 5.2's recommended KDF_RK: HKDF with the root key as salt.
-kdf_rk :: (rk: [32]u8, dh: [32]u8) -> rk: [32]u8, ck: [32]u8 {
+kdf_rk :: (rk: [32]u8, dh: [32]u8, v3 := false) -> rk: [32]u8, ck: [32]u8 {
+	if v3 {
+		out: [64]u8;
+		ok := crypto.hkdf_sha512(rk, dh, xx RK_INFO3, out);
+		assert(ok);
+		new_rk, ck: [32]u8;
+		memcpy(new_rk.data, out.data, 32);
+		memcpy(ck.data, out.data + 32, 32);
+		crypto.zero(*out);
+		return new_rk, ck;
+	}
 	prk := crypto.hkdf_extract(rk, dh);
 	out: [64]u8;
 	crypto.hkdf_expand(prk, xx RK_INFO, out);
@@ -1163,7 +1204,17 @@ kdf_rk :: (rk: [32]u8, dh: [32]u8) -> rk: [32]u8, ck: [32]u8 {
 }
 
 // KDF_CK, section 5.2: HMAC with constant 0x02 for the next chain key and 0x01 for the message key.
-kdf_ck :: (ck: [32]u8) -> ck: [32]u8, mk: [32]u8 {
+kdf_ck :: (ck: [32]u8, v3 := false) -> ck: [32]u8, mk: [32]u8 {
+	if v3 {
+		next := hmac_sha512(ck, .[2]);
+		mk := hmac_sha512(ck, .[1]);
+		out_ck, out_mk: [32]u8;
+		memcpy(out_ck.data, next.data, 32);
+		memcpy(out_mk.data, mk.data, 32);
+		crypto.zero(*next);
+		crypto.zero(*mk);
+		return out_ck, out_mk;
+	}
 	return crypto.hmac_sha256(ck, .[2]), crypto.hmac_sha256(ck, .[1]);
 }
 
@@ -1252,13 +1303,13 @@ open_message :: (s: *Session, mk: [32]u8, m: []u8, pt: []u8) -> bool {
 }
 
 // SkipMessageKeys, section 3.5.
-skip_keys :: (r: *Ratchet, until: u32, skipped: *[..]Skipped) -> bool {
+skip_keys :: (r: *Ratchet, until: u32, skipped: *[..]Skipped, v3 := false) -> bool {
 	if !r.has_ckr return true;
 	if until < r.nr return true;
 	if until - r.nr > MAX_SKIP return false;
 	while r.nr < until {
 		mk: [32]u8;
-		r.ckr, mk = kdf_ck(r.ckr);
+		r.ckr, mk = kdf_ck(r.ckr, v3);
 		array_add(skipped, .{dh = r.dhr, n = r.nr, mk = mk});
 		r.nr += 1;
 	}
