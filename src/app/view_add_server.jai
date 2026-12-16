@@ -14,11 +14,15 @@ Add_Server_Step :: enum u8 {
 	Purpose;
 	Create;
 	Join;
+	Browse;
 }
 
 add_server_reset_for_test :: () {
 	ui.editor_set_text(*asv.name_ed, "");
 	ui.editor_set_text(*asv.invite_ed, "");
+	ui.editor_set_text(*asv.topic_ed, "");
+	free_rows(*asv.rows);
+	asv.searched = false;
 	set_err("");
 	asv.step = .Closed;
 	asv.creating = false;
@@ -100,6 +104,16 @@ add_server_frame :: () {
 		}
 		free_job(j);
 	}
+	bj := asv.browse;
+	if bj && atomic_load(*bj.state) == JOIN_DONE {
+		asv.browse = null;
+		free_rows(*asv.rows);
+		asv.rows = bj.rows;
+		asv.searched = true;
+		free(bj.topic); free(bj.host); free(bj.token); free(bj.sni);
+		array_free(bj.joined);
+		free(bj);
+	}
 	if asv.open_guild != 0 && app.client != null && dc.guild_get(store(), asv.open_guild) != null {
 		// the library opened it on GUILD_CREATE (route = the invite's channel); follow
 		// it, or select it here when we were a member already (no GUILD_CREATE)
@@ -154,7 +168,63 @@ asv: struct {
 	step_ms: s64; // when the current step was shown (nuo_transition seconds_on_from_step)
 	template: int; // into dc.GUILD_TEMPLATES
 	community: bool; // "For a club or community"
+	topic_ed: ui.Editor; // Browse: the topic to look up
+	browse: *Browse_Job; // a lookup in flight
+	rows: [..]Browse_Row; // its latest result
+	searched: bool; // rows are an answer, even if empty
 };
+
+// Public servers (Federation 7): a server we're in looks a topic up on the DHT and hands back signed listings, which
+// serve.browse_listings checks again. A row's strings are on the heap.
+Browse_Row :: struct {
+	name, about, invite, topics: string;
+	members: u32;
+	joined: bool; // We're in it already.
+}
+
+Browse_Job :: struct {
+	state: int; // atomic: JOIN_RUNNING or JOIN_DONE
+	topic, host, token, sni: string;
+	port: int;
+	pin: [32]u8;
+	joined: [..][32]u8;
+	rows: [..]Browse_Row;
+}
+
+free_rows :: (rows: *[..]Browse_Row) {
+	for rows.* { free(it.name); free(it.about); free(it.invite); free(it.topics); }
+	array_reset(rows);
+}
+
+// browse_start looks topic up through the first hosted server that is logged in. False when there is none.
+browse_start :: (topic: string) -> bool {
+	j := New(Browse_Job);
+	found := false;
+	for h: hosted if h.client && h.client.token && !found {
+		found = true;
+		j.host, j.port, j.pin = copy_string(h.inv.host), h.inv.port, h.pin;
+		j.sni = copy_string(ifx h.inv.has_root then keys.root_hex(h.inv.root) else h.inv.id_hex);
+		j.token = copy_string(h.client.token);
+	}
+	for hosted if it.inv.has_root array_add(*j.joined, it.inv.root);
+	if !found { free(j); return false; }
+	j.topic = copy_string(topic);
+	asv.browse = j;
+	dc.spawn(j, (j: *Browse_Job) {
+		for l: serve.browse_listings(j.host, j.port, j.pin, j.sni, j.token, j.topic, j.joined) {
+			topics: [..]u8;
+			topics.allocator = temp;
+			for t, i: l.info.tags { if i array_add(*topics, ..cast([]u8) ", "); array_add(*topics, ..cast([]u8) t); }
+			in := false;
+			for j.joined if memcmp(it.data, l.info.root.data, 32) == 0 in = true;
+			array_add(*j.rows, .{copy_string(l.info.name), copy_string(l.info.description), copy_string(l.info.invite), copy_string(cast(string) topics), l.info.members, in});
+		}
+		reset_temporary_storage();
+		atomic_swap(*j.state, JOIN_DONE);
+		platform.request_frame();
+	});
+	return true;
+}
 
 add_server_step :: (st: Add_Server_Step) {
 	c := ifx app.discord then app.discord else app.client; // the rail's + while a hosted server is open too
@@ -232,6 +302,8 @@ add_server_modal :: () {
 			step_create();
 		case .Join;
 			step_join();
+		case .Browse;
+			step_browse();
 		case .Closed;
 		}
 	}
@@ -291,6 +363,21 @@ step_choose :: () {
 			b.style.bg_hot = with_alpha(b.style.bg, 0.85);
 			b.style.text_color = T("--text-strong");
 			if ui.signal(b).clicked { add_server_step(.Join); }
+		}
+		spacer(.Y, 8);
+		br := row("br");
+		br.semantic_size = .[ui.pct(1), ui.px(38)];
+		{ ui.parent(br); defer ui.pop_parent();
+			b := ui.box(L("Browse Public Servers##browse"), .Clickable | .Draw_Background | .Draw_Text | .Hot_Animation);
+			b.semantic_size = .[ui.pct(1), ui.px(38)];
+			b.style.radius = all4(8);
+			b.style.font = F(.Medium);
+			b.style.font_size = 14;
+			b.style.text_align = .Center;
+			b.style.bg = T("--background-mod-strong");
+			b.style.bg_hot = with_alpha(b.style.bg, 0.85);
+			b.style.text_color = T("--text-strong");
+			if ui.signal(b).clicked { add_server_step(.Browse); }
 		}
 		inset_end(16, 16);
 	}
@@ -386,6 +473,66 @@ step_create :: () {
 			asv.creating = true;
 		}
 		spacer(.X, 16);
+	}
+}
+
+// Browse Public Servers: servers that chose to be listed, found by topic through a server you're in. What a server says of
+// itself is shown as text and nothing more; Join opens its invite like any other.
+step_browse :: () {
+	inset_begin(16, 0);
+	spacer(.Y, 24);
+	centered("title", L("Public Servers"), .Bold, 24, 30, T("--text-strong"));
+	spacer(.Y, 8);
+	centered("sub", L("Servers that listed themselves publicly, by topic. Each listing is signed by its server."), .Normal, 14, 18, T("--text-subtle"));
+	spacer(.Y, 16);
+	busy := asv.browse != null;
+	res := set_input("topic", *asv.topic_ed, L("A topic, like chess"), autofocus = true);
+	spacer(.Y, 8);
+	topic := trim(ui.editor_text(*asv.topic_ed));
+	if (set_button(ifx busy then L("Searching…##search") else L("Search##search"), .Primary, !busy && topic != "") || res == .Submit && !busy && topic != "") {
+		set_err("");
+		if !browse_start(topic) set_err(L("Join a fastcord server first: the search goes through it."));
+	}
+	if asv.error != "" {
+		spacer(.Y, 8);
+		set_para("berr", asv.error, .Medium, 12, 16, T("--text-feedback-critical"));
+	}
+	spacer(.Y, 12);
+	if asv.searched && !asv.rows.count && !busy label(L("No servers listed under that topic."), .Normal, 14, T("--text-subtle"), 18);
+	for r, i: asv.rows {
+		if i >= 6 break;
+		card := ui.box(tprint("card%", i), .Draw_Background | .Draw_Border);
+		card.semantic_size = .[ui.pct(1), ui.children()];
+		card.layout_axis = .Y;
+		card.style.radius = all4(8);
+		card.style.border = 1;
+		card.style.border_color = T("--border-subtle");
+		card.style.bg = T("--background-base-low");
+		{ ui.parent(card); defer ui.pop_parent();
+			inset_begin(12, 8);
+			head := row(tprint("head%", i));
+			head.semantic_size = .[ui.pct(1), ui.px(28)];
+			{ ui.parent(head); defer ui.pop_parent();
+				label(r.name, .Semibold, 16, T("--text-strong"), 20);
+				filler(.X);
+				if r.joined label(L("Joined"), .Medium, 12, T("--text-subtle"), 16);
+				else if r.invite != "" && set_button(tprint("%##join%", L("Join"), i), .Primary, true, 28) {
+					ok, why := hosted_join(r.invite);
+					if ok add_server_step(.Closed); else set_err(why);
+				}
+			}
+			if r.about != "" set_para(tprint("about%", i), r.about, .Normal, 14, 18, T("--text-default"));
+			label(tprint("%##topics%", tprint(L("% · %"), tprint(Lp("% member", "% members", r.members), r.members), r.topics), i), .Normal, 12, T("--text-subtle"), 16);
+			inset_end(12, 8);
+		}
+		spacer(.Y, 8);
+	}
+	inset_end(16, 0);
+	spacer(.Y, 16);
+	{ ui.parent(footer_begin()); defer ui.pop_parent();
+		spacer(.X, 16);
+		if set_button(L("Back##back"), .Link) { add_server_step(.Choose); }
+		filler(.X);
 	}
 }
 

@@ -13,6 +13,9 @@ Dht_Host :: struct {
 	thread: *Thread;
 	stop: bool; // Atomic.
 	seeds: string;
+	list_tags: []string; // The topics this server lists itself under (list_set), none when it isn't listed.
+	list_about: string;
+	next_list: s64;      // Unix seconds when the listing is announced again.
 }
 
 dht_tags_registered: bool; // The verifier table is the process's: tests start several servers.
@@ -29,6 +32,7 @@ start_dht :: (s: *Server, port: int, address: string, seeds: string) -> string {
 		dht_tags_registered = true;
 		keydir.register_tag();
 		names.register_tag();
+		listing.register_tags();
 	}
 	k, ok := keys.decode(meta_get(s, "dht_keys"));
 	if !ok {
@@ -114,6 +118,10 @@ dht_loop :: (s: *Server) {
 			dht.publish_record(h.node, *r);
 		} else host_log(s, "The DHT identity's log is too long to publish as one record.");
 		meta_put(s, "dht_peers", dht.export_state(h.node));
+		if h.list_tags.count && s.root && unix_ms() / 1000 >= h.next_list {
+			list_announce(s);
+			h.next_list = unix_ms() / 1000 + listing.REANNOUNCE_S;
+		}
 		for 1..DHT_REPUBLISH_S {
 			if atomic_load(*h.stop) return;
 			sleep_milliseconds(1000);
@@ -151,6 +159,7 @@ dht_route :: (c: *Conn, req: http.Request) -> bool {
 	}
 	defer atomic_add(*h.busy, cast(s64) -1);
 	if begins_with(req.path, NAMES_PATH) return names_route(c, req, user);
+	if begins_with(req.path, LISTING_PATH) return listing_route(c, req);
 	now := unix_ms();
 	if req.method == "PUT" {
 		bundle := body_base64(req, "bundle");

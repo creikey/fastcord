@@ -114,6 +114,8 @@ Options :: struct {
 	backups: string;      // -backups:<dir>: where the server keeps its rolling backups (host.jai)
 	dht: int;             // -dht:<udp port>: also run a DHT node (serve dht.jai); -dht-address:<ipv4> is where peers reach it
 	dht_address: string;
+	list: string;         // -list:<topics, comma separated>: list this server publicly on the DHT (needs -dht); -list-about:<a line> describes it
+	list_about: string;
 	dht_seed: string;     // -dht-seed:"<root hex> 0 <ip>:<port>": a peer to join through
 	proxy_protocol: bool; // -proxy-protocol: the server sits behind a proxy that sends PROXY protocol v2.
 	owner: string;        // -owner:<key>: the server's owner, by their key's root (serve set_owner_key)
@@ -183,6 +185,10 @@ parse_options :: () -> Options {
 			o.dht_address = v;
 		} else if flag("-dht-seed:") {
 			o.dht_seed = v;
+		} else if flag("-list:") {
+			o.list = v;
+		} else if flag("-list-about:") {
+			o.list_about = v;
 		} else if flag("-backups:") {
 			o.backups = v;
 		} else if flag("-owner:") {
@@ -264,6 +270,10 @@ main :: () {
 		if opt.dht {
 			why := serve.start_dht(s, opt.dht, ifx opt.dht_address then opt.dht_address else "127.0.0.1", opt.dht_seed);
 			if why fail("could not start the DHT: %", why);
+		}
+		if opt.list {
+			why := serve.list_set(s, opt.list, opt.list_about);
+			if why fail("could not list the server: %", why);
 		}
 		host, port := serve.invite_address(s);
 		mine := host != "localhost";
@@ -1186,6 +1196,13 @@ script_command :: (path: string, f: []string, t: *float64, depth := 0) {
 	case "serve_dht";
 		// serve_dht: the next serve_join also runs a DHT node (loopback, a random UDP port), so members can file and fetch key bundles.
 		script_dht = true;
+		return;
+	case "serve_list";
+		// serve_list <topics>: the serve_join server lists itself publicly under these topics and announces now (needs serve_root, serve_dht and serve_join).
+		if !script_server || !script_server.dht || f.count < 2 script_fail(path, "serve_list: needs serve_dht, serve_join and topics");
+		why := serve.list_set(script_server, f[1], "A server made for the tests.");
+		if why script_fail(path, tprint("serve_list: %", why));
+		if !serve.list_announce(script_server) script_fail(path, "serve_list: the listing couldn't be made");
 		return;
 	case "expect_pool";
 		// expect_pool: the serve_join server keeps single-use sets of ours (the app sent its pool with its bundle), within 120 s.

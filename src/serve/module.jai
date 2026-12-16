@@ -33,6 +33,7 @@ mls :: #import "voice_mls";
 #load "host.jai";
 #load "install.jai";
 #load "dht.jai";
+#load "listing.jai";
 #load "root.jai";
 #load "signed.jai";
 
@@ -1336,7 +1337,7 @@ conn_requests :: (c: *Conn, session: *tls.Session, plain: bool) {
 			if !chains_route(c, req) return;
 			continue;
 		}
-		if begins_with(req.path, KEYDIR_PATH) || begins_with(req.path, NAMES_PATH) {
+		if begins_with(req.path, KEYDIR_PATH) || begins_with(req.path, NAMES_PATH) || begins_with(req.path, LISTING_PATH) {
 			if !dht_route(c, req) return;
 			continue;
 		}

@@ -1,0 +1,20 @@
+# Public server listing (Federation 7): the server lists itself under a topic on its DHT node; a member of it searches the
+# topic in Add a Server > Browse Public Servers and sees the signed listing.
+wait 5
+suite2_move
+serve_root
+serve_dht
+serve_join
+settle 3
+serve_list chess
+click 36 205
+wait 20
+click_text "Browse Public Servers"
+wait 20
+expect_visible "Public Servers"
+type chess
+key enter
+settle 5
+shot build/ui-listing.png
+expect_visible "A server made for the tests."
+expect_served
