@@ -1132,19 +1132,37 @@ script_command :: (path: string, f: []string, t: *float64, depth := 0) {
 		if !ok script_fail(path, "serve_join: can't open %", file);
 		s.record_misses = true;
 		if !serve.listen(s, 0) script_fail(path, "serve_join: can't listen");
-		script_server = s;
 		if script_root { // Several seconds: two BLINCS keys.
 			why := serve.ensure_root(s, "127.0.0.1", s.listener.port);
 			if why script_fail(path, "serve_join: %", why);
 		}
 		hosted_join(serve.invite_url(s, "127.0.0.1", s.listener.port, serve.owner_invite(s)));
+		if script_dht {
+			why := serve.start_dht(s, 40000 + cast(int) (to_milliseconds(current_time_consensus()) % 20000), "127.0.0.1", "");
+			if why script_fail(path, "serve_join: %", why);
+		}
+		script_server = s;
 		return;
-	case "serve_member";
 	case "serve_root";
 		// serve_root: the next serve_join gives its server a root, so its invite is fc://<root>/<code>?hint= (run suite2_move first).
 		script_root = true;
 		return;
 		// serve_member <name> [bundle]: another member joins the serve_join server with a fresh key, on a
+	case "serve_dht";
+		// serve_dht: the next serve_join also runs a DHT node (loopback, a random UDP port), so members can file and fetch key bundles.
+		script_dht = true;
+		return;
+	case "expect_directory";
+		// expect_directory: the serve_join server's DHT node holds our bundle (the app filed it after login), within 120 s.
+		if !script_server || !script_server.dht || !idk.v2.count script_fail(path, "expect_directory: needs serve_dht, serve_join and suite2_move");
+		start := current_time_monotonic();
+		while !serve.dht_holds(script_server, idk.v2[0].keys.root, "kb1") && to_float64_seconds(current_time_monotonic() - start) < 120 {
+			script_frame(t);
+			sleep_milliseconds(16);
+		}
+		if !serve.dht_holds(script_server, idk.v2[0].keys.root, "kb1") script_fail(path, "expect_directory: no bundle was filed");
+		return;
+	case "serve_member";
 		// thread; with bundle, serve also keeps an E2E prekey bundle of theirs.
 		if !script_server || f.count < 2 script_fail(path, "serve_member: needs serve_join and a name");
 		Member :: struct { invite: string; name: string; bundle: bool; }
@@ -1484,9 +1502,10 @@ script_fail :: (path: string, what: string, args: ..Any) {
 }
 
 script_t: float64; // headless clock for scripts run outside run_script (the sweep)
-script_server: *serve.Server; // serve_join's
 script_root: bool; // serve_root's
 
+script_dht: bool; // serve_dht's
+script_server: *serve.Server; // serve_join's
 // Runs script lines, by default on the shared clock (the sweep replays per-screen setup this way).
 script_exec :: (lines: []string, path: string, t := *script_t) {
 	for line: lines {

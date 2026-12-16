@@ -79,6 +79,13 @@ start_dht :: (s: *Server, port: int, address: string, seeds: string) -> string {
 	return "";
 }
 
+// dht_holds: this server's DHT node itself stores a record for (root, tag). The app's script tests use it.
+dht_holds :: (s: *Server, root: [32]u8, tag: string) -> bool {
+	if !s.dht return false;
+	_, have := dht.local_record(s.dht.node, root, tag);
+	return have;
+}
+
 dht_stop :: (s: *Server) {
 	h := s.dht;
 	if !h return;

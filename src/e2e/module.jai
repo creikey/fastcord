@@ -210,7 +210,7 @@ Request :: struct {
 	lms_gift: bool; // Receive: the Sender_Key came as a Sender_Key_Lms (an LMS chain, content reads as Sender_Key); internal.
 	chain_request: bool; // Receive: a Chain_Request (content reads as Sender_Key, with no text): the sender wants a new chain from us.
 	time: s64; // Receive: when the carrier says the message was sent, in unix milliseconds (0: unknown). An LMS chain's expiry is checked against it.
-	quiet: bool; // Hello, Accept: a session only to give a Bottle's key, which leaves the conversation's encryption as it was. Receive: an Init answering such a Hello.
+	quiet: bool; // Hello, Accept: a session only to give a Bottle's key, which leaves the conversation's encryption as it was. Receive: an Init answering such a Hello (output), or set by the caller for an Init the carrier marked quiet (a bottle's key through a directory set).
 	waiting: bool; // Send of a Bottle_Key with no session: another key already waited there, so a session is already being made.
 
 	result: Result;
@@ -368,6 +368,13 @@ CREATE TABLE lms_chains(conversation BLOB NOT NULL, sender BLOB NOT NULL, id BLO
 	state INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(conversation, sender, id)) WITHOUT ROWID;
 CREATE TABLE lms_seen(conversation BLOB NOT NULL, sender BLOB NOT NULL, id BLOB NOT NULL, q INTEGER NOT NULL, hash BLOB NOT NULL,
 	PRIMARY KEY(conversation, sender, id, q)) WITHOUT ROWID;
+SQL,
+	// The trust store (src/trust): each server root fastcord trusts with the newest authority history held for it (and
+	// the one that conflicts, if it showed two), so a rollback is refused after a restart, and the root first seen for
+	// each member of a server. DM peers stay in peers.
+	#string SQL
+CREATE TABLE trust_roots(id BLOB PRIMARY KEY, kind INTEGER NOT NULL, root BLOB NOT NULL, how INTEGER NOT NULL, added INTEGER NOT NULL, label TEXT NOT NULL, history BLOB, other BLOB) WITHOUT ROWID;
+CREATE TABLE trust_authors(server BLOB NOT NULL, author TEXT NOT NULL, root BLOB NOT NULL, PRIMARY KEY(server, author)) WITHOUT ROWID;
 SQL,
 ];
 
@@ -863,7 +870,8 @@ receive_init_v2 :: (d: *Db, r: *Request, conv: []u8, from: []u8, hash: [32]u8) {
 	found := sqlite.bind_all(st, cast([]u8) i.hello_id, conv, key(r.conv.carrier, ""), key("", "")) && sqlite.step(st) == .Row
 		&& unseal(d, ad("prekeys", i.hello_id), sqlite.col_blob(st, 0), *pre);
 	if found {
-		r.quiet, reusable = sqlite.col_int(st, 1) != 0, sqlite.col_int(st, 2) != 0;
+		// The caller may set quiet on a Receive whose carrier marked the Init quiet: a directory set's row can't say it.
+		r.quiet, reusable = r.quiet || sqlite.col_int(st, 1) != 0, sqlite.col_int(st, 2) != 0;
 		stored = copy_string(xx sqlite.col_blob(st, 3),, temp);
 	}
 	sqlite.finalize(st);

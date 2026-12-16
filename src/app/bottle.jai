@@ -198,7 +198,13 @@ bottle_no_session :: (r: *e2e.Request) {
 	if !found array_add(*bottles.watch, .{dm = dm});
 	c := carrier_client(r.conv.carrier);
 	if r.waiting || !c || c != app.client return;
-	if !begins_with(r.conv.carrier, HOSTED) { send_hello(dm, quiet = true); return; }
+	if !begins_with(r.conv.carrier, HOSTED) {
+		// A reader whose root is in their About Me gets the key at once, through the bundle they filed on the DHT.
+		root, known := directory_root_of(dc.parse_snowflake(r.conv.peer));
+		if known && directory_start(dm, dc.parse_snowflake(r.conv.peer), root, quiet = true) return;
+		send_hello(dm, quiet = true);
+		return;
+	}
 	// A hosted DM is always encrypted: the reader's bundle, else a Hello they answer by themselves.
 	peer := dc.parse_snowflake(r.conv.peer);
 	find_or_add(*ee.channels, dm).hello_asked = true;

@@ -1,0 +1,12 @@
+# The key directory (Federation 8): a server with a root and a DHT node, joined with a suite 2 key (written under
+# build/suite2_ui_data, never the real keys). Once logged in the app makes its signed prekey bundle on the e2e thread and
+# files it through the server, so the server's DHT node holds it.
+wait 5
+suite2_move
+serve_root
+serve_dht
+serve_join
+settle 3
+expect_directory
+shot build/ui-directory.png
+expect_served

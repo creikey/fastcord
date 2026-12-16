@@ -101,6 +101,7 @@ encrypted_frame :: () {
 	if !e2e_db return;
 	encrypted_files_frame();
 	bottle_frame();
+	directory_frame();
 	for g: ee.gifs {
 		b := table_find_pointer(*blobs, g.url);
 		if b && b.state == .Loading continue;
@@ -164,6 +165,7 @@ encrypted_frame :: () {
 					stickers = stickers_of(r.stickers), kind = ifx r.packet.count > 1 then r.packet[1], forward_author = dc.parse_snowflake(r.forward_author), forward_at = copy_string(r.forward_at)};
 				if r.result == .Ok && r.content == .Sender_Key && r.from != r.conv.me ee.generation += 1; // a group's messages waiting for this chain retry
 				if r.result == .Ok && r.content == .Bottle_Key && r.from != r.conv.me bottle_key_came();
+				if r.result == .Ok && r.from != r.conv.me directory_heard(dc.parse_snowflake(r.conv.id));
 				if r.result == .Ok && r.content == .Edit && r.target != r.delivery {
 					// Detached: hidden, and its message, already open, opens again with the latest edit. One still
 					// opening was asked after this one, so it gets it.
@@ -234,6 +236,8 @@ encrypted_frame :: () {
 				bottle_gifts(r);
 			case .Search;
 				search_add_decrypted(r); // view_search.jai
+			case .Directory;
+				directory_made(r);
 			case .Bundle;
 				c := carrier_client(r.conv.carrier);
 				if c && r.result == .Ok dc.e2e_bundle_call(c, "PUT", "/users/@me/e2e-bundle", tprint("{\"bundle\": \"%\"}", fc_text.encode(xx r.packet,, temp)));
@@ -368,6 +372,7 @@ encrypted_open :: (id: dc.Snowflake, channel_id: dc.Snowflake, packet: string, a
 		sh.pending = true;
 		r := e2e.request(.Receive, conversation(channel_id), packet = xx bytes);
 		r.me, r.from, r.delivery, r.order, r.time = my_identity(), sprint("%", author), sprint("%", id), xx id, dc.snowflake_time_ms(id);
+		r.quiet = begins_with(packet, BOTTLE_HELLO_NOTE);
 		e2e_submit(r);
 	}
 	return sh;
@@ -596,6 +601,11 @@ encrypted_toggle :: (dm: *dc.Channel) {
 		find_or_add(*ee.channels, dm.id).encrypted = r.encrypted;
 		e2e_submit(r);
 		return;
+	}
+	// Their root is in their About Me: the bundle they filed on the DHT starts the session while they're away.
+	if dm.kind == .DM && dm.recipient_ids.count == 1 {
+		root, known := directory_root_of(dm.recipient_ids[0]);
+		if known && directory_start(dm.id, dm.recipient_ids[0], root) return;
 	}
 	send_hello(dm.id);
 }
@@ -958,7 +968,8 @@ carrier_name :: (c: *dc.Client) -> string { return ifx c && c.cfg.hosted.host th
 // the note before a Hello on Discord.
 carrier_text :: (carrier: string, packet: string, quiet := false) -> string {
 	text := ifx packet.count > fc_text.MAX_PACKET then fc_text.attached(crypto.blake3(xx packet),, temp) else fc_text.encode(xx packet,, temp);
-	hello := packet.count >= 2 && packet[1] == xx e2e.Kind.Hello;
+	// A quiet Init carries the note too, so its receiver also leaves encryption as it was (the Init of a directory set can't say it).
+	hello := packet.count >= 2 && (packet[1] == xx e2e.Kind.Hello || (quiet && packet[1] == xx e2e.Kind.Init));
 	return ifx hello && carrier == DISCORD then tprint("%1%2", ifx quiet then BOTTLE_HELLO_NOTE else HELLO_NOTE, text) else text;
 }
 
