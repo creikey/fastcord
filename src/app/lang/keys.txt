@@ -1,3 +1,4 @@
+ (default)
  for now.
  · required
 % (requested to speak)
@@ -25,6 +26,7 @@
 % day|% days
 % disabled security actions.
 % enabled security actions.
+% has two histories and stays blocked until its owner's recovery key signs a continuation.
 % hasn't accepted encryption yet.
 % hopped into the server.
 % hour ago|% hours ago
@@ -46,6 +48,7 @@
 % of %
 % reader|% readers
 % removed the custom group name.
+% rotated their keys and wants to encrypt this DM.
 % s behind
 % s of speech not transcribed: this computer fell behind.
 % started a call.
@@ -60,6 +63,9 @@
 % · End-to-end encrypted
 %'s Group
 %'s encryption key changed. Compare safety numbers before trusting new messages.##text
+%'s fastcord is too old for the new encryption. Ask them to update; nothing can be sent here until then.##text
+%'s group key was used twice, so it was dropped and a new one was asked for. Its messages don't open.
+%'s keys rotated. Their safety number is the same, so a verified chat stays verified.##text
 %'s server
 %1 (%2 more)
 %1 FPS##f%2
@@ -191,9 +197,14 @@
 @MENTIONS
 @everyone · applies to all server members
 A DNS name or IP address, without a port. Empty: invites carry the address the inviting member reached the server at.
+A change applies the next time fastcord logs in to that server.
 A key with Ctrl, Alt, Shift or Cmd, a modifier alone, or a middle or side mouse button.
 A key with Ctrl, Alt, Shift or Cmd, a modifier alone, or a middle or side mouse button. Works in every app.
+A keypair is your account on self-hosted servers. Keep a passphrase-protected export somewhere safe: it is the only backup that survives losing this computer.
+A name only you see
+A name, such as my-server
 A new channel will be created with the same permissions, user limit and bitrate as 
+A new file's path, or an export to import
 A new version of fastcord is out. Click the pill to open the download page; fastcord never updates itself.
 A role needs a name.
 A webhook needs a name.
@@ -350,6 +361,7 @@ Appends (╯°□°)╯︵ ┻━┻ to your message.
 Appends ¯\\_(ツ)_/¯ to your message.
 Appends ┬─┬ノ( º _ ºノ) to your message.
 Applications
+Apply These Changes##trustapply
 Apply to Join
 Approve##ok
 Apps
@@ -451,14 +463,19 @@ CONFIRM NEW PASSWORD
 CONNECTED FOR
 CURRENT PASSWORD
 Call
+Called %1 by %2
+Can't check the name yet: no server you are in has it.
+Can't use this device's group key folder, so group messages are signed with the older, weaker key until it can be created again.##text
 Cancel
 Cancel Event
 Cancel Friend Request
+Cancel##aliascancel
 Cancel##c
 Cancel##cancel
 Cancel##modcancel
 Cancel##sbcancel
 Cancel##sbmcancel
+Cancel##trustcancel
 Careful — you have unsaved changes!
 Category Name
 Category deleted
@@ -483,10 +500,12 @@ Channels Followed (%)
 Channels matching #%
 Chat
 Chat Font Scaling
+Check what would change, then apply it.
 Check your email for a login link
 Check your phone!
 Checking the file…
 Checking the model…
+Checking the name…
 Chinese, China
 Chinese, Taiwan
 Choose Image##ricon
@@ -553,6 +572,7 @@ Copy User ID
 Copy Username
 Copy Webhook URL##copy
 Copy curl Command##copycurl
+Copy the About Me Line##keyabout
 Copy the event link below to invite people to your event. This also acts as a server invite link.
 Copy your account's token once from Discord in a web browser.
 Copy##%
@@ -596,12 +616,17 @@ Couldn't reach Discord. Try again.
 Couldn't reach the server's host pages.
 Couldn't reach the server.
 Couldn't reach the server. Check your connection and try again.
+Couldn't read %.
 Couldn't save the file.
 Couldn't save the image.
 Couldn't save the token.
+Couldn't save the trust store.
 Couldn't seal the bottle.
+Couldn't sign the export.
+Couldn't sign the name.
 Couldn't turn on encryption.
 Couldn't upload emoji
+Couldn't write %.
 Cover Image
 Cozy
 Create
@@ -625,6 +650,7 @@ Create Rule##kw
 Create Thread
 Create Webhook
 Create Your Server
+Create a New Keypair##keycreate
 Create a poll
 Create a space for organized discussions
 Create one for me
@@ -666,6 +692,7 @@ Default Permissions
 Default Sort Order
 Default Themes
 Default notifications become Only @mentions.
+Delegated: a name from an identity you trust led to it.
 Delete
 Delete % File##fdel|Delete % Files##fdel
 Delete %? It stops for everyone, and its file goes to a trash folder on the machine that runs it, kept for 30 days.
@@ -758,9 +785,11 @@ Dutch
 EDIT ROLE — %
 EMAIL OR PHONE NUMBER
 EMOJI MATCHING
+ENCRYPTED MESSAGES WHILE YOU'RE AWAY
 ENTER THE 6-DIGIT CODE
 EXPIRE AFTER
 EXPIRES
+EXPORT OR IMPORT: FILE PATH
 Ease the chat and lists toward where you scroll. Off, they jump there at once (always, when your device asks for reduced motion).
 Echo Cancellation
 Edit Category
@@ -827,6 +856,7 @@ Every answer needs a title.
 Every file members have posted. Deleting one removes it from its message; a message left with nothing goes too. The rules that delete files on their own are in Limits.
 Every invite carries it, and members' apps check it on each connection.
 Every question needs a title and at least one answer.
+Every root fastcord trusts: servers you joined by invite and people whose keys it holds. There is no certificate store and nothing is trusted by default. Removing a root drops what fastcord remembers of it.
 Everyone
 Everyone in this channel connects to the selected region. Automatic picks the best one for whoever starts the call.
 Everyone welcome %!
@@ -840,8 +870,13 @@ Expand (% lines)
 Expand (% of % lines)
 Expired
 Explicit image filter
+Export the Recovery Key and Remove It From This Computer##keyrecovery
+Export the Selected Keypair##keyexport
+Export, Signed by Your Identity##trustexport
+Exported % entries, signed by your identity.
 Expression
 FILE
+FILE, AND PASSPHRASE
 FRAME RATE
 Failed to follow the channel, please try again.
 Fastcord couldn't be installed.
@@ -988,7 +1023,11 @@ Ignore Friend Request
 Ignored Users
 Ignored message
 Image saved.
+Import a Keypair##keyimport
+Import: Show What Would Change##trustimport
 Important updates for people in and out of the server
+Imported from your trust export.
+Imported: % trust entries changed.
 In Channel
 In order to help you with your setup, is your new server for just a few friends or a larger community?
 Inactive Channel
@@ -1024,6 +1063,11 @@ Invites carry the address members connect to. Behind a home router, forward the 
 It isn't for you, or its key hasn't reached you yet.
 It's quiet for now...##t
 Italian
+Its name isn't plain ASCII but looks like it. Check that it is the name you meant.
+Its name looks like plain ASCII but isn't.
+Its name looks like “%”, the name of another identity you trust.
+Its name mixes letters of different alphabets, a common way to fake a name.
+Its name mixes letters of different alphabets.
 JOINED DISCORD
 JSON API
 January|February|March|April|May|June|July|August|September|October|November|December
@@ -1048,14 +1092,18 @@ Jump To Present
 Jump to oldest unread message
 KEYBIND
 Keep Current Permissions
+Keep Other Accounts Connected
 Keep these somewhere safe. Each code signs you in once if you lose your authenticator app; they are shown only now.
 Keep your server private, or open it up for more people to join.
+Key taken when the conversation began; safety numbers not compared.
 Keybinds
 Keybinds only work while fastcord is focused. To use them in other apps, allow fastcord under Input Monitoring in System Settings, then restart fastcord.
 Keybinds only work while fastcord is focused: this desktop doesn't let apps see keys pressed in other windows.
 Keybinds work in every app, also while fastcord is in the background.
 Keyboard Shortcuts
 Keyboard shortcuts
+Keypair for Each Server
+Keys
 Keyword: %
 Kick %
 Kick '%' from Server
@@ -1086,6 +1134,7 @@ Live Now
 Loading full size
 Loading model…
 Loading sounds…
+Loading your keys…
 Loading...
 Loading…
 Location
@@ -1095,6 +1144,7 @@ Log Out
 Log Out All Known Devices##all
 Log Out##confirm
 Log Out##out%
+Log in again
 Log in to Discord in your web browser.
 Log in with QR Code
 Log in with a token
@@ -1108,6 +1158,7 @@ Looking for screens…
 Lotus Mode
 Low
 Lower Hand
+Lowered-security v1 server: ask its owner to update.##lowered
 MADE
 MAX NUMBER OF USES
 MEMBER
@@ -1116,6 +1167,7 @@ MEMBERS
 MUTE
 Main Profile
 Make a selection
+Make the Selected Keypair the Default##keydefault
 Manage Accounts
 Manage Channel
 Manage Channels
@@ -1133,6 +1185,7 @@ Manage settings that help keep your server active.
 Mark All as Read
 Mark As Read
 Mark Folder As Read
+Mark Not Verified##trustremove
 Mark Unread
 Mark a message unread
 Mark as Verified
@@ -1234,8 +1287,10 @@ NEW PASSWORD
 NO ACTIVE INVITE LINKS
 NOTHING
 Name
+Name for a new keypair, or the new name
 Name your sound
 Name your sticker
+Named %1 by %2.
 Nature
 Navigate Back
 Navigate Forward
@@ -1251,6 +1306,9 @@ New Post
 New Thread
 New Unreads
 New Webhook##new
+New keys (suite 2) couldn't be made: %
+New keys (suite 2): in use. Older messages stay readable.
+New keys (suite 2): making them, about half a minute. Nothing is lost; messages you could read stay readable.
 New members must read and agree to these before they can talk.
 New members pick channels and roles from your questions when they join.
 New tag
@@ -1319,6 +1377,8 @@ Note
 Note (only visible to you)
 Note: Members with the "Mention @everyone, @here, and All Roles" permission will always be able to ping this role.
 Nothing
+Nothing in that file would change anything.
+Nothing is trusted yet. Joining a server by invite, or verifying a person's safety number, adds it here.
 Notification Settings
 Notification settings changed
 Notifications
@@ -1385,6 +1445,7 @@ Packet loss
 Packets received
 Packets sent
 Page %
+Passphrase (used as typed)
 Password
 Password and Authentication
 Passwords do not match!
@@ -1405,6 +1466,7 @@ Permissions
 Permissions not synced with category: 
 Permissions synced with category: 
 Permissions: %
+Person
 Phone Number
 Pick a channel
 Pick a channel for the alerts.
@@ -1419,6 +1481,7 @@ Ping
 Ping: % ms
 Ping: measuring…
 Pinned Messages
+Pinned from an invite.
 Play
 Play Here##ytyes
 Play Soundboard Through My Mic
@@ -1467,6 +1530,10 @@ Protect your Discord account with an extra layer of security. Once configured, y
 Protip:
 Public address
 Publish
+Publish Name##namepublish
+Publish a name for this server under your identity. People who trust your identity can then find the server by it, and invites you copy carry it.
+Published as %.
+Published. Invites you make for this server now carry the name %.
 Push to Mute
 Push to Talk
 Push to Talk (Normal)
@@ -1531,7 +1598,12 @@ Remove##coverx
 Remove##hrm
 Remove##rm
 Remove##rmow
+Remove##trustremove
+Removed.
+Removed. You are still in that server, and its invite pins it again the next time it connects.
+Removed: that person is no longer marked verified. The conversation keeps working.
 Removing…##rmtotp
+Rename the Selected Keypair##keyrename
 Repeated encrypted message
 Reply
 Replying to
@@ -1556,6 +1628,8 @@ Restore
 Restore Backup
 Retry
 Retry Now
+Retry saving##keysave
+Retry##keyretry
 Retry##retry
 Return to call
 Return to the connected call
@@ -1573,6 +1647,11 @@ Role Icon
 Role name
 Roles
 Romanian, Romania
+Rotate
+Rotate replaces one key, signed by the recovery key. Everyday keys can't rotate themselves.
+Rotate the Exchange Key##rotexch
+Rotate the Recovery Key##rotrec
+Rotate the Signing Key##rotsign
 Rule: %
 Rules or Guidelines Channel
 Running for
@@ -1597,6 +1676,7 @@ Save Changes##save
 Save Changes##sbsubmit
 Save Event##next
 Save Image
+Save Name##aliassave
 Save##modsave
 Save##save
 Save##vsave
@@ -1631,6 +1711,7 @@ Select one answer
 Select one or more answers
 Select where you want these updates to go. You can remove this at any time in Server Settings > Integrations > Channels Followed.
 Select where you want to share this message.
+Selected: %
 Send
 Send Friend Request##send
 Send Messages and Create Posts
@@ -1671,11 +1752,13 @@ Server Widget
 Server file
 Server members
 Server members can only send you friend requests from servers where you also allow Direct Messages.
+Server name
 Server name must be between 2 and 100 characters.
 Server unmuted
 Serving on
 Sessions
 Set Custom Status
+Set Name##aliasset
 Set Voice Channel Status
 Set a custom status
 Set by whoever starts the server: -backups:<folder> on its command line, ideally another disk.
@@ -1708,6 +1791,8 @@ Show spoiler content
 Show the game or app you're using on your profile and in member lists.
 Shows a red badge on the app icon when you have unread mentions.
 Sign % out on every device? Their key signs them back in.
+Signature doesn't match: the host may have changed this message.
+Signing and publishing…
 Silence every sound and notification and hide all badges and unread marks, so fastcord never asks for your attention.
 Skip
 Slow down! Are you sure?
@@ -1820,11 +1905,14 @@ That file couldn't be read. Images must be PNG, JPEG, GIF or WEBP files.
 That file couldn't be read. Server icons must be PNG, JPEG, GIF or WEBP images.
 That file is too large. Emoji must be under 256 KB.
 That file is too large. Stickers must be under 512 KB.
+That file was signed by an identity that isn't yours, so it is refused.
 That image is too large.
 That image is too large. Avatars must be under %.
 That image is too large. Banners must be under 10 MB.
 That image is too large. Server icons must be under 512 KB.
+That isn't a name fastcord can keep: use letters, digits and dashes, up to 63 bytes.
 That isn't a valid fastcord invite.
+That name leads to a different server. Don't join.
 That picture can't be opened.
 That's too long for a bottle.
 That's too long to send encrypted.
@@ -1833,15 +1921,20 @@ The Update pill comes back after that.
 The badge chosen in the official client stays as it is.
 The download failed.
 The invite is invalid or has expired.
+The keys folder
 The mention limit is between 1 and 50.
 The model didn't load.
 The most important updates from this channel will now show up directly in your server. Enjoy!
+The name checks out: it leads to this server.
+The name doesn't check out (%). Don't join.
 The owner
+The recovery key signs key rotations. It sits beside your signing key now, where a thief would take both. Export it, then it is removed from this computer.
 The related emoji must be one emoji.
 The results were tied
 The selected channel has too many webhooks. Please remove a webhook or select another channel.
 The server
 The server copies its file to a backup folder, checks each copy, and keeps the newest. Restoring puts a backup in place of everything since; the state it replaces is backed up first, and members stay signed in.
+The server didn't take the name. It needs a DHT node, and room for your identity's history.
 The start time must be in the future.
 The thread stops showing in the channel list after being inactive for this long.
 Theme
@@ -1863,6 +1956,7 @@ This device doesn't have its key.
 This device's encryption keys couldn't be unlocked, so earlier encrypted DMs can't be opened here.
 This event will auto start when it's time.
 This extra step shows it's really you.
+This identity's authority log can't be read. See Settings > Keys.
 This interaction failed
 This invite may be expired, or you might not have permission to join.
 This is the beginning of your direct message history with %.
@@ -1871,6 +1965,7 @@ This is the start of the #% channel.
 This is the start of the % channel.
 This is where Discord sends updates for moderators and admins of Community servers.
 This is where you'll show members your server rules or guidelines.
+This keypair has new keys (suite 2). Rotating the old ones is over; new messages use the new keys, and what you have is kept.
 This link is taking you to the following website
 This message is end-to-end encrypted. Forwarding it here sends it unencrypted, so Discord can read it.
 This message is end-to-end encrypted. Forwarding it here sends it unencrypted, so the server's host can read it.
@@ -1881,11 +1976,14 @@ This server has been removed from Server Discovery because it no longer passes a
 This server has failed Discovery activity requirements for 1 week. If this server fails for 4 weeks in a row, it will be automatically removed from Discovery.
 This server has failed Discovery activity requirements for 3 weeks in a row. If this server fails for 1 more week, it will be removed from Discovery.
 This server has no questions.
+This server has no root yet, or isn't connected.
 This server has no voice channels.
+This server has two histories. Don't trust it until its owner fixes it.##forked
 This server is currently full.
 This server is currently full. Please try again later.
 This server is eligible for Server Discovery again and has been automatically relisted!
 This server is not available in your location.
+This server showed two histories. It stays blocked until its owner's recovery key signs a continuation.
 This server's features are limited
 This setting is applied when you join a new server. It does not apply retroactively to your existing servers.
 This template has unsynced changes.
@@ -1932,14 +2030,18 @@ Travel & Places
 Treat the token like a password: anyone who has it controls your account. fastcord keeps it only on this computer.
 Trending GIFs
 Trust % links from now on
+Trusted Identities
+Trusted since %.
 Try Again
 Try searching for something else
 Try searching for...
 Try sending a new invite
+Try the New Keys Again##keysuite2
 Turkish
 Turn off encryption
 Turns this back into a regular server. Community-only features stop working.
 Two-factor authentication is enabled on this account.
+Type the file's path first.
 Type the name of a member
 Type the username of a friend
 Type your answer
@@ -2034,6 +2136,7 @@ VIDEO QUALITY
 VOICE PROCESSING
 Verification Level
 Verified
+Verified: you compared safety numbers.
 Verify with something else
 Verify with something else##else
 Video
@@ -2102,6 +2205,8 @@ Winning answer · %1%2
 Words that are never blocked, separated by commas
 Words to block, separated by commas
 Words to block, separated by commas (* matches anything)
+Working…
+Working… this takes a few seconds.
 Would you like to sync %1 permissions with %2?
 Yay you made it, %!
 Yesterday at %
@@ -2109,6 +2214,7 @@ You
 You accepted %'s friend request.
 You are at the % server limit.
 You are banned from this server.
+You are in this server.
 You aren't in that server. Ask a member for an invite.
 You can add % more friend.|You can add % more friends.
 You can add % more member.|You can add % more members.
@@ -2126,6 +2232,7 @@ You can’t react and super react with the same emoji. There’s a lot of emoji 
 You do not have permission to send messages in this channel.
 You don't have any friends to add!
 You don't have permission to do that.
+You don't trust that identity yet, so the name is only a claim.
 You haven't added a display name yet.
 You haven't added a phone number yet.
 You haven't added an email yet.
@@ -2162,18 +2269,26 @@ Your full profile is visible to friends and any server you join with 200 or fewe
 Your full profile is visible to friends and any server you join.
 Your full profile is visible to friends. Everyone else sees a limited version.
 Your graphics card can't run background effects.
+Your identity's history can't be read.
 Your invite link expires after %.
 Your invite link expires in %.
 Your invite link expires in %1, or after %2.
 Your invite link expires in 7 days.
 Your invite link will never expire.
+Your keys aren't ready: signing a name needs the new keys (Settings > Keys).
+Your keys aren't ready: signing needs the new keys (Settings > Keys).
+Your keys can't be opened
+Your keys can't be opened. See Settings > Keys.
+Your keys moved to the new encryption. Waiting for % to answer a new handshake; what you could read before stays readable.##text
 Your last request was on %.
 Your message could not be delivered because you don't share a server with the recipient. Add them as a friend, or join a server you're both in, to message them.
 Your message could not be delivered. This is usually because you don't share a server with the recipient or the recipient is only accepting direct messages from friends.
 Your message is too long (% / %).
+Your other saved accounts stay online beside the active one, with their servers on the rail. Off, only the active account connects, as in the official client.
 Your reaction was not added because there are too many reactions on this message.
 Your request from % is being prepared.
 Your server is where you and your friends hang out. Make yours and start talking.
+Your signed key bundle is filed on the self-hosted servers you're in, so others can start an encrypted chat with you while you're offline. On Discord they find you by a line in your About Me. Adding it shows everyone that this account uses fastcord.
 Your sounds go out with your voice, mixed into your microphone, instead of as soundboard sounds.
 Zoom level
 a channel
@@ -2199,6 +2314,7 @@ en-US
 es-ES
 escape to %1 • enter to %2
 fastcord %
+fastcord leaves the files alone and makes no new identity while they exist. Fix the cause, or move them away yourself, then try again.
 fastcord quit unexpectedly last time. The report is in the logs folder (Settings, under Log Out).
 fastcord starts in the background and stays out of your way.
 fastcord version
@@ -2218,10 +2334,15 @@ in an hour
 just now
 less than an hour ago
 link, embed or file
+log at checkpoint %
+never rotated
 on %
 pinned messages
 pt-BR
+recovery key not on this computer
+recovery key on this computer
 remove embeds
+rotated
 save
 skip this question
 someone
@@ -2235,10 +2356,12 @@ unknown channel
 unknown-user
 used
 user
+your identity
 zh-CN
 zh-TW
 • Media from all members is scanned by the explicit image filter.
 • Members must have a verified email on their Discord account.
+…and % more.
 ← Back to %##back
 ← Back to login##back
 ┬─┬ノ( º _ ºノ)
