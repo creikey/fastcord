@@ -107,6 +107,13 @@ main :: () {
 	status, body = rest("PUT", serve.CHAINS_PATH, "{\"record\": \"AAAA\"}", a_token);
 	check(status == 400, "a junk record is refused");
 
+	// A fresh chain isn't due for renewal; one within 4 hours of its expiry, or with no chain at all, is.
+	check(!serve.signer_renew_due(sg), "a fresh chain isn't due for renewal");
+	sg.chain.expiry = serve.unix_ms() / 1000 + 3 * 60 * 60;
+	check(serve.signer_renew_due(sg) && serve.signer_usable(sg), "a chain 3 hours from expiry is due but still signs");
+	sg.chain.expiry = serve.unix_ms() / 1000 + 24 * 60 * 60;
+	check(serve.signer_renew_due(null), "no chain is due");
+
 	// Alice posts signed; the host stores and returns the signature.
 	messages := tprint("/api/v9/channels/%/messages", channel);
 	nonce: u64 = 4242;

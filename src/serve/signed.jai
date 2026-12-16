@@ -23,6 +23,7 @@ EDIT_CONTEXT :: "fastcord 2026-12-16 hosted edit v1";
 CHAINS_PATH :: "/api/v9/fc/chains";
 CHAIN_SECONDS :: 24 * 60 * 60;
 CHAIN_ROTATE_MARGIN :: 5 * 60;
+CHAIN_RENEW_LEAD :: 4 * 60 * 60;
 CHAIN_SLACK :: 60 * 60; // A receiver takes a message stamped this long after the chain's expiry.
 CHAIN_HEAD :: 1 + 16 + crypto.LMS_PUBLIC_BYTES + 8 + 32 + 32;
 MAX_CHAIN_RECORD :: 64 * 1024;
@@ -108,6 +109,12 @@ free_signer :: (sg: *Msg_Signer) {
 // signer_usable says the chain still has leaves and isn't about to expire; false means make a new one.
 signer_usable :: (sg: *Msg_Signer) -> bool {
 	return sg && crypto.lms_next(sg.l) < crypto.LMS_LEAVES && sg.chain.expiry > unix_ms() / 1000 + CHAIN_ROTATE_MARGIN;
+}
+
+// signer_renew_due says to build the next chain now (FEDERATED.md 16.5): a tree takes seconds, so it starts at 75% of the
+// leaves or 4 hours before the expiry, before sign_json starts refusing.
+signer_renew_due :: (sg: *Msg_Signer) -> bool {
+	return !sg || crypto.lms_next(sg.l) >= crypto.LMS_LEAVES / 4 * 3 || sg.chain.expiry < unix_ms() / 1000 + CHAIN_RENEW_LEAD;
 }
 
 put_u64 :: (b: *[..]u8, v: u64) { for 0..7 array_add(b, xx ((v >> (8 * it)) & 0xFF)); }

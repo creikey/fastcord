@@ -18,6 +18,9 @@ Hosted_Server :: struct {
 	forget: bool;      // Remove Server: dropped, without contacting it, once a login in flight ends.
 	moved_seen: bool;  // This server has seen our suite 2 log: it is never sent a v1 login again (FEDERATED.md 16.9). Kept in settings.json.
 	pin: [32]u8;       // The certificate hash to connect under: the invite's, or the one the server's record names (set by the login thread).
+	signer_next: *serve.Msg_Signer; // The renewed chain, made by a thread and swapped in by hosted_sign.
+	renew: *Thread;    // The chain renewal running, if any.
+	renew_after: float64;
 	signer: *serve.Msg_Signer; // Signs what we post here (FEDERATED.md 16.10); null for a v1 key or an invite without a root.
 	forked: bool;      // The server's record shows two histories: it stays blocked until its recovery key continues them (FEDERATED.md 7).
 	lowered: bool;     // The server doesn't take suite 2 logins, so we log in with the old keys and warn (set by the login thread).
@@ -87,7 +90,22 @@ hosted_of :: (c: *dc.Client) -> *Hosted_Server {
 // hosted_sign is dc.hosted_signer: the "fc_sig" for a message or an edit we send to a server with a root, or "".
 hosted_sign :: (c: *dc.Client, channel: dc.Snowflake, message: dc.Snowflake, nonce: dc.Snowflake, reply_to: dc.Snowflake, content: string) -> string {
 	h := hosted_of(c);
-	if !h || !h.signer return "";
+	if !h || !h.inv.has_root return "";
+	next :=atomic_swap(*h.signer_next, null);
+	if next {
+		serve.free_signer(h.signer);
+		h.signer = next;
+	}
+	if h.renew && thread_is_done(h.renew) {
+		thread_deinit(h.renew);
+		free(h.renew);
+		h.renew = null;
+	}
+	if !h.renew && !h.thread && h.client && platform.time_now() >= h.renew_after && serve.signer_renew_due(h.signer) {
+		h.renew_after = platform.time_now() + 60; // A failed renewal is tried again in a minute, not on every send.
+		h.renew = dc.spawn(h, hosted_renew);
+	}
+	if !h.signer return "";
 	if message return serve.sign_edit(h.signer, message, content);
 	return serve.sign_message(h.signer, channel, reply_to, nonce, content);
 }
@@ -532,7 +550,13 @@ hosted_free :: (h: *Hosted_Server) {
 	serve.free_signer(h.signer);
 	free(h.invite);
 	free(h.name);
+	if h.renew {
+		while !thread_is_done(h.renew) sleep_milliseconds(20);
+		thread_deinit(h.renew);
+		free(h.renew);
+	}
 	free(h.title);
+	serve.free_signer(h.signer_next);
 	free(h.error);
 	free(h.custom_sent);
 	free(h);
@@ -541,6 +565,33 @@ hosted_free :: (h: *Hosted_Server) {
 hosted_start :: (h: *Hosted_Server) {
 	free(h.error);
 	h.error, h.status = "", 0;
+// hosted_new_chain makes a chain for h's server and files it there; null when it can't (seconds: off the UI thread).
+hosted_new_chain :: (h: *Hosted_Server, k2: *suite2.Keys2, update: []u8, token: string) -> *serve.Msg_Signer {
+	sg := serve.make_chain(lms_home(), k2, update, h.inv.root);
+	if sg && serve.publish_chain(h.inv.host, h.inv.port, h.pin, keys.root_hex(h.inv.root), token, sg) return sg;
+	serve.free_signer(sg);
+	return null;
+}
+
+// hosted_renew runs on a thread: it builds the chain that replaces h.signer before that one is spent or expires
+// (FEDERATED.md 16.5) and leaves it in signer_next, which hosted_sign swaps in, so the old signer is only ever freed by
+// the thread that signs with it.
+hosted_renew :: (h: *Hosted_Server) {
+	i := identity_for(h.key_root);
+	k2 := identity_k2(i);
+	token := copy_string(h.client.token);
+	defer free(token);
+	if k2 && token {
+		log, st := auth.read_log(app_data_dir("keys"), idk.list[i].root);
+		if st == .Ok {
+			sg := hosted_new_chain(h, k2, auth.update(*log, 0), token);
+			if sg atomic_swap(*h.signer_next, sg);
+		}
+		auth.free_log(*log);
+	}
+	platform.request_frame();
+}
+
 	h.thread = dc.spawn(h, hosted_login);
 }
 
@@ -575,11 +626,11 @@ hosted_login :: (h: *Hosted_Server) {
 			if info.sent2 h.moved_seen = true;
 			if status == 200 && k2 && h.inv.has_root && update.count {
 				// A chain of LMS keys for this server, filed with it so others can check what we post (seconds: the key tree).
-				sg := serve.make_chain(lms_home(), k2, update, h.inv.root);
-				if sg && serve.publish_chain(h.inv.host, h.inv.port, info.pin, keys.root_hex(h.inv.root), token, sg) {
+				sg := hosted_new_chain(h, k2, update, token);
+				if sg {
 					serve.free_signer(h.signer);
 					h.signer = sg;
-				} else serve.free_signer(sg);
+				}
 			}
 			if status == 200 h.lowered = !info.v2_server;
 			// A v1 login refused by a server that takes suite 2: it may already hold our moved log, from another
