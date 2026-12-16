@@ -175,6 +175,8 @@ main :: () {
 	auth.free_log(*full);
 	check(cok, "load the genesis");
 	_, new_pub := crypto.blincs_generate();
+	auth.add(*cont, auth.certificate_entry(s.pin));
+	auth.add(*cont, auth.address_entry(4, tprint("127.0.0.1:%", port)));
 	auth.add(*cont, auth.rotate2_entry(false, new_pub));
 	check(auth.sign2(*cont, s.root.keys.recovery, s.root.keys.recovery_pub, .[], .Recovery2, now + auth.LOG_LIFETIME), "the recovery key signs");
 	s.root.record = array_copy(auth.update(*cont, 0));
