@@ -160,6 +160,7 @@ Op :: enum u8 {
 	Bottle;        // conv (carrier, where it goes, and me), text -> packet, a Bottle anyone may see, and out_text its digest, whose key is kept as ours; Too_Long when it doesn't fit. A Send of Bottle_Key with text the digest gives a reader the key.
 	Unbottle;      // conv (carrier, where it is), from, packet -> result Ok and out_text, opened with the key from gave us; No_Session with none
 	Gifts;         // conv (carrier; an empty ID for all its conversations) -> gifts: Bottle keys that waited for a session there, to Send again
+	Directory;     // me, conv.limit (the largest bundle the carrier keeps; 0: DIRECTORY_MAX) -> packet: our signed prekey bundle (make_bundle2) for a carrier that keeps it for us. Its sets answer an Init on any carrier. Reuses the sets of earlier bundles that are still unused and young, makes the rest; Unsupported without suite 2 keys.
 }
 
 Result :: enum u8 {
@@ -430,6 +431,7 @@ key :: (carrier: string, id: string) -> []u8 {
 // valid: a conversation the request can use. Parties are needed only by the ops that bind a session.
 valid :: (r: *Request) -> bool {
 	c := r.conv;
+	if r.op == .Directory return c.limit >= 0 && c.limit <= MAX_HANDSHAKE;
 	if !c.carrier.count || find_index_from_left(c.carrier, 0) >= 0 || (!c.id.count && r.op != .Bundle && r.op != .Gifts) || c.limit > MAX_PACKET return false;
 	if r.op == .Hello || r.op == .Bundle || r.op == .Accept || r.op == .Send || r.op == .Receive || r.op == .Bottle
 		return c.me.count && c.limit > 0 && (r.op != .Accept || c.peer.count) && (r.op != .Receive || r.from.count);
@@ -478,6 +480,8 @@ run_request :: (d: *Db, r: *Request) {
 			// Only the root the person compared: one that changed meanwhile stays unverified and flagged.
 			if !sqlite.run(db, "UPDATE peers SET verified = ?, changed = 0, rotated = 0 WHERE party = ? AND root = ?;", r.verified, key(r.conv.carrier, r.conv.peer), cast([]u8) r.peer_root)
 				r.result = .Failed;
+		case .Directory;
+			directory_bundle(d, r);
 		case .Hello; #through;
 		case .Bundle;
 			if r.me.v2.present { hello_v2(d, r, conv); return; }
@@ -753,6 +757,69 @@ hello_v2 :: (d: *Db, r: *Request, conv: []u8) {
 	r.packet = copy_string(xx bytes(*p));
 }
 
+// directory_bundle makes the bundle for a key directory (Directory). The sets' private halves are kept under the
+// conversation key("", ""), which receive_init_v2 searches whatever the carrier, so an Init that came through any DM
+// finds its set. A single-use set stays in the bundle until an Init uses it (its row then goes) or it is a day old, so
+// signing again at each login is cheap when nothing was used; the last-resort set is the one hello_v2's Bundle keeps.
+// A set a peer fetched twice answers only the first Init, since its privates go with that session: the second starter
+// gets no answer and goes back to the last-resort set (bundle2_pick).
+DIRECTORY_MAX :: 60 * 1024; // Under a DHT value's 64 KiB.
+DIRECTORY_SINGLE_USE_REUSE_MS :: 24 * 3600 * 1000;
+
+directory_set :: (d: *Db, r: *Request, reuse: bool) -> []u8, bool {
+	p: Packet;
+	signed, priv, ok := make_signed_set(r.me, unix_seconds() + ifx reuse then SET_LAST_RESORT_SECONDS else SET_SINGLE_USE_SECONDS);
+	defer crypto.zero(*priv);
+	if !ok return .[], false;
+	put_hello2(*p, r.me.root, r.me.v2.cert, signed);
+	id := crypto.blake3(bytes(*p));
+	if !sqlite.run(d.sql, "INSERT INTO prekeys(hello_id, conversation, sealed, created, quiet, suite, reusable, packet) VALUES(?, ?, ?, ?, 0, 2, ?, ?);",
+		cast([]u8) id, key("", ""), seal(d, ad("prekeys", id), *priv), now_ms(), reuse, bytes(*p)) return .[], false;
+	return signed, true;
+}
+
+// directory_stored returns the signed sets of up to limit stored directory Hellos (newest first) that are still usable.
+directory_stored :: (d: *Db, r: *Request, reusable: bool, newer_than: s64, limit: int, out: *[..][]u8) {
+	packets: [..]string;
+	packets.allocator = temp;
+	st := sqlite.prepare(d.sql, "SELECT packet FROM prekeys WHERE suite = 2 AND reusable = ? AND conversation = ? AND created > ? ORDER BY created DESC LIMIT ?;");
+	if sqlite.bind_all(st, reusable, key("", ""), newer_than, limit) while sqlite.step(st) == .Row array_add(*packets, copy_string(xx sqlite.col_blob(st, 0),, temp));
+	sqlite.finalize(st);
+	for packets {
+		h, ok := parse_hello2(xx it, unix_seconds() + 24 * 3600);
+		if ok && same(h.root, r.me.root) array_add(out, h.signed_set);
+	}
+}
+
+directory_bundle :: (d: *Db, r: *Request) {
+	if !r.me.v2.present { r.result = .Unsupported; return; }
+	max_bytes := ifx r.conv.limit then r.conv.limit else DIRECTORY_MAX;
+	room := (max_bytes - bundle_size(r.me.v2.cert.count, 0)) / suite2.SIGNED_PREKEY_SET_BYTES;
+	if room < 1 { r.result = .Too_Long; return; }
+	wanted := min(room, BUNDLE_MAX_SETS);
+	prune_prekeys(d.sql);
+	sets: [..][]u8;
+	sets.allocator = temp;
+	directory_stored(d, r, true, now_ms() - LAST_RESORT_RENEW_MS, 1, *sets);
+	if !sets.count {
+		signed, ok := directory_set(d, r, true);
+		if !ok { r.result = .Failed; return; }
+		array_add(*sets, signed);
+	}
+	directory_stored(d, r, false, now_ms() - DIRECTORY_SINGLE_USE_REUSE_MS, wanted - 1, *sets);
+	while sets.count < wanted {
+		signed, ok := directory_set(d, r, false);
+		if !ok { r.result = .Failed; return; }
+		array_add(*sets, signed);
+	}
+	now_unix := unix_seconds();
+	expiry := (now_unix + SET_SINGLE_USE_SECONDS) * 1000;
+	for sets expiry = min(expiry, suite2.prekey_set_parse(it).expires * 1000);
+	bundle, ok := make_bundle2(r.me, cast(u64) to_milliseconds(current_time_consensus() - APOLLO_TIME_FOR_JAN_1_1970), expiry, sets, max_bytes);
+	if !ok { r.result = .Failed; return; }
+	r.packet = copy_string(xx bundle);
+}
+
 // accept_v2 answers a suite v2 Hello: the Init goes in r.packet. Unsupported when our keys have no suite v2 half.
 accept_v2 :: (d: *Db, r: *Request, conv: []u8) {
 	if !r.me.v2.present { r.result = .Unsupported; return; }
@@ -788,12 +855,12 @@ receive_init_v2 :: (d: *Db, r: *Request, conv: []u8, from: []u8, hash: [32]u8) {
 	i, ok := parse_init2(packet);
 	if !ok || r.from == r.conv.me { r.result = .Undecryptable; return; }
 	if query_int(db, "SELECT 1 FROM sessions WHERE id = ?;", cast([]u8) i.session) == 1 { r.result = .Repeated; return; }
-	st := sqlite.prepare(db, "SELECT sealed, quiet, reusable, packet FROM prekeys WHERE hello_id = ? AND suite = 2 AND conversation IN (?, ?);");
+	st := sqlite.prepare(db, "SELECT sealed, quiet, reusable, packet FROM prekeys WHERE hello_id = ? AND suite = 2 AND conversation IN (?, ?, ?);");
 	pre: suite2.Prekey_Private;
 	defer crypto.zero(*pre);
 	stored: string;
 	reusable: bool;
-	found := sqlite.bind_all(st, cast([]u8) i.hello_id, conv, key(r.conv.carrier, "")) && sqlite.step(st) == .Row
+	found := sqlite.bind_all(st, cast([]u8) i.hello_id, conv, key(r.conv.carrier, ""), key("", "")) && sqlite.step(st) == .Row
 		&& unseal(d, ad("prekeys", i.hello_id), sqlite.col_blob(st, 0), *pre);
 	if found {
 		r.quiet, reusable = sqlite.col_int(st, 1) != 0, sqlite.col_int(st, 2) != 0;

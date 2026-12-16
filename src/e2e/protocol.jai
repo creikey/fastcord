@@ -770,22 +770,36 @@ Init2 :: struct {
 
 unix_seconds :: () -> s64 { return to_milliseconds(current_time_consensus() - APOLLO_TIME_FOR_JAN_1_1970) / 1000; }
 
-// make_hello2 makes a Hello holding one fresh signed prekey set good until expires (Unix seconds), and returns the
-// set's private halves for the caller to keep. Signing takes hundreds of milliseconds: it runs on the database thread.
-make_hello2 :: (me: Identity, out: *Packet, expires: s64) -> suite2.Prekey_Private, bool {
+// make_signed_set makes one fresh signed prekey set good until expires (Unix seconds) and returns it, in temp, with its
+// private halves for the caller to keep. Signing takes hundreds of milliseconds: it runs on the database thread.
+make_signed_set :: (me: Identity, expires: s64) -> []u8, suite2.Prekey_Private, bool {
 	priv: suite2.Prekey_Private;
-	if !me.v2.present || HELLO2_HEAD + me.v2.cert.count + suite2.SIGNED_PREKEY_SET_BYTES > MAX_HANDSHAKE return priv, false;
+	if !me.v2.present return .[], priv, false;
 	set_id: u64;
 	crypto.random_bytes(.{8, cast(*u8) *set_id});
 	set_id = (set_id & ~TRIPLE_CAP) | (ifx legacy_v2_sessions then 0 else TRIPLE_CAP);
 	set: suite2.Prekey_Set;
 	set, priv = suite2.prekey_set_generate(me.root, set_id, expires);
 	signed, ok := suite2.prekey_set_sign(*set, me.v2.sign_priv, me.v2.sign_pub, me.v2.cache,, temp);
-	if !ok { crypto.zero(*priv); return .{}, false; }
+	if !ok { crypto.zero(*priv); return .[], .{}, false; }
+	return signed, priv, true;
+}
+
+// put_hello2 writes the Hello that holds a signed set: root, our certificate, the set.
+put_hello2 :: (out: *Packet, root: [32]u8, cert: []u8, signed: []u8) {
 	out.limit = MAX_HANDSHAKE;
 	out.count = 0;
 	put(out, .[VERSION2, xx Kind.Hello]);
-	put(out, me.root); put_u32(out, xx me.v2.cert.count); put(out, me.v2.cert); put(out, signed);
+	put(out, root); put_u32(out, xx cert.count); put(out, cert); put(out, signed);
+}
+
+// make_hello2 makes a Hello holding one fresh signed prekey set good until expires (Unix seconds), and returns the
+// set's private halves for the caller to keep. Signing takes hundreds of milliseconds: it runs on the database thread.
+make_hello2 :: (me: Identity, out: *Packet, expires: s64) -> suite2.Prekey_Private, bool {
+	if !me.v2.present || HELLO2_HEAD + me.v2.cert.count + suite2.SIGNED_PREKEY_SET_BYTES > MAX_HANDSHAKE return .{}, false;
+	signed, priv, ok := make_signed_set(me, expires);
+	if !ok return .{}, false;
+	put_hello2(out, me.root, me.v2.cert, signed);
 	return priv, true;
 }
 
@@ -808,6 +822,127 @@ parse_hello2 :: (p: []u8, now: s64) -> Hello2, bool {
 	if !ok || !same(h.set.owner_root, h.root) return .{}, false;
 	h.triple = (h.set.set_id & TRIPLE_CAP) != 0;
 	return h, true;
+}
+
+// ---- A prekey directory bundle (FEDERATED.md 16.3, Federation 8) ----
+//
+// What an owner leaves with a carrier that keeps things for them while they're offline, such as a DHT: their
+// certificate once, then up to BUNDLE_MAX_SETS signed prekey sets. Set 0 is the reusable last-resort set; the others
+// are single-use. A starter turns one set into a Hello (bundle2_hello) and answers it as any Hello.
+//     version (1) | root[32] | seq (u64 LE) | expiry (s64 LE, Unix ms) | cert_len (u32 LE) | cert | count (u8, 1 to
+//     BUNDLE_MAX_SETS) | count signed sets (SIGNED_PREKEY_SET_BYTES each) | signature (BLINCS, BUNDLE_CONTEXT then
+//     every byte before it)
+// The owner's signature binds seq and expiry, so a stale copy can't be re-filed under a higher number or a longer
+// life, and no one else can take the owner's place. root, the certificate and every set are checked together, and no
+// set may name another root. The carrier needs nothing but the bytes and the clock.
+
+BUNDLE_VERSION :: 1;
+BUNDLE_CONTEXT :: "fastcord 2026-12-16 e2e suite v2 directory bundle v1";
+BUNDLE_MAX_SETS :: 8;
+BUNDLE_HEAD :: 1 + 32 + 8 + 8 + 4;
+
+Bundle2 :: struct {
+	root: [32]u8;
+	seq: u64;
+	expiry: s64;                            // Unix ms.
+	signer: [crypto.BLINCS_PUBLIC_BYTES]u8;
+	cert: []u8;                             // Points into the bytes.
+	count: int;
+	sets: [BUNDLE_MAX_SETS][]u8;            // Signed sets, pointing into the bytes. Set 0 is the last-resort one.
+}
+
+// bundle_size is what a bundle of count sets under a certificate of cert_len bytes takes.
+bundle_size :: (cert_len: int, count: int) -> int {
+	return BUNDLE_HEAD + cert_len + 1 + count * suite2.SIGNED_PREKEY_SET_BYTES + crypto.BLINCS_SIGNATURE_BYTES;
+}
+
+bundle_message :: (body: []u8) -> []u8 {
+	m := NewArray(BUNDLE_CONTEXT.count + body.count, u8, false,, temp);
+	memcpy(m.data, BUNDLE_CONTEXT.data, BUNDLE_CONTEXT.count);
+	memcpy(m.data + BUNDLE_CONTEXT.count, body.data, body.count);
+	return m;
+}
+
+// make_bundle2 signs a bundle of sets (from make_signed_set; the first is the last-resort one), in temp. False when
+// we have no suite 2 keys, the count is 0 or over BUNDLE_MAX_SETS, or the bundle is over max_bytes.
+make_bundle2 :: (me: Identity, seq: u64, expiry: s64, sets: [][]u8, max_bytes: int) -> []u8, bool {
+	if !me.v2.present || sets.count < 1 || sets.count > BUNDLE_MAX_SETS || bundle_size(me.v2.cert.count, sets.count) > max_bytes return .[], false;
+	for sets if it.count != suite2.SIGNED_PREKEY_SET_BYTES return .[], false;
+	out: [..]u8;
+	out.allocator = temp;
+	array_reserve(*out, bundle_size(me.v2.cert.count, sets.count));
+	array_add(*out, xx BUNDLE_VERSION);
+	array_add(*out, ..me.root);
+	for 0..7 array_add(*out, xx (seq >> (8 * it)));
+	for 0..7 array_add(*out, xx ((cast(u64) expiry) >> (8 * it)));
+	for 0..3 array_add(*out, xx (cast(u32) me.v2.cert.count >> (8 * it)));
+	array_add(*out, ..me.v2.cert);
+	array_add(*out, xx sets.count);
+	for sets array_add(*out, ..it);
+	sig, ok := crypto.blincs_sign(me.v2.sign_priv, me.v2.sign_pub, bundle_message(out), me.v2.cache);
+	if !ok return .[], false;
+	array_add(*out, ..sig);
+	return out, true;
+}
+
+// parse_bundle2 checks a bundle from the network end to end: its lengths, its certificate, the owner's signature
+// over it, that it hasn't expired (now_ms, Unix ms) and every set (signature, expiry against now_ms, same root).
+parse_bundle2 :: (b: []u8, now_ms: s64) -> Bundle2, bool {
+	r: Bundle2;
+	if b.count < BUNDLE_HEAD + 1 || b.count > MAX_HANDSHAKE || b[0] != BUNDLE_VERSION return .{}, false;
+	memcpy(r.root.data, b.data + 1, 32);
+	for 0..7 { r.seq |= (cast(u64) b[33 + it]) << (8 * it); }
+	expiry: u64;
+	for 0..7 { expiry |= (cast(u64) b[41 + it]) << (8 * it); }
+	if expiry >> 63 != 0 return .{}, false;
+	r.expiry = cast(s64) expiry;
+	if r.expiry <= now_ms return .{}, false;
+	cert_len: int = xx get_u32(b, 49);
+	if cert_len > suite2.MAX_CERT_BYTES || b.count < BUNDLE_HEAD + cert_len + 1 return .{}, false;
+	count: int = xx b[BUNDLE_HEAD + cert_len];
+	if count < 1 || count > BUNDLE_MAX_SETS || b.count != bundle_size(cert_len, count) return .{}, false;
+	r.cert = array_view(b, BUNDLE_HEAD, cert_len);
+	info, ok := suite2.cert_verify(r.cert);
+	if !ok || !same(info.root, r.root) return .{}, false;
+	r.signer = info.signing_pub;
+	sig_at := b.count - crypto.BLINCS_SIGNATURE_BYTES;
+	if !crypto.blincs_verify(r.signer, bundle_message(array_view(b, 0, sig_at)), array_view(b, sig_at, crypto.BLINCS_SIGNATURE_BYTES)) return .{}, false;
+	r.count = count;
+	at := BUNDLE_HEAD + cert_len + 1;
+	for 0..count - 1 {
+		r.sets[it] = array_view(b, at, suite2.SIGNED_PREKEY_SET_BYTES);
+		at += suite2.SIGNED_PREKEY_SET_BYTES;
+		set, sok := suite2.prekey_set_verify(r.sets[it], r.signer, now_ms / 1000);
+		if !sok || !same(set.owner_root, r.root) return .{}, false;
+	}
+	return r, true;
+}
+
+// bundle2_pick says which set to use, the index into b.sets: a random single-use set whose ID isn't in used (the
+// ones we already started a session with), else 0, the last-resort set. A single-use set is only as good as its being
+// unused, which a carrier that can't take it away can't promise, so the owner never reuses one it has answered and
+// a starter that finds its choice answered goes back to set 0.
+bundle2_pick :: (b: *Bundle2, used: []u64) -> int {
+	candidates: [BUNDLE_MAX_SETS]int;
+	n := 0;
+	for 1..b.count - 1 {
+		if b.count < 2 break;
+		id := suite2.prekey_set_parse(b.sets[it]).set_id;
+		taken := false;
+		for used if it == id taken = true;
+		if !taken { candidates[n] = it; n += 1; }
+	}
+	if !n return 0;
+	r: u32;
+	crypto.random_bytes(.{4, cast(*u8) *r});
+	return candidates[r % cast(u32) n];
+}
+
+// bundle2_hello writes set i of b as a Hello into out, exactly the packet its owner stored when making the set.
+bundle2_hello :: (b: *Bundle2, i: int, out: *Packet) -> bool {
+	if i < 0 || i >= b.count || HELLO2_HEAD + b.cert.count + suite2.SIGNED_PREKEY_SET_BYTES > MAX_HANDSHAKE return false;
+	put_hello2(out, b.root, b.cert, b.sets[i]);
+	return true;
 }
 
 // signer_id is what a suite v2 session's AD holds for a party's signing key.

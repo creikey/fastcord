@@ -132,6 +132,7 @@ TARGETS :: Target.[
 	.{"witness", run_witness, "u\0\0\0\0", "", .Bytes},
 	.{"page", run_page, "<html><head><title>a &amp; b</title><meta property=\"og:title\" content='x'><meta name=description content=\"d\"></head>", "", .Bytes},
 	.{"names", run_names, "\x02\0\0\x7f", "", .Bytes},
+	.{"directory_bundle", run_directory_bundle, "\x01", "", .Bytes},
 	.{"hosted_root", run_hosted_root, "\x01", "", .Bytes},
 ];
 
@@ -871,6 +872,42 @@ Memory_Stream :: struct { rest: []u8; chunk: int; }
 memory_stream :: (data: []u8, chunk: int) -> netio.Stream {
 	m := New(Memory_Stream,, temp);
 	m.* = .{data, chunk};
+// A prekey directory bundle (e2e.parse_bundle2): raw bytes, or a real signed bundle with bytes changed, which must verify
+// only when it is byte for byte the original. What parses must also yield a Hello that parses.
+bundle_base: []u8;
+directory_bundle_setup :: () {
+	suite2_packets_setup();
+	if bundle_base.count return;
+	me := e2e.identity_v2_of(*suite2_base.key);
+	sets: [..][]u8;
+	sets.allocator = temp;
+	for 0..1 {
+		signed, priv, ok := e2e.make_signed_set(me, e2e.unix_seconds() + 3600);
+		oracle(ok, "directory_bundle: no set");
+		crypto.zero(*priv);
+		array_add(*sets, signed);
+	}
+	bundle, ok := e2e.make_bundle2(me, 7, e2e.unix_seconds() * 1000 + 1800000, sets, e2e.MAX_HANDSHAKE);
+	oracle(ok, "directory_bundle: no bundle");
+	bundle_base = array_copy(bundle);
+}
+
+run_directory_bundle :: (data: []u8) {
+	if !data.count return;
+	rest := array_view(data, 1, data.count - 1);
+	b := ifx data[0] % 2 == 0 then rest else overlay(bundle_base, rest);
+	same_bytes := b.count == bundle_base.count && memcmp(b.data, bundle_base.data, b.count) == 0;
+	r, ok := e2e.parse_bundle2(b, e2e.unix_seconds() * 1000);
+	if took("bundle", ok) {
+		oracle(same_bytes, "directory_bundle: a changed bundle verified");
+		oracle(r.count >= 1 && r.count <= e2e.BUNDLE_MAX_SETS && r.expiry > 0, "directory_bundle: a parsed bundle breaks its own rules");
+		p: e2e.Packet;
+		oracle(e2e.bundle2_hello(*r, 0, *p), "directory_bundle: no Hello from a verified bundle");
+		_, hok := e2e.parse_hello2(e2e.bytes(*p), 0);
+		oracle(hok, "directory_bundle: the Hello of a verified bundle doesn't parse");
+	}
+}
+
 // Delegated names (src/names). The first byte picks the parser: a label, a path, a delegation overlaid on a
 // well-formed unsigned one (so the accepting path is reachable), or a packed grant with its log.
 names_template: []u8;
@@ -2734,6 +2771,7 @@ run_one :: (target: Target, input: []u8) {
 	hang_limit_s = ifx fence || target.name == "ui" then HANG_FENCE_S else HANG_S;
 	if target.name == "suite2_packets" suite2_packets_setup();
 	else if target.name == "triple_packets" triple_setup();
+	else if target.name == "directory_bundle" directory_bundle_setup();
 	else if target.name == "lms" lms_setup();
 	else if target.name == "import_keypair" || target.name == "import_recovery" || target.name == "verify_device_cert" || target.name == "read_log_file" identity_setup();
 	else if target.name == "dht" dht_setup();
