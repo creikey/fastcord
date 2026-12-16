@@ -1606,16 +1606,17 @@ file_download :: (url: string, name: string, size: int) {
 	if begins_with(url, E2E_URL) && b {
 		// An opened encrypted file is already in memory: written on a thread, as a download would be.
 		Save :: struct { path: string; data: []u8; }
-		dc.spawn(Save.{dest, array_copy(b.data)}, (s: Save) {
+		dc.spawn(Save.{copy_string(dest), array_copy(b.data)}, (s: Save) {
 			if !write_entire_file(s.path, s.data.data, s.data.count) log_error("cannot save %", s.path);
 			free(s.path);
 			array_free(s.data);
 		});
-		toast_show(L("File saved."), true);
+		toast_show_file(L("File saved."), dest);
+		free(dest);
 		return;
 	}
 	c := ifx app.client then media_client(url);
-	if !c { toast_show(L("File saved."), true); free(dest); return; } // offline runs write nothing
+	if !c { toast_show_file(L("File saved."), dest); free(dest); return; } // offline runs write nothing
 	d := array_add(*file_downloads);
 	d.* = .{url = copy_string(url), path = dest, size = size, progress = New(dc.Media_Progress)};
 	dc.fetch_media(c, .{url = url, visible = true, tag = MEDIA_TAG_FILE, save_to = dest, progress = d.progress});
@@ -1626,7 +1627,8 @@ file_download_receive :: (r: *dc.Media_Result) -> bool {
 	d := file_download_find(r.url);
 	if !d return true;
 	ok := r.status == 200 && (d.size <= 0 || d.progress.done == d.size);
-	toast_show(ifx ok then L("File saved.") else L("Couldn't save the file."), ok);
+	if ok toast_show_file(L("File saved."), d.path);
+	else toast_show(L("Couldn't save the file."), false);
 	if !ok file_delete(d.path);
 	free(d.url);
 	free(d.path);

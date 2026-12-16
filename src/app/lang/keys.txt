@@ -1694,6 +1694,8 @@ Share your detected activities with others
 Show
 Show Avatars
 Show Chat
+Show Folder
+Show Folder##t
 Show a system notification for messages that would notify you (DMs, mentions, servers set to all messages).
 Show embeds and preview website links pasted into chat
 Show emoji reactions on messages

@@ -34,6 +34,7 @@ save_file_dialog :: (name: string, allocator := context.allocator) -> string { r
 notify_show :: (title: string, body: string, id: string) -> bool { return false; }
 set_badge :: (text: string) {}
 open_path :: (path: string) {}
+reveal_path :: (path: string) {}
 speak :: (text: string) {}
 open_url :: (url: string) {} // @Incomplete: An ACTION_VIEW intent over JNI (TODO.md's Android step 6).
 window_placement :: () -> Window_Placement, bool { return .{}, false; }

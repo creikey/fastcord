@@ -173,6 +173,14 @@ speak :: (text: string) {
 // Opens a file or folder with its default app (Explorer, the file manager).
 open_path :: (path: string) { open_url(path); }
 
+// Opens the file's folder in Explorer with the file selected. Explorer is started as a separate process
+// (ShellExecute returns at once), and a name holding a quote, which Windows never allows in a file name,
+// is refused so it can't end the quoted argument.
+reveal_path :: (path: string) {
+    if s.headless || !path || contains(path, "\"") return;
+    ShellExecuteW(null, wide("open"), wide("explorer.exe"), wide(tprint("/select,\"%\"", path)), null, win.SW_SHOWNORMAL);
+}
+
 // Opens a URL in the user's default browser. ShellExecute runs whatever it is given (files, UNC
 // paths, protocol handlers): the app's `open_url` checks the scheme.
 open_url :: (url: string) {

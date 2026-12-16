@@ -128,6 +128,12 @@ open_path :: (path: string) {
     msg(Void, msg(Id, cls("NSWorkspace"), "sharedWorkspace"), "openURL:", msg(Id, cls("NSURL"), "fileURLWithPath:", nsstr(path)));
 }
 
+// Shows the file in Finder, selected (open -R).
+reveal_path :: (path: string) {
+    if s.headless || !path return;
+    msg(Void, msg(Id, cls("NSWorkspace"), "sharedWorkspace"), "activateFileViewerSelectingURLs:", msg(Id, cls("NSArray"), "arrayWithObject:", msg(Id, cls("NSURL"), "fileURLWithPath:", nsstr(path))));
+}
+
 // Reads text aloud with the system voice (AVSpeechSynthesizer), cutting off what it was saying.
 speak :: (text: string) {
     synth := speech_synth;

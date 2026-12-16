@@ -153,10 +153,36 @@ req_toast :: () {
 	if toast.text == "" return;
 	if app.ui.time > toast.until {
 		free(toast.text);
+		free(toast.reveal);
 		toast = .{};
 		return;
 	}
 	app.wake_at = ifx app.wake_at > 0 then min(app.wake_at, toast.until) else toast.until;
+	if toast.reveal {
+		// A saved file's toast, with a button that shows the file in the OS file manager.
+		r := row("reqtoast", .Draw_Background | .Floating_X | .Floating_Y | .Overlay | .Clickable);
+		r.semantic_size = .[ui.children(), ui.px(36)];
+		r.style.bg = T("--status-positive");
+		r.style.radius = all4(8);
+		w := r.rect.x1 - r.rect.x0;
+		r.fixed_pos = .{(app.ui.window.x - w) / 2, app.ui.window.y - 36 - 96 - (ifx undos then 48 else 0)};
+		ui.signal(r);
+		{ ui.parent(r); defer ui.pop_parent();
+			spacer(.X, 16);
+			label(copy_string(toast.text,, temp), .Medium, 14, .{1, 1, 1, 1}, 18);
+			spacer(.X, 12);
+			b := ui.box(L("Show Folder##t"), .Clickable | .Draw_Text | .Hot_Animation);
+			b.semantic_size = .[ui.text_size(8), ui.px(36)];
+			b.text = L("Show Folder");
+			b.style.font = F(.Semibold);
+			b.style.font_size = 14;
+			sig := ui.signal(b);
+			b.style.text_color = .{1, 1, 1, ifx sig.hovering then 1.0 else 0.8};
+			if sig.clicked platform.reveal_path(copy_string(toast.reveal,, temp));
+			spacer(.X, 12);
+		}
+		return;
+	}
 	t := ui.box("reqtoast", .Draw_Background | .Draw_Text | .Floating_X | .Floating_Y | .Overlay);
 	t.semantic_size = .[ui.text_size(16), ui.px(36)];
 	t.text = copy_string(toast.text,, temp); // toast_show may free it before this frame draws
@@ -173,7 +199,17 @@ req_toast :: () {
 // A short notice in the same place: green when ok (a done action), red when not.
 toast_show :: (text: string, ok: bool) {
 	free(toast.text);
+	free(toast.reveal);
 	toast = .{text = copy_string(text), until = app.ui.time + 5, ok = ok};
+}
+
+// A saved file's toast: green, with a Show Folder button that selects path in the file manager.
+toast_show_file :: (text: string, path: string) {
+	toast_show(text, true);
+	#if OS != .ANDROID {
+		toast.reveal = copy_string(path);
+		toast.until = app.ui.time + 8;
+	}
 }
 
 req_reset_for_test :: () {
@@ -181,6 +217,7 @@ req_reset_for_test :: () {
 	array_reset(*reqs);
 	req_offline = .Hold;
 	free(toast.text);
+	free(toast.reveal);
 	toast = .{};
 }
 
@@ -203,7 +240,7 @@ Req :: struct {
 reqs: [..]Req;
 req_seq: u64;
 toast: Req_Toast;
-Req_Toast :: struct { text: string; until: float64; ok: bool; }
+Req_Toast :: struct { text: string; until: float64; ok: bool; reveal: string; }
 
 req_find :: (key: string) -> *Req {
 	for * reqs if it.key == key return it;

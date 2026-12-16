@@ -212,6 +212,23 @@ set_badge :: (text: string) {
 // Opens a file or folder with its default app (Explorer, the file manager).
 open_path :: (path: string) { open_url(path); }
 
+// Shows the file selected in the file manager (org.freedesktop.FileManager1.ShowItems), else opens its
+// folder with xdg-open. The path travels as a percent-encoded URI and as a positional argument of sh,
+// never inside the script text.
+reveal_path :: (path: string) {
+    if s.headless || !begins_with(path, "/") return;
+    b: String_Builder;
+    b.allocator = temp;
+    append(*b, "file://");
+    for i: 0..path.count-1 {
+        c := path[i];
+        if (c >= #char "a" && c <= #char "z") || (c >= #char "A" && c <= #char "Z") || (c >= #char "0" && c <= #char "9") || c == #char "/" || c == #char "-" || c == #char "_" || c == #char "." || c == #char "~"
+            append(*b, string.{1, *path[i]});
+        else print(*b, "%%%", formatInt(c, base = 16, minimum_digits = 2));
+    }
+    spawn_detached("sh", "-c", "dbus-send --session --print-reply --dest=org.freedesktop.FileManager1 /org/freedesktop/FileManager1 org.freedesktop.FileManager1.ShowItems \"array:string:$1\" string: >/dev/null 2>&1 || xdg-open \"${2%/*}\"", "sh", builder_to_string(*b,, temp), path);
+}
+
 // Reads text aloud through speech-dispatcher, cutting off what it was saying. The text goes on spd-say's
 // stdin (-e), never in its arguments, so none of it is read as an option.
 speak :: (text: string) {

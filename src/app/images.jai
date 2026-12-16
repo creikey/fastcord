@@ -600,7 +600,8 @@ decode_upload :: () {
 			blob_decoded(d.url, d.data);
 			d.data = .[];
 		} else if d.kind == .Save_Image {
-			toast_show(ifx d.saved then L("Image saved.") else L("Couldn't save the image."), d.saved);
+			if d.saved toast_show_file(L("Image saved."), d.path);
+			else toast_show(L("Couldn't save the image."), false);
 		} else if d.kind == .Lottie_Load || d.kind == .Lottie_Still || d.kind == .Lottie_Frame || d.kind == .Lottie_Scene {
 			budget -= d.size.x * d.size.y * 4;
 			lottie_decoded(d);

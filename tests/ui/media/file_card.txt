@@ -15,6 +15,8 @@ expect_visible "Download"
 click 850 458
 wait 5
 expect_visible "File saved."
+expect_visible "Show Folder"
+shot build/ui-file_card_saved.png
 rclick 700 458
 wait 2
 expect_visible "Copy Link"
