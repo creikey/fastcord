@@ -772,6 +772,15 @@ find_record :: (n: *Node, root: [32]u8, tag: string, paths := 1) -> Record_Resul
 	return res;
 }
 
+// local_record is the record this node itself holds for (root, tag), with copies in temp, or false. A lookup asks
+// other nodes only, so an app that publishes through its host node reads back through this first.
+local_record :: (n: *Node, root: [32]u8, tag: string) -> Record, bool {
+	locks.guard(*n.mu);
+	it := table_find_pointer(*n.items, Key32.{record_key(root, tag)});
+	if !it || it.kind != .Record || it.expiry <= now_ms(n) return .{}, false;
+	return .{it.root, copy_string(it.tag,, temp), it.seq, it.expiry, array_copy(it.value,, temp)}, true;
+}
+
 // bootstrap pings each seed (a root and an address; the nonce is learned from its answer), then looks up its own
 // ID to fill the table. It needs no DHT lookup first (FEDERATED.md 9.1). Returns the seeds that answered.
 bootstrap :: (n: *Node, seeds: []Contact) -> int {

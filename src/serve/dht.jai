@@ -1,8 +1,11 @@
 // A serve instance's DHT node (Federation 3): its own identity, a QUIC listener, its latest checkpoint published.
 
 dht :: #import "dht";
+keydir :: #import "keydir";
+names :: #import "names";
 
 Dht_Host :: struct {
+	busy: s64; // Atomic: key directory and names lookups in flight for clients (dht_route).
 	node: *dht.Node;
 	quic: dht.Quic;
 	listener: *dht.Quic_Server;
@@ -12,6 +15,7 @@ Dht_Host :: struct {
 	seeds: string;
 }
 
+dht_tags_registered: bool; // The verifier table is the process's: tests start several servers.
 DHT_DIFFICULTY :: 12;
 DHT_REPUBLISH_S :: 3600;
 
@@ -21,6 +25,11 @@ DHT_REPUBLISH_S :: 3600;
 // other nodes reach it at. "" or why not.
 start_dht :: (s: *Server, port: int, address: string, seeds: string) -> string {
 	if s.dht return "The DHT is already running.";
+	if !dht_tags_registered {
+		dht_tags_registered = true;
+		keydir.register_tag();
+		names.register_tag();
+	}
 	k, ok := keys.decode(meta_get(s, "dht_keys"));
 	if !ok {
 		k = keys.generate("DHT");
@@ -103,4 +112,136 @@ dht_loop :: (s: *Server) {
 			sleep_milliseconds(1000);
 		}
 	}
+}
+
+// ---- The key directory and names, for clients that aren't DHT nodes (Federation 8 and 2). ----
+//
+// A member publishes through the server's node and reads through it. The server is untrusted: what it hands back is only
+// bytes the client checks again (keydir.check, names.check_proof), and a refusal to answer costs nothing but the lookup.
+// Every call needs a session, spends a Dht token and counts against DHT_BUSY_MAX lookups in flight.
+
+KEYDIR_PATH :: "/api/v9/fc/keydir";
+NAMES_PATH :: "/api/v9/fc/names";
+DHT_BUSY_MAX :: 8;
+NAME_LABEL_MAX :: 255;
+
+// PUT KEYDIR_PATH {"bundle": base64}: files the member's own bundle (its root must be the member's). 200 {"stored": n}
+// with the number of peers besides this node that took it.
+// GET KEYDIR_PATH/<root hex> answers {"bundle": base64}, or 404.
+// PUT NAMES_PATH {"delegation": base64, "update": base64}: files a grant the member issued.
+// GET NAMES_PATH/<issuer hex>/<label hex> answers {"value": base64} (names.pack_proof), or 404.
+dht_route :: (c: *Conn, req: http.Request) -> bool {
+	s := c.server;
+	token, _ := http.header_get(req.headers, "authorization");
+	user := session_user(c, token);
+	if !user return json_error(c, 401, 0, "401: Unauthorized");
+	h := s.dht;
+	if !h return json_error(c, 501, 0, "501: Not Implemented");
+	if limited(c, .Dht) return rate_limited(c);
+	if atomic_add(*h.busy, cast(s64) 1) >= DHT_BUSY_MAX {
+		atomic_add(*h.busy, cast(s64) -1);
+		return respond(c, 503, "{\"message\": \"Too many lookups.\", \"code\": 0}");
+	}
+	defer atomic_add(*h.busy, cast(s64) -1);
+	if begins_with(req.path, NAMES_PATH) return names_route(c, req, user);
+	now := unix_ms();
+	if req.method == "PUT" {
+		bundle := body_base64(req, "bundle");
+		mine := user_root(s, user);
+		b, ok := e2e.parse_bundle2(bundle, now);
+		if !ok || memcmp(b.root.data, mine.data, 32) != 0 return json_error(c, 400, 50035, "Invalid Form Body");
+		return respond(c, 200, tprint("{\"stored\": %}", keydir.publish(h.node, bundle)));
+	}
+	root: [32]u8;
+	if req.method != "GET" || !begins_with(req.path, KEYDIR_PATH) || !unhex(advance(req.path, KEYDIR_PATH.count + 1), root) return json_error(c, 404, 0, "404: Not Found");
+	value := dht_value(h, root, keydir.TAG);
+	if !value.count return json_error(c, 404, 0, "404: Not Found");
+	return respond(c, 200, tprint("{\"bundle\": \"%\"}", base64_encode(cast(string) value,, temp)));
+}
+
+names_route :: (c: *Conn, req: http.Request, user: s64) -> bool {
+	s := c.server;
+	h := s.dht;
+	if req.method == "PUT" {
+		delegation := body_base64(req, "delegation");
+		update := body_base64(req, "update");
+		d, _, _, r := names.parse_delegation(delegation);
+		mine := user_root(s, user);
+		if r != .Ok || memcmp(d.issuer.data, mine.data, 32) != 0 return json_error(c, 400, 50035, "Invalid Form Body");
+		return respond(c, 200, tprint("{\"stored\": %}", names.publish(h.node, delegation, update)));
+	}
+	rest := ifx begins_with(req.path, tprint("%/", NAMES_PATH)) then advance(req.path, NAMES_PATH.count + 1) else "";
+	issuer: [32]u8;
+	if req.method != "GET" || rest.count < 66 || rest[64] != #char "/" || !unhex(slice(rest, 0, 64), issuer) return json_error(c, 404, 0, "404: Not Found");
+	hex_label := advance(rest, 65);
+	if hex_label.count < 2 || hex_label.count > 2 * NAME_LABEL_MAX || hex_label.count % 2 != 0 return json_error(c, 404, 0, "404: Not Found");
+	label := alloc_string(hex_label.count / 2,, temp);
+	if !unhex(hex_label, .{label.count, label.data}) return json_error(c, 404, 0, "404: Not Found");
+	value := dht_value(h, issuer, names.tag_of(label));
+	if !value.count return json_error(c, 404, 0, "404: Not Found");
+	return respond(c, 200, tprint("{\"value\": \"%\"}", base64_encode(cast(string) value,, temp)));
+}
+
+// dht_value is the record's value as this node holds it or the DHT finds it (three disjoint paths, the highest seq), in
+// temp; nothing when there is none.
+dht_value :: (h: *Dht_Host, root: [32]u8, tag: string) -> []u8 {
+	local, have := dht.local_record(h.node, root, tag);
+	res := dht.find_record(h.node, root, tag, 3);
+	if res.found && (!have || res.record.seq > local.seq) return res.record.value;
+	return ifx have then local.value else .[];
+}
+
+body_base64 :: (req: http.Request, field: string) -> []u8 {
+	v, err := etf.from_json(cast(string) req.body,, temp);
+	f: etf.Value;
+	if err == .None && v.kind == .Map f = etf.map_get(v.map, field);
+	b, ok := base64_decode(ifx f.kind == .String then f.s else "",, temp);
+	return ifx ok then cast([]u8) b else .[];
+}
+
+user_root :: (s: *Server, user: s64) -> [32]u8 {
+	root: [32]u8;
+	locks.guard(*s.db_mu);
+	st := sqlite.prepare(s.db, "SELECT root FROM users WHERE id = ?;");
+	defer sqlite.finalize(st);
+	sqlite.bind(st, 1, user);
+	if sqlite.step(st) == .Row && sqlite.col_blob(st, 0).count == 32 memcpy(root.data, sqlite.col_blob(st, 0).data, 32);
+	return root;
+}
+
+// The client's calls. They block on the network: keep them off the UI thread. Each checks what it gets back as a client
+// must, since the host isn't trusted: a bundle against the root asked for and the floor seq.
+keydir_put :: (host: string, port: int, pin: [32]u8, sni: string, token: string, bundle: []u8) -> bool {
+	status, _ := chain_request(host, port, pin, sni, "PUT", KEYDIR_PATH, token, tprint("{\"bundle\": \"%\"}", base64_encode(cast(string) bundle,, temp)));
+	return status == 200;
+}
+
+// keydir_get asks the host for root's bundle. The bytes are in temp. status is the host's, 0 when it couldn't be reached.
+keydir_get :: (host: string, port: int, pin: [32]u8, sni: string, token: string, root: [32]u8, floor: u64) -> e2e.Bundle2, []u8, keydir.Result, status: int {
+	status, body := chain_request(host, port, pin, sni, "GET", tprint("%/%", KEYDIR_PATH, hex(root,, temp)), token, "");
+	if status != 200 return .{}, .[], .Not_Found, status;
+	v, err := etf.from_json(body,, temp);
+	f: etf.Value;
+	if err == .None && v.kind == .Map f = etf.map_get(v.map, "bundle");
+	bytes, ok := base64_decode(ifx f.kind == .String then f.s else "",, temp);
+	if !ok || bytes.count > dht.MAX_VALUE return .{}, .[], .Invalid, status;
+	b, r := keydir.check(cast([]u8) bytes, root, floor, unix_ms());
+	return b, ifx r == .Ok then cast([]u8) bytes else .[], r, status;
+}
+
+names_put :: (host: string, port: int, pin: [32]u8, sni: string, token: string, delegation: []u8, update: []u8) -> bool {
+	status, _ := chain_request(host, port, pin, sni, "PUT", NAMES_PATH, token, tprint("{\"delegation\": \"%\", \"update\": \"%\"}", base64_encode(cast(string) delegation,, temp), base64_encode(cast(string) update,, temp)));
+	return status == 200;
+}
+
+// names_fetch asks the host for the grant issuer made for label, packed (names.pack_proof), in temp. The caller checks it
+// with names.check_proof, which a names.Source does when it resolves.
+names_fetch :: (host: string, port: int, pin: [32]u8, sni: string, token: string, issuer: [32]u8, label: string) -> []u8 {
+	status, body := chain_request(host, port, pin, sni, "GET", tprint("%/%/%", NAMES_PATH, hex(issuer,, temp), hex(cast([]u8) label,, temp)), token, "");
+	if status != 200 return .[];
+	v, err := etf.from_json(body,, temp);
+	f: etf.Value;
+	if err == .None && v.kind == .Map f = etf.map_get(v.map, "value");
+	bytes, ok := base64_decode(ifx f.kind == .String then f.s else "",, temp);
+	return ifx ok && bytes.count <= dht.MAX_VALUE then cast([]u8) bytes else .[];
 }

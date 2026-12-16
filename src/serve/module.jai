@@ -32,11 +32,11 @@ mls :: #import "voice_mls";
 #load "dms.jai";
 #load "host.jai";
 #load "install.jai";
+#load "dht.jai";
 #load "root.jai";
 #load "signed.jai";
 
 ALPN :: "fc/1";
-#load "dht.jai";
 HEARTBEAT_INTERVAL_MS :: 41_250;
 LOGIN_DEADLINE_S :: 10;
 // A member holds up to 3 connections (2 REST, 1 gateway), so this fits a household of several.
@@ -91,10 +91,10 @@ Server :: struct {
 	rate_mu: locks.Mutex;
 	rates: Table(u64, Buckets);
 	host: Host; // host.jai
+	dht: *Dht_Host; // dht.jai
 	root: *Server_Root; // root.jai: null until ensure_root, and then invites name the root.
 }
 
-	dht: *Dht_Host; // dht.jai
 Conn :: struct {
 	server: *Server;
 	tcp: *netio.Tcp;
@@ -132,10 +132,10 @@ OUT_MAX :: 8 << 20;
 
 // Per address, once the burst is spent: a write (any request but GET) every 100 ms, a login every 5 s.
 // Loopback is exempt: whoever runs there can read the server's file anyway.
-Rate :: enum u8 { Write; Login; }
-RATE_BURST :: float64.[50, 10];
-RATE_PER_S :: float64.[10, 0.2];
-Buckets :: struct { tokens: [2]float64; at: Apollo_Time; }
+Rate :: enum u8 { Write; Login; Dht; } // Dht: a key directory or names call, a lookup through the host's node.
+RATE_BURST :: float64.[50, 10, 20];
+RATE_PER_S :: float64.[10, 0.2, 1];
+Buckets :: struct { tokens: [3]float64; at: Apollo_Time; }
 
 // limited spends one of c's address's kind tokens; true when none is left.
 limited :: (c: *Conn, kind: Rate) -> bool {
@@ -487,6 +487,7 @@ stop :: (s: *Server) {
 		netio.close_listener(s.listener);
 		locks.join(s.accept_thread);
 		free(s.listener);
+		dht_stop(s);
 		maintain_stop(s);
 		locks.lock(*s.unfurl_mu);
 		s.unfurl_stop = true;
@@ -510,7 +511,6 @@ stop :: (s: *Server) {
 	array_free(s.voice_states);
 	array_free(s.voice_sessions); // Each session ended with its connection, and each room's group with its last.
 	array_free(s.dave_groups);
-		dht_stop(s);
 	close(s);
 }
 
@@ -1010,6 +1010,10 @@ conn_requests :: (c: *Conn, session: *tls.Session, plain: bool) {
 		}
 		if (req.method == "PUT" && req.path == CHAINS_PATH) || (req.method == "GET" && begins_with(req.path, tprint("%/", CHAINS_PATH))) {
 			if !chains_route(c, req) return;
+			continue;
+		}
+		if begins_with(req.path, KEYDIR_PATH) || begins_with(req.path, NAMES_PATH) {
+			if !dht_route(c, req) return;
 			continue;
 		}
 		if req.method == "POST" && req.path == ROTATE_PATH {
