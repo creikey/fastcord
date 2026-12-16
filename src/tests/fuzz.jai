@@ -44,6 +44,7 @@ dht :: #import "dht";
 witness :: #import "witness";
 relay :: #import "relay";
 names :: #import "names";
+keydir :: #import "keydir";
 DAVE :: #import "voice_dave";
 e2e :: #import "e2e";
 sqlite :: #import "sqlite";
@@ -132,6 +133,7 @@ TARGETS :: Target.[
 	.{"witness", run_witness, "u\0\0\0\0", "", .Bytes},
 	.{"page", run_page, "<html><head><title>a &amp; b</title><meta property=\"og:title\" content='x'><meta name=description content=\"d\"></head>", "", .Bytes},
 	.{"names", run_names, "\x02\0\0\x7f", "", .Bytes},
+	.{"fingerprint", run_fingerprint, "\x01", "", .Bytes},
 	.{"directory_bundle", run_directory_bundle, "\x01", "", .Bytes},
 	.{"hosted_root", run_hosted_root, "\x01", "", .Bytes},
 ];
@@ -907,6 +909,28 @@ run_directory_bundle :: (data: []u8) {
 		oracle(hok, "directory_bundle: the Hello of a verified bundle doesn't parse");
 	}
 }
+// The About Me line that names a root (keydir.fingerprint_root), read from a stranger's bio. Raw, or overlaid on a bio that
+// holds a good line. Whatever it accepts must be a root whose own line is in the text.
+fingerprint_base: []u8;
+
+run_fingerprint :: (data: []u8) {
+	if !data.count return;
+	if !fingerprint_base.count {
+		good: [32]u8;
+		for 0..31 good[it] = xx (it * 7 + 3);
+		fingerprint_base = array_copy(cast([]u8) tprint("a bio: % and more", keydir.fingerprint_line(good)));
+	}
+	rest := array_view(data, 1, data.count - 1);
+	b := ifx data[0] % 2 == 0 then rest else overlay(fingerprint_base, rest);
+	root, ok := keydir.fingerprint_root(cast(string) b);
+	if took("fingerprint", ok) {
+		line := keydir.fingerprint_line(root);
+		oracle(contains(cast(string) b, line), "fingerprint: an accepted root's own line isn't in the text");
+		again, aok := keydir.fingerprint_root(line);
+		oracle(aok && memcmp(again.data, root.data, 32) == 0, "fingerprint: a line doesn't read back as its root");
+	}
+}
+
 
 // Delegated names (src/names). The first byte picks the parser: a label, a path, a delegation overlaid on a
 // well-formed unsigned one (so the accepting path is reachable), or a packed grant with its log.

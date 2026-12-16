@@ -9,7 +9,6 @@ keydir :: #import "keydir";
 DIR_PUBLISH_S :: 3 * 24 * 3600.0; // A record lives at most 7 days on the DHT.
 DIR_RETRY_S :: 180.0;             // No answer to a single-use set by then: once more with the last-resort set.
 DIR_USED_MAX :: 64;               // Set IDs kept per root.
-FINGERPRINT_TAG :: "fastcord:";   // In About Me, followed by the root as 43 base64url characters.
 
 Dir_Host :: struct { host: string; port: int; pin: [32]u8; sni: string; token: string; }
 
@@ -196,35 +195,8 @@ directory_heard :: (dm: dc.Snowflake) {
 directory_root_of :: (user: dc.Snowflake) -> [32]u8, bool {
 	u := dc.user_get(store(), user);
 	if !u { none: [32]u8; return none, false; }
-	root, ok := directory_fingerprint(u.bio);
+	root, ok := keydir.fingerprint_root(u.bio);
 	return root, ok;
-}
-
-directory_fingerprint :: (bio: string) -> [32]u8, bool {
-	root: [32]u8;
-	at := find_index_from_left(bio, FINGERPRINT_TAG);
-	if at < 0 || bio.count - at - FINGERPRINT_TAG.count < 43 return root, false;
-	text := copy_string(slice(bio, at + FINGERPRINT_TAG.count, 43),, temp);
-	for * text {
-		if it.* == #char "-" it.* = #char "+";
-		else if it.* == #char "_" it.* = #char "/";
-	}
-	bytes, ok := base64_decode(tprint("%=", text),, temp);
-	if !ok || bytes.count != 32 return root, false;
-	memcpy(root.data, bytes.data, 32);
-	return root, true;
-}
-
-// directory_line is what to put in About Me.
-directory_line :: (root: [32]u8) -> string {
-	text := base64_encode(xx root,, temp);
-	text = slice(text, 0, 43);
-	out := copy_string(text,, temp);
-	for * out {
-		if it.* == #char "+" it.* = #char "-";
-		else if it.* == #char "/" it.* = #char "_";
-	}
-	return tprint("%1%2", FINGERPRINT_TAG, out);
 }
 
 directory_restore :: (floors: *Table(string, string), used: *Table(string, string)) {

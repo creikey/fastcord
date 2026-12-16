@@ -154,6 +154,24 @@ main :: () {
 	for 0..299 long[it] = #char "a";
 	check(serve.names_fetch("127.0.0.1", bp, pb, inv_b.id_hex, b_token, k_alice.root, long).count == 0, "a label over the cap is refused");
 
+	// The About Me line that ties a Discord account to a root.
+	line := keydir.fingerprint_line(k_alice.root);
+	check(line.count == keydir.FINGERPRINT_TAG.count + 43, "a line is the tag and 43 characters");
+	fr, fok := keydir.fingerprint_root(tprint("hi there\n% \nbye", line));
+	check(fok && memcmp(fr.data, k_alice.root.data, 32) == 0, "the line is read back from a bio");
+	_, fok = keydir.fingerprint_root(slice(line, 0, line.count - 1));
+	check(!fok, "a short line is refused");
+	_, fok = keydir.fingerprint_root(tprint("fastcord:%", "!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!"));
+	check(!fok, "a line with other characters is refused");
+	loose := copy_string(line);
+	loose[loose.count - 1] = ifx loose[loose.count - 1] == #char "A" then cast(u8) #char "B" else cast(u8) #char "A";
+	lr, lrok := keydir.fingerprint_root(loose);
+	check(!lrok || memcmp(lr.data, k_alice.root.data, 32) != 0, "a changed last character isn't read as her root");
+	fr, fok = keydir.fingerprint_root(tprint("fastcord:short fastcord:x %", line));
+	check(fok && memcmp(fr.data, k_alice.root.data, 32) == 0, "a later good line is found after a bad one");
+	_, fok = keydir.fingerprint_root("");
+	check(!fok, "no bio, no root");
+
 	// A host with no DHT node says so.
 	sc, okc := serve.open(tprint("%/c.db", DIR));
 	check(okc && serve.listen(sc, 0), "C opens");

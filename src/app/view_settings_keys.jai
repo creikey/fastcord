@@ -103,6 +103,13 @@ keys_page :: () {
 	}
 	set_divider();
 
+	set_para("aboutlabel", L("ENCRYPTED MESSAGES WHILE YOU'RE AWAY"), .Bold, 12, 16, T("--text-default"));
+	spacer(.Y, 4);
+	set_para("abouthelp", L("Your signed key bundle is filed on the self-hosted servers you're in, so others can start an encrypted chat with you while you're offline. On Discord they find you by a line in your About Me. Adding it shows everyone that this account uses fastcord."), .Normal, 14, 18, T("--text-muted"));
+	spacer(.Y, 8);
+	if set_button(L("Copy the About Me Line##keyabout"), .Secondary) platform.clipboard_set(keydir.fingerprint_line(idk.list[kp.sel].root));
+	set_divider();
+
 	set_para("filelabel", L("FILE, AND PASSPHRASE"), .Bold, 12, 16, T("--text-default"));
 	spacer(.Y, 4);
 	set_input("path", *kp.path_ed, L("A new file's path, or an export to import"));

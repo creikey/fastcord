@@ -3,6 +3,8 @@
 /// signs it with the key their certificate vouches for, and that signature covers its seq and expiry, so a node can
 /// check a stored copy alone and a stale one can't pass as newer.
 #import "Basic";
+#import "String";
+#import "Base64";
 crypto :: #import "crypto";
 dht :: #import "dht";
 e2e :: #import "e2e";
@@ -37,6 +39,45 @@ Result :: enum u8 {
     Not_Found;    // No node has a bundle for that root.
     Invalid;      // The best copy found doesn't verify.
     Rolled_Back;  // The best copy is older than the floor: a node serves a stale bundle, or the owner's clock went back.
+}
+
+// A person ties their account to a root by putting a line in About Me: FINGERPRINT_TAG and the root as 43 base64url
+// characters (it fits Discord's 190). It is opt-in, since it shows everyone that the account uses fastcord. Whoever reads it
+// only learns which root to ask for: the bundle filed under a root is signed by it, so a wrong or forged line just fails.
+FINGERPRINT_TAG :: "fastcord:";
+
+fingerprint_line :: (root: [32]u8) -> string {
+    out := copy_string(base64_encode(string.{32, root.data},, temp),, temp);
+    out.count = 43;
+    for * out {
+        if it.* == #char "+" it.* = #char "-";
+        else if it.* == #char "/" it.* = #char "_";
+    }
+    return tprint("%1%2", FINGERPRINT_TAG, out);
+}
+
+// fingerprint_root finds the first well-formed line in text (a bio), in time linear in its length.
+fingerprint_root :: (text: string) -> [32]u8, bool {
+    root: [32]u8;
+    from := 0;
+    while from + FINGERPRINT_TAG.count + 43 <= text.count {
+        at := find_index_from_left(text, FINGERPRINT_TAG, from);
+        if at < 0 || at + FINGERPRINT_TAG.count + 43 > text.count break;
+        from = at + 1;
+        b := alloc_string(44,, temp);
+        for 0..42 {
+            c := text[at + FINGERPRINT_TAG.count + it];
+            b[it] = ifx c == #char "-" then #char "+" else ifx c == #char "_" then #char "/" else c;
+        }
+        b[43] = #char "=";
+        bytes, ok := base64_decode(b,, temp);
+        // The last character carries only 4 bits of the 256: a non-canonical one decodes to the same root and is refused.
+        if !ok || bytes.count != 32 continue;
+        memcpy(root.data, bytes.data, 32);
+        if fingerprint_line(root) != tprint("%1%2", FINGERPRINT_TAG, slice(text, at + FINGERPRINT_TAG.count, 43)) continue;
+        return root, true;
+    }
+    return root, false;
 }
 
 // check is what a client does with a bundle it was handed by anyone, a node or a host it asked: the bundle must verify
