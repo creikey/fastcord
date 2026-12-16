@@ -320,12 +320,60 @@ chains_route :: (c: *Conn, req: http.Request) -> bool {
 
 // chain_request makes one pinned request to a server, from the client's side, and returns its status and body (both
 // in temp). It blocks on the network: keep it off the UI thread.
-chain_request :: (host: string, port: int, pin: [32]u8, sni: string, method: string, path: string, token: string, body: string) -> int, string {
+// The keys of the fc/2 sessions this process holds, by token, so the requests made for a member outside the client's own
+// connections (chains, the key directory, names) can prove them too. A few at a time: a login replaces its predecessor.
+Token_Bind :: struct { token: string; key: [32]u8; }
+token_binds: [..]Token_Bind;
+token_binds_mu: locks.Mutex;
+MAX_TOKEN_BINDS :: 16;
+
+bind_remember :: (token: string, key: [32]u8) {
+	locks.guard(*token_binds_mu);
+	if token_binds.count >= MAX_TOKEN_BINDS {
+		free(token_binds[0].token);
+		array_ordered_remove_by_index(*token_binds, 0);
+	}
+	array_add(*token_binds, .{copy_string(token,, context.default_allocator), key});
+}
+
+bind_find :: (token: string) -> [32]u8, bool {
+	locks.guard(*token_binds_mu);
+	for token_binds if it.token == token return it.key, true;
+	z: [32]u8;
+	return z, false;
+}
+
+// dial_member connects to a hosted server under its pin for requests made with token, which a session from the fc/2
+// handshake opens nothing with until this connection shows the session's key (tls.bind_mac). sni is the server's root in
+// hex for such a session. Null when it can't. Close it with tls.close.
+dial_member :: (host: string, port: int, pin: [32]u8, sni: string, token: string) -> *tls.Session {
 	tcp, derr := netio.dial_tcp(host, port);
-	if derr != .None return 0, "";
+	if derr != .None return null;
 	under := netio.tcp_stream(tcp);
-	session, _, terr := tls.connect(under, .{alpn = .[ALPN], server_name = sni, pin = pin});
-	if !session { netio.close(under); return 0, ""; }
+	key, bound := bind_find(token);
+	session, _, terr := tls.connect(under, .{alpn = ifx bound then string.[ALPN2] else string.[ALPN], server_name = sni, pin = pin});
+	if !session { netio.close(under); return null; }
+	if bound {
+		root: [32]u8;
+		if !unhex(sni, root) { tls.close(session); return null; }
+		mac, mok := tls.bind_mac(session, key, root);
+		body := tprint("{\"mac\": \"%\"}", hex(mac,, temp));
+		h: http.H1_Conn;
+		http.h1_init(*h, tls.stream(session),, temp);
+		resp, err := http.h1_round_trip(*h, .{method = "POST", path = BIND_PATH, authority = sni, body = cast([]u8) body,
+			headers = .[.{"authorization", token}, .{"content-type", "application/json"}, .{"content-length", tprint("%", body.count)}]},, temp);
+		http.h1_destroy(*h, false);
+		if !mok || tls.negotiated_alpn(session) != ALPN2 || err != .None || resp.status != 204 {
+			tls.close(session);
+			return null;
+		}
+	}
+	return session;
+}
+
+chain_request :: (host: string, port: int, pin: [32]u8, sni: string, method: string, path: string, token: string, body: string) -> int, string {
+	session := dial_member(host, port, pin, sni, token);
+	if !session return 0, "";
 	defer tls.close(session);
 	h: http.H1_Conn;
 	http.h1_init(*h, tls.stream(session),, temp);

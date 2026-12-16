@@ -71,7 +71,10 @@ main :: () {
 	check(b_token != "" && bstatus == 200, tprint("bob joins: % %", bstatus, bmessage));
 	if failed exit(1);
 
-	session := tls.connect(netio.tcp_stream(netio.dial_tcp("127.0.0.1", s.listener.port)), .{alpn = .[serve.ALPN], server_name = inv.id_hex, pin = s.pin});
+	// Alice's session came from the fc/2 handshake, so this connection first proves it holds her session's key.
+	session := serve.dial_member("127.0.0.1", s.listener.port, s.pin, inv.id_hex, a_token);
+	check(session != null, "a connection that shows alice's session key");
+	if failed exit(1);
 	h: http.H1_Conn;
 	http.h1_init(*h, tls.stream(session));
 	rest :: (method: string, path: string, body: string, token: string) -> int, string #expand {

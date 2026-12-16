@@ -45,6 +45,8 @@ Hosted :: struct {
 	server_id: string; // 32 hex digits, from the invite; 64 for an invite that names the server's root.
 	root: [32]u8;      // The server's root, when the invite names it (has_root): pin is then the certificate its record names.
 	has_root: bool;
+	bind: [32]u8;      // The key of the session the fc/2 handshake made (has_bind): each connection proves it holds this before the token is used.
+	has_bind: bool;
 }
 
 // ---- events (network threads -> UI thread) ----

@@ -232,19 +232,19 @@ selfsigned_cert :: (key: [32]u8) -> []u8 {
 
 // server_ctx returns null on failure. Contexts live as long as the server: nothing frees them. A client
 // that doesn't offer alpn gets fallback when it offers that instead.
-server_ctx :: (key: [32]u8, cert: []u8, alpn: string, fallback := "") -> *SSL_CTX {
+server_ctx :: (key: [32]u8, cert: []u8, alpn: string, fallback := "", third := "") -> *SSL_CTX {
 	ensure_init();
-	if !alpn.count || alpn.count > 255 || fallback.count > 255 return null;
+	if !alpn.count || alpn.count > 255 || fallback.count > 255 || third.count > 255 return null;
 	ctx := SSL_CTX_new(TLS_method());
 	if !ctx return null;
-	// Each protocol length-prefixed, ended by a 0 length.
-	wire := NewArray(2 + alpn.count + ifx fallback then 1 + fallback.count else 0, u8,, context.default_allocator);
-	wire[0] = xx alpn.count;
-	memcpy(wire.data + 1, alpn.data, alpn.count);
-	if fallback {
-		wire[1 + alpn.count] = xx fallback.count;
-		memcpy(wire.data + 2 + alpn.count, fallback.data, fallback.count);
+	// Each protocol length-prefixed, ended by a 0 length, in the order the server prefers them.
+	wire: [..]u8;
+	wire.allocator = context.default_allocator;
+	for string.[alpn, fallback, third] if it.count {
+		array_add(*wire, xx it.count);
+		array_add(*wire, ..cast([]u8) it);
 	}
+	array_add(*wire, 0);
 	ok := SSL_CTX_set_min_proto_version(ctx, TLS1_3_VERSION) == 1
 		&& SSL_CTX_set_max_proto_version(ctx, TLS1_3_VERSION) == 1
 		&& SSL_CTX_set1_group_ids(ctx, GROUPS.data, xx GROUPS.count) == 1
@@ -289,6 +289,17 @@ accept :: (under: netio.Stream, ctx: *SSL_CTX, none_ok := false) -> *Session, ne
 server_name :: (s: *Session) -> string {
 	p := SSL_get_servername(s.ssl, 0);
 	return ifx p then to_string(p) else "";
+}
+
+// bind_mac is what a client sends to show a connection it holds the key of a session (FEDERATED.md 16.6): an HMAC of this
+// connection's exporter under the key the fc/2 handshake derived. A token copied to another connection has no key to make it.
+BIND_EXPORTER :: "EXPORTER-fastcord-bind";
+bind_mac :: (s: *Session, key: [32]u8, bind: []u8) -> [32]u8, bool {
+	m: [8 + 32]u8;
+	none: [32]u8;
+	memcpy(m.data, "fc2 bind".data, 8);
+	if !exporter(s, BIND_EXPORTER, bind, array_view(m, 8, 32)) return none, false;
+	return crypto.hmac_sha256(key, m), true;
 }
 
 // exporter fills out from the TLS exporter (RFC 8446 7.5), binding a login to this one connection.

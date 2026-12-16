@@ -8,12 +8,13 @@
 
 // Bump SCHEMA_VERSION whenever a table or a column is added, and add the column to COLUMNS: a file at an
 // older version is backed up, then migrated in one transaction; a file at a newer one is refused.
-SCHEMA_VERSION :: 2;
+SCHEMA_VERSION :: 3;
 
 Column :: struct { table: string; def: string; }
 // Columns added after their table was first shipped, for files made before them. New files get them from
 // the CREATE TABLEs too.
 COLUMNS :: Column.[
+	.{"sessions", "bind BLOB"},
 	.{"users", "left INTEGER NOT NULL DEFAULT 0"},
 	.{"users", "banned INTEGER NOT NULL DEFAULT 0"},
 	.{"users", "ban_reason TEXT"},

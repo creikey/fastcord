@@ -18,6 +18,8 @@ Hosted_Server :: struct {
 	forget: bool;      // Remove Server: dropped, without contacting it, once a login in flight ends.
 	moved_seen: bool;  // This server has seen our suite 2 log: it is never sent a v1 login again (FEDERATED.md 16.9). Kept in settings.json.
 	pin: [32]u8;       // The certificate hash to connect under: the invite's, or the one the server's record names (set by the login thread).
+	bind: [32]u8;      // The key of the fc/2 session the login made (has_bind), which each connection proves before it uses the token.
+	has_bind: bool;
 	signer_next: *serve.Msg_Signer; // The renewed chain, made by a thread and swapped in by hosted_sign.
 	renew: *Thread;    // The chain renewal running, if any.
 	renew_after: float64;
@@ -191,6 +193,7 @@ hosted_join :: (url: string, moved_seen := false) -> bool, string {
 	if !ok return false, L("That isn't a valid fastcord invite.");
 	for hosted if it.inv.id_hex == inv.id_hex return false, L("You're already in that server.");
 	dc.hosted_signer = hosted_sign;
+	if serve.version == "fastcord/dev" serve.version = copy_string(tprint("fastcord/%", FASTCORD_VERSION));
 	h := New(Hosted_Server);
 	h.invite = copy_string(url);
 	h.moved_seen = moved_seen;
@@ -236,7 +239,7 @@ hosted_frame :: () {
 			if h.token {
 				h.joined, h.backoff, h.retry_at = true, 0, 0;
 				cfg := dc.Config.{token = h.token, wakeup = (_: *void) { platform.request_frame(); }};
-				cfg.hosted = .{host = h.inv.host, port = h.inv.port, pin = ifx h.inv.has_root then h.pin else h.inv.pin, server_id = h.inv.id_hex, root = h.inv.root, has_root = h.inv.has_root};
+				cfg.hosted = .{host = h.inv.host, port = h.inv.port, pin = ifx h.inv.has_root then h.pin else h.inv.pin, server_id = h.inv.id_hex, root = h.inv.root, has_root = h.inv.has_root, bind = h.bind, has_bind = h.has_bind};
 				old := h.client;
 				h.client = dc.client_create(cfg);
 				dc.client_start(h.client);
@@ -627,6 +630,7 @@ hosted_login :: (h: *Hosted_Server) {
 			}
 			token, status, message, info := serve.member_login(h.inv, k, h.name, ifx k2 then update else v1_update, k2, v1_update, h.moved_seen, *hosted_recs);
 			h.pin, h.forked = info.pin, info.forked;
+			h.bind, h.has_bind = info.bind, info.has_bind;
 			h.token, h.status, h.error = token, status, copy_string(message);
 			if info.sent2 h.moved_seen = true;
 			if status == 200 && k2 && h.inv.has_root && update.count {

@@ -235,6 +235,7 @@ main :: () {
 			say("%\n", message);
 			exit(xx ifx ok then 0 else 1);
 		}
+		serve.version = copy_string(tprint("fastcord/%", FASTCORD_VERSION));
 		s, ok, err := serve.open(opt.serve);
 		if !ok {
 			serve.file_log(opt.serve, "Could not open the server file: %", err);

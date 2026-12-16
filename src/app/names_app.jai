@@ -147,7 +147,8 @@ names_lookup :: (anchor: [32]u8, path: string, expect: *[32]u8 = null, extra: *s
 	}
 	for trs.store.names array_add(*j.pins, .{it.anchor, copy_string(it.path), it.root});
 	if !j.hosts.count {
-		v.res, v.no_hosts, v.pending = .Not_Found, true, false;
+		v.res = .Not_Found;
+		v.no_hosts, v.pending = true, false;
 		names_job_free(j);
 		return v;
 	}

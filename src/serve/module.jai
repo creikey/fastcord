@@ -37,6 +37,13 @@ mls :: #import "voice_mls";
 #load "signed.jai";
 
 ALPN :: "fc/1";
+ALPN2 :: "fc/2"; // Inside TLS, a post-quantum handshake replaces the signed login challenge (FEDERATED.md 16.6).
+// The protocol numbers this build speaks: 2 is fc/2. MIN_PROTO is the oldest it still serves. Both go out in SUITES_PATH,
+// and a client says its own in the login, so either side can say "ask its owner to update" instead of failing blind.
+PROTO :: 2;
+MIN_PROTO :: 1;
+// version is "fastcord/<version>" as the app set it (the build's version string), sent where proto goes.
+version: string = "fastcord/dev";
 HEARTBEAT_INTERVAL_MS :: 41_250;
 LOGIN_DEADLINE_S :: 10;
 // A member holds up to 3 connections (2 REST, 1 gateway), so this fits a household of several.
@@ -51,6 +58,8 @@ Server :: struct {
 	pin: [32]u8;     // BLAKE3 of the certificate: what invites carry and clients check.
 	spki: [32]u8;    // SHA-256 of the certificate's public key: curl's --pinnedpubkey, for webhooks.
 	ctx: *tls.SSL_CTX;
+	ctx_v1: *tls.SSL_CTX; // The same without fc/2: what legacy_login serves, as a build from before fc/2 would.
+	min_proto: int;       // Tests only: the oldest client protocol served; 0 means MIN_PROTO.
 	listener: *netio.Listener;
 	accept_thread: *Thread;
 	mu: locks.Mutex; // Guards conns and activities.
@@ -95,9 +104,20 @@ Server :: struct {
 	root: *Server_Root; // root.jai: null until ensure_root, and then invites name the root.
 }
 
+// Hs_State is what hs/1 leaves for hs/2 on the same connection: the set's private halves and the signed set, used once.
+Hs_State :: struct {
+	priv: suite2.Prekey_Private;
+	set: [suite2.SIGNED_PREKEY_SET_BYTES]u8;
+	client: string; // The client's "fastcord/<version>", in the default allocator.
+}
+
 Conn :: struct {
 	server: *Server;
 	tcp: *netio.Tcp;
+	fc2: bool;       // This connection negotiated ALPN fc/2.
+	hs: *Hs_State;   // Between hs/1 and hs/2.
+	bound: [32]u8;   // The token hash this connection proved it holds the session key of (hs/2 or bind); zero when none.
+	bind_tries: int;
 	s: netio.Stream;
 	thread: *Thread;
 	done: bool; // atomic; the thread has finished with s.
@@ -217,9 +237,10 @@ open :: (path: string) -> *Server, bool, error: string {
 	memcpy(k.data, key.data, 32);
 	s.pin = crypto.blake3(cert);
 	s.spki = crypto.sha256(p256_spki(cert));
-	s.ctx = tls.server_ctx(k, cert, ALPN, "http/1.1");
+	s.ctx = tls.server_ctx(k, cert, ALPN2, ALPN, "http/1.1");
+	s.ctx_v1 = tls.server_ctx(k, cert, ALPN, "http/1.1");
 	crypto.zero(k);
-	if !s.ctx { close(s); return null, false, "couldn't set up TLS"; }
+	if !s.ctx || !s.ctx_v1 { close(s); return null, false, "couldn't set up TLS"; }
 	return s, true, "";
 }
 
@@ -349,6 +370,69 @@ Login_Info :: struct {
 	sent2: bool;     // The login request carried the moved log.
 	pin: [32]u8;     // The certificate hash the connection was pinned to: the invite's, or the one the server's record names.
 	forked: bool;    // The server's record shows two histories (root invites only): nothing was sent.
+	server: string;  // The server's "fastcord/<version>", when it says (context.allocator).
+	bind: [32]u8;    // The key of an fc/2 session (has_bind): every connection that uses the token proves it holds this (tls.bind_mac).
+	has_bind: bool;
+}
+
+// login_fc2 is the member's half of the fc/2 handshake (hs_one and login are the server's), on the connection member_login
+// opened and already checked. The server's set must verify under the key its root's record names and carry its root, so a
+// server without that key, or another root's, is refused before anything is sent. Never on the UI thread: BLINCS signing.
+login_fc2 :: (session: *tls.Session, h: *http.H1_Conn, inv: Invite, sni: string, name: string, k2: *suite2.Keys2, log_update: []u8, recs: *Records) -> token: string, key: [32]u8, status: int, message: string {
+	none: [32]u8;
+	server_key, has_key := record_signing_key(recs, inv.root);
+	if !has_key return "", none, 0, "The server's record names no suite 2 key.";
+	round_trip :: (h: *http.H1_Conn, sni: string, path: string, body: string) -> http.Response, bool {
+		req := http.Request.{method = "POST", path = path, authority = sni, body = cast([]u8) body,
+			headers = .[.{"content-type", "application/json"}, .{"content-length", tprint("%", body.count)}]};
+		resp, err := http.h1_round_trip(h, req,, temp);
+		return resp, err == .None;
+	}
+	reply :: (resp: http.Response, field: string) -> string {
+		v, _ := etf.from_json(cast(string) resp.body,, temp);
+		f: etf.Value;
+		if v.kind == .Map f = etf.map_get(v.map, field);
+		return ifx f.kind == .String then f.s else "";
+	}
+	resp, ok := round_trip(h, sni, HS1_PATH, tprint("{\"proto\": %, \"client\": \"%\"}", PROTO, version));
+	if !ok return "", none, 0, "Couldn't reach the server.";
+	if resp.status != 200 return "", none, resp.status, copy_string(ifx reply(resp, "message") then reply(resp, "message") else "The server refused the login.");
+	signed_set, set_ok := base64_decode(reply(resp, "set"),, temp);
+	if !set_ok return "", none, 0, "The server's answer can't be read.";
+	set, valid := suite2.prekey_set_verify(cast([]u8) signed_set, server_key, unix_ms() / 1000);
+	if !valid || memcmp(set.owner_root.data, inv.root.data, 32) != 0 return "", none, 0, "The server doesn't hold the key its record names.";
+	shares, secrets, xok := suite2.exchange_start(*set);
+	if !xok return "", none, 0, "The server's key shares don't pass their checks.";
+	transcript, tok := hs_transcript(session, inv.root, k2.root, k2.signing_pub, cast([]u8) signed_set, shares_bytes(*shares));
+	if !tok return "", none, 0, "Couldn't reach the server.";
+	sig, sok := crypto.blincs_sign(k2.signing, k2.signing_pub, login_message2(transcript), k2.cache);
+	if !sok return "", none, 0, "Couldn't sign the login.";
+	sk := suite2.session_key(*secrets, transcript);
+	token_key, confirm := hs_keys(sk);
+	crypto.zero(sk);
+	b := etf.map_builder(12,, temp);
+	etf.map_put(*b, "bind", etf.vstring("root"));
+	etf.map_put(*b, "proto", etf.vint(PROTO));
+	etf.map_put(*b, "client", etf.vstring(version));
+	etf.map_put(*b, "root", etf.vstring(hex(k2.root,, temp)));
+	etf.map_put(*b, "signing_pub", etf.vstring(hex(k2.signing_pub,, temp)));
+	etf.map_put(*b, "log", etf.vstring(base64_encode(cast(string) log_update,, temp)));
+	etf.map_put(*b, "shares", etf.vstring(base64_encode(cast(string) shares_bytes(*shares),, temp)));
+	etf.map_put(*b, "sig", etf.vstring(base64_encode(cast(string) array_view(sig, 0, crypto.BLINCS_SIGNATURE_BYTES),, temp)));
+	etf.map_put(*b, "code", etf.vstring(inv.code));
+	etf.map_put(*b, "name", etf.vstring(name));
+	sb: String_Builder;
+	sb.allocator = temp;
+	etf.to_json(etf.vmap(etf.map_done(*b)), *sb);
+	resp, ok = round_trip(h, sni, HS2_PATH, builder_to_string(*sb,, temp));
+	if !ok return "", none, 0, "Couldn't reach the server.";
+	token := reply(resp, "token");
+	if resp.status != 200 || !token return "", none, resp.status, copy_string(ifx resp.status != 200 && reply(resp, "message") then reply(resp, "message") else "The server refused the login.");
+	// The server shows it derived the same key, so it held the private halves of the set its root signed.
+	got: [32]u8;
+	want := crypto.hmac_sha256(confirm, cast([]u8) HS_FINISHED);
+	if !unhex(reply(resp, "confirm"), got) || !crypto.constant_time_equal(got, want) return "", none, 0, "The server didn't prove it holds its key.";
+	return copy_string(token), token_key, 200, "";
 }
 
 SUITES_PATH :: "/api/v9/fc/suites";
@@ -390,12 +474,18 @@ member_login :: (inv: Invite, k: keys.Keypair, name: string, log_update: []u8 = 
 	tcp, derr := netio.dial_tcp(inv.host, inv.port);
 	if derr != .None return "", 0, "Couldn't reach the server.", info;
 	under := netio.tcp_stream(tcp);
-	session, _, terr := tls.connect(under, .{alpn = .[ALPN], server_name = sni, pin = pin});
+	// A server with a root and a client with suite 2 keys ask for fc/2 first: an old server takes fc/1 from the same
+	// list, so it needs no second connection.
+	alpn_list: [2]string;
+	alpn_list[0], alpn_list[1] = ALPN, "";
+	if inv.has_root && ready2 alpn_list[0], alpn_list[1] = ALPN2, ALPN;
+	session, _, terr := tls.connect(under, .{alpn = array_view(alpn_list, 0, ifx alpn_list[1] then 2 else 1), server_name = sni, pin = pin});
 	if !session {
 		netio.close(under);
 		return "", 0, ifx terr == .Untrusted_Certificate then "The server's certificate doesn't match the invite." else "Couldn't reach the server.", info;
 	}
 	defer tls.close(session);
+	fc2 := tls.negotiated_alpn(session) == ALPN2;
 	h: http.H1_Conn;
 	http.h1_init(*h, tls.stream(session),, temp);
 	defer http.h1_destroy(*h, false);
@@ -406,11 +496,26 @@ member_login :: (inv: Invite, k: keys.Keypair, name: string, log_update: []u8 = 
 		list: etf.Value;
 		if resp.status == 200 && v.kind == .Map list = etf.map_get(v.map, "login");
 		if list.kind == .List for list.list if it.kind == .Int && it.i == 2 info.v2_server = true;
+		// A server that needs a newer fastcord than ours says so plainly (FEDERATED.md 16.9); an older one says nothing.
+		if resp.status == 200 && v.kind == .Map {
+			lowest, _ := etf.map_get(v.map, "min_proto");
+			sname, _ := etf.map_get(v.map, "server");
+			if lowest.kind == .Int && lowest.i > PROTO return "", 426, tprint("This server runs %. Update fastcord to join it.", ifx sname.kind == .String && sname.s.count <= 64 then sname.s else "a newer fastcord"), info;
+			if sname.kind == .String && sname.s.count <= 64 info.server = copy_string(sname.s);
+		}
 	}
 	use2 := ready2 && info.v2_server;
 	if !use2 && moved_seen return "", 0, ifx ready2 then "This server took our new keys before and now only asks for the old ones: refused, since that could be a downgrade." else "This server has our new keys on record, which aren't ready yet.", info;
 	send_log := ifx !use2 && ready2 then v1_update else log_update;
 	info.sent2 = use2;
+	if fc2 && use2 && recs {
+		token, key, status, message := login_fc2(session, *h, inv, sni, name, k2, log_update, recs);
+		if status == 200 {
+			info.bind, info.has_bind = key, true;
+			bind_remember(token, key);
+		}
+		return token, status, message, info;
+	}
 	msg, ok := login_message_bind(session, ifx inv.has_root then cast([]u8) inv.root else cast([]u8) inv.id);
 	if !ok return "", 0, "Couldn't reach the server.", info;
 	sig: []u8;
@@ -518,6 +623,7 @@ stop :: (s: *Server) {
 
 close :: (s: *Server) {
 	if s.ctx tls.SSL_CTX_free(s.ctx);
+	if s.ctx_v1 tls.SSL_CTX_free(s.ctx_v1);
 	if s.root {
 		suite2.free_keys2(*s.root.keys);
 		auth.free_log(*s.root.log);
@@ -561,7 +667,7 @@ CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, root BLOB UNIQUE NOT NULL, signing_pub BLOB NOT NULL, name TEXT NOT NULL, left INTEGER NOT NULL DEFAULT 0, banned INTEGER NOT NULL DEFAULT 0, ban_reason TEXT, joined_name TEXT, avatar TEXT, avatar_type TEXT, avatar_data BLOB);
 CREATE TABLE IF NOT EXISTS fc_chains(id BLOB PRIMARY KEY, user INTEGER NOT NULL, record BLOB NOT NULL, made INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS fc_sigs(message INTEGER PRIMARY KEY, chain BLOB NOT NULL, q INTEGER NOT NULL, sig BLOB NOT NULL, nonce INTEGER NOT NULL, edit INTEGER NOT NULL DEFAULT 0);
-CREATE TABLE IF NOT EXISTS sessions(token_hash BLOB PRIMARY KEY, user INTEGER NOT NULL REFERENCES users(id));
+CREATE TABLE IF NOT EXISTS sessions(token_hash BLOB PRIMARY KEY, user INTEGER NOT NULL REFERENCES users(id), bind BLOB);
 CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user);
 CREATE TABLE IF NOT EXISTS uploads(token TEXT PRIMARY KEY, user INTEGER NOT NULL, channel INTEGER NOT NULL, filename TEXT NOT NULL, size INTEGER NOT NULL,
 	content_type TEXT NOT NULL, created INTEGER NOT NULL, width INTEGER NOT NULL DEFAULT 0, height INTEGER NOT NULL DEFAULT 0, data BLOB);
@@ -677,7 +783,7 @@ JSON_HEADERS :: http.Header.[.{"Content-Type", "application/json"}];
 // named name. With a log, the signing key must be the one the identity's authority history names. The server
 // keeps the longest history it verified per root (meta "authority/<root>"), so a rollback to older keys, and
 // a proof-only login with a key since rotated away, are refused.
-login :: (c: *Conn, session: *tls.Session, req: http.Request) -> bool {
+login :: (c: *Conn, session: *tls.Session, req: http.Request, hs := false) -> bool {
 	s := c.server;
 	if c.login_tried || limited(c, .Login) return rate_limited(c);
 	c.login_tried = true;
@@ -686,6 +792,18 @@ login :: (c: *Conn, session: *tls.Session, req: http.Request) -> bool {
 	field :: (name: string) -> string #expand {
 		f, _ := etf.map_get(`v.map, name);
 		return ifx f.kind == .String then f.s else "";
+	}
+	// A client older than this server still serves (min_proto) gets the plain sentence instead of a bare refusal.
+	if !client_proto_ok(s, v) return json_error(c, 426, 0, "This server runs a newer fastcord than yours. Update fastcord to join it.");
+	// fc/2: the handshake hs/1 began. It is used once, whatever comes of it.
+	state := c.hs;
+	c.hs = null;
+	defer if state { free(state.client); free(state); }
+	shares: suite2.Shares;
+	if hs {
+		shares_text, shares_ok := base64_decode(field("shares"),, temp);
+		if !state || !s.root || !shares_ok || shares_text.count != suite2.SHARES_BYTES return json_error(c, 400, 50035, "Invalid Form Body");
+		memcpy(*shares, shares_text.data, suite2.SHARES_BYTES);
 	}
 	root, pub: [32]u8;
 	pub2: [crypto.BLINCS_PUBLIC_BYTES]u8; // A suite 2 identity's BLINCS signing key, 96 hex digits instead of 64.
@@ -707,7 +825,16 @@ login :: (c: *Conn, session: *tls.Session, req: http.Request) -> bool {
 	// A login that names the root binds that, not the server ID (an invite that carried the root has no ID).
 	by_root := field("bind") == "root";
 	if by_root && !s.root return json_error(c, 400, 50035, "Invalid Form Body");
-	msg, has_msg := login_message_bind(session, ifx by_root then cast([]u8) s.root.keys.root else cast([]u8) s.id);
+	msg: []u8;
+	has_msg: bool;
+	if hs {
+		// The client signs the whole exchange: this connection's exporter, the server's root, the set it answered and
+		// its own shares (hs_transcript). A signature made on another connection or for another root doesn't verify.
+		if !suite2_login return json_error(c, 400, 50035, "Invalid Form Body");
+		msg, has_msg = hs_transcript(session, s.root.keys.root, root, pub2, state.set, shares_bytes(*shares));
+	} else {
+		msg, has_msg = login_message_bind(session, ifx by_root then cast([]u8) s.root.keys.root else cast([]u8) s.id);
+	}
 	if !has_msg return json_error(c, 401, 0, "401: Unauthorized");
 	signed_ok := ifx suite2_login then crypto.blincs_verify(pub2, login_message2(msg), cast([]u8) sig) else crypto.slhdsa_verify(pub, LOGIN_CONTEXT, msg, cast([]u8) sig);
 	if !signed_ok return json_error(c, 401, 0, "401: Unauthorized");
@@ -737,6 +864,15 @@ login :: (c: *Conn, session: *tls.Session, req: http.Request) -> bool {
 
 	token: [32]u8;
 	crypto.random_bytes(token);
+	token_key, confirm: [32]u8;
+	if hs {
+		secrets, secrets_ok := suite2.exchange_finish(*state.priv, *shares);
+		crypto.zero(*state.priv);
+		if !secrets_ok return json_error(c, 401, 0, "401: Unauthorized");
+		sk := suite2.session_key(*secrets, msg);
+		token_key, confirm = hs_keys(sk);
+		crypto.zero(sk);
+	}
 	hello: etf.Value;
 	{
 		locks.guard(*s.db_mu);
@@ -794,6 +930,7 @@ login :: (c: *Conn, session: *tls.Session, req: http.Request) -> bool {
 		if user && keep_update && !meta_put(s, authority_key, update) user = 0;
 		token_hash := crypto.blake3(token);
 		if user && !sqlite.run(s.db, "INSERT INTO sessions(token_hash, user) VALUES(?, ?);", cast([]u8) token_hash, user) user = 0;
+		if user && hs && !sqlite.run(s.db, "UPDATE sessions SET bind = ? WHERE token_hash = ?;", cast([]u8) token_key, cast([]u8) token_hash) user = 0;
 		// Every start of a client logs in afresh and never reuses its token, so only a member's newest
 		// sessions stay.
 		if user && !sqlite.run(s.db, tprint("DELETE FROM sessions WHERE user = ?1 AND rowid NOT IN (SELECT rowid FROM sessions WHERE user = ?1 ORDER BY rowid DESC LIMIT %);", MAX_SESSIONS), user) user = 0;
@@ -803,15 +940,134 @@ login :: (c: *Conn, session: *tls.Session, req: http.Request) -> bool {
 	}
 	atomic_store(*c.authed, true);
 	if hello.kind == .Map broadcast(s, "MESSAGE_CREATE", hello);
+	if hs {
+		// Only the member who made the exchange has this key: this connection is the session's first bound one.
+		c.bound = crypto.blake3(token);
+		return respond(c, 200, tprint("{\"token\": \"%\", \"confirm\": \"%\"}", hex(token,, temp), hex(crypto.hmac_sha256(confirm, cast([]u8) HS_FINISHED),, temp)));
+	}
 	body := tprint("{\"token\": \"%\"}", hex(token,, temp));
 	return respond(c, 200, body);
+}
+
+// ---- The fc/2 handshake (FEDERATED.md 16.6) ----
+//
+// Inside TLS, under ALPN fc/2, the members' login is an interactive version of 16.3's exchange, with the server as the
+// side that holds the signed set (Bob) and the member as the side that starts (Alice):
+//   hs/1  client -> server  {proto, client}
+//         server -> client  {proto, server, set}: a fresh set of X25519, ML-KEM-1024 and HQC-256 shares, signed with the
+//                           BLINCS-128 key the server's root log names, good for HS_SET_SECONDS.
+//   hs/2  client -> server  the login's fields, no `sig` over a challenge but over the whole transcript (hs_transcript),
+//                           and `shares`, the client's encapsulations to that set.
+//         server -> client  {token, confirm}: confirm shows the server derived the session key, so a client that sees it
+//                           knows the server holds the private halves of a set its root signed.
+// The token is bound to that session: the server keeps token_key = HKDF(SK, "fc2 token"), and every other connection
+// proves it holds it (bind) before the token opens anything there. A token copied from memory or a log opens nothing.
+HS1_PATH :: "/api/v9/fc/hs/1";
+HS2_PATH :: "/api/v9/fc/hs/2";
+BIND_PATH :: "/api/v9/fc/bind";
+HS_CONTEXT :: "fastcord 2026-12-16 fc/2 handshake v1";
+HS_EXPORTER :: "EXPORTER-fastcord-fc2";
+HS_FINISHED :: "fc2 server finished";
+HS_SET_SECONDS :: 120;
+
+// client_proto_ok: a client that sends no protocol number is protocol 1. One below what this server still serves is told to
+// update, in words, instead of getting a refusal it can't explain.
+client_proto_ok :: (s: *Server, v: etf.Value) -> bool {
+	proto: etf.Value;
+	if v.kind == .Map proto = etf.map_get(v.map, "proto");
+	mine := ifx proto.kind == .Int then proto.i else 1;
+	return mine >= ifx s.min_proto then s.min_proto else MIN_PROTO;
+}
+
+shares_bytes :: (sh: *suite2.Shares) -> []u8 { return .{suite2.SHARES_BYTES, cast(*u8) sh}; }
+
+// hs_transcript frames what the client signs and both sides derive the session key from: this connection's exporter, the
+// ALPN, the server's root, the client's root and signing key, the signed set and the client's shares. No two different
+// lists make the same bytes (suite2.transcript_field).
+hs_transcript :: (session: *tls.Session, server_root: [32]u8, client_root: [32]u8, signing_pub: []u8, set: []u8, shares: []u8) -> []u8, bool {
+	ex: [32]u8;
+	if !tls.exporter(session, HS_EXPORTER, server_root, ex) return .[], false;
+	t: [..]u8;
+	t.allocator = temp;
+	suite2.transcript_field(*t, cast([]u8) HS_CONTEXT);
+	suite2.transcript_field(*t, ex);
+	suite2.transcript_field(*t, cast([]u8) ALPN2);
+	suite2.transcript_field(*t, server_root);
+	suite2.transcript_field(*t, client_root);
+	suite2.transcript_field(*t, signing_pub);
+	suite2.transcript_field(*t, set);
+	suite2.transcript_field(*t, shares);
+	return t, true;
+}
+
+// hs_keys derives what each side keeps of the session key: the token's key, and the confirmation key.
+hs_keys :: (sk: [suite2.SESSION_KEY_BYTES]u8) -> token_key: [32]u8, confirm: [32]u8 {
+	salt: [64]u8;
+	a, b: [32]u8;
+	ok := crypto.hkdf_sha512(salt, sk, cast([]u8) "fc2 token", a);
+	ok2 := crypto.hkdf_sha512(salt, sk, cast([]u8) "fc2 confirm", b);
+	assert(ok && ok2);
+	return a, b;
+}
+
+// POST hs/1: answer with a fresh signed set. The set's private halves wait in c.hs for hs/2. Costs a key generation and a
+// BLINCS signature, so a connection gets one and a rate-limited address few.
+hs_one :: (c: *Conn, req: http.Request) -> bool {
+	s := c.server;
+	if !s.root || c.hs || limited(c, .Login) return rate_limited(c);
+	v, err := etf.from_json(cast(string) req.body,, temp);
+	if err != .None || v.kind != .Map return json_error(c, 400, 50035, "Invalid Form Body");
+	if !client_proto_ok(s, v) return json_error(c, 426, 0, "This server runs a newer fastcord than yours. Update fastcord to join it.");
+	client, _ := etf.map_get(v.map, "client");
+	st := New(Hs_State);
+	set, priv := suite2.prekey_set_generate(s.root.keys.root, cast(u64) snowflake(s), unix_ms() / 1000 + HS_SET_SECONDS);
+	signed, ok := suite2.prekey_set_sign(*set, s.root.keys.signing, s.root.keys.signing_pub, s.root.keys.cache);
+	if !ok { free(st); return json_error(c, 500, 0, "500: Internal Server Error"); }
+	memcpy(st.set.data, signed.data, signed.count);
+	array_free(signed);
+	st.priv = priv;
+	crypto.zero(*priv);
+	st.client = copy_string(ifx client.kind == .String && client.s.count <= 64 then client.s else "");
+	c.hs = st;
+	return respond(c, 200, tprint("{\"proto\": %, \"server\": \"%\", \"set\": \"%\"}", PROTO, version, base64_encode(cast(string) st.set,, temp)));
+}
+
+// POST bind: show this connection holds a bound session's key, with the token in the header and a MAC of this connection's
+// exporter in the body. A few wrong tries end the connection.
+bind :: (c: *Conn, session: *tls.Session, req: http.Request) -> bool {
+	s := c.server;
+	if c.bind_tries >= 3 || !s.root return false;
+	c.bind_tries += 1;
+	token, _ := http.header_get(req.headers, "authorization");
+	t, mac: [32]u8;
+	v, err := etf.from_json(cast(string) req.body,, temp);
+	f: etf.Value;
+	if err == .None && v.kind == .Map f = etf.map_get(v.map, "mac");
+	if !unhex(token, t) || f.kind != .String || !unhex(f.s, mac) return json_error(c, 401, 0, "401: Unauthorized");
+	h := crypto.blake3(t);
+	key: [32]u8;
+	has_key := false;
+	{
+		locks.guard(*s.db_mu);
+		st := sqlite.prepare(s.db, "SELECT bind FROM sessions WHERE token_hash = ?;");
+		defer sqlite.finalize(st);
+		sqlite.bind(st, 1, cast([]u8) h);
+		if sqlite.step(st) == .Row {
+			b := sqlite.col_blob(st, 0);
+			if b.count == 32 { memcpy(key.data, b.data, 32); has_key = true; }
+		}
+	}
+	want, ok := tls.bind_mac(session, key, s.root.keys.root);
+	if !has_key || !ok || !crypto.constant_time_equal(want, mac) return json_error(c, 401, 0, "401: Unauthorized");
+	c.bound = h;
+	return respond(c, 204);
 }
 
 // POST /api/v9/auth/logout: a client that quits ends its session, so the token stops working at once.
 logout :: (c: *Conn, req: http.Request) -> bool {
 	token, _ := http.header_get(req.headers, "authorization");
 	t: [32]u8;
-	if !unhex(token, t) return json_error(c, 401, 0, "401: Unauthorized");
+	if !unhex(token, t) || !session_user(c, token) return json_error(c, 401, 0, "401: Unauthorized");
 	h := crypto.blake3(t);
 	locks.guard(*c.server.db_mu);
 	sqlite.run(c.server.db, "DELETE FROM sessions WHERE token_hash = ?;", cast([]u8) h);
@@ -950,11 +1206,14 @@ serve_conn :: (c: *Conn) {
 	// (a read timing out) would otherwise get no reply and no close until its own timeout.
 	defer netio.shutdown(netio.tcp_stream(c.tcp));
 	if c.server.proxy_protocol && !proxy_header_read(c) return;
-	session, _, _ := tls.accept(c.s, c.server.ctx, none_ok = true);
+	defer if c.hs { free(c.hs.client); free(c.hs); }
+	session, _, _ := tls.accept(c.s, ifx c.server.legacy_login then c.server.ctx_v1 else c.server.ctx, none_ok = true);
 	if !session return;
 	c.s = tls.stream(session);
 	// Anything but fastcord (curl, CI runners, monitoring) reaches webhooks and nothing else, by any name.
-	plain := tls.negotiated_alpn(session) != ALPN;
+	alpn := tls.negotiated_alpn(session);
+	c.fc2 = alpn == ALPN2;
+	plain := alpn != ALPN && !c.fc2;
 	name := tls.server_name(session);
 	if name && name != id_hex(c.server) && !(c.server.root && name == root_hex(c.server)) && !plain return;
 
@@ -999,9 +1258,21 @@ conn_requests :: (c: *Conn, session: *tls.Session, plain: bool) {
 			if !login(c, session, req) return;
 			continue;
 		}
+		if req.method == "POST" && c.fc2 && session && req.path == HS1_PATH {
+			if !hs_one(c, req) return;
+			continue;
+		}
+		if req.method == "POST" && c.fc2 && session && req.path == HS2_PATH {
+			if !login(c, session, req, true) return;
+			continue;
+		}
+		if req.method == "POST" && c.fc2 && session && req.path == BIND_PATH {
+			if !bind(c, session, req) return;
+			continue;
+		}
 		if req.method == "GET" && req.path == SUITES_PATH && !c.server.legacy_login {
 			// What a client reads before it logs in: which suites' logins this server takes (FEDERATED.md 16.9).
-			respond(c, 200, "{\"login\": [1, 2]}");
+			respond(c, 200, tprint("{\"login\": [1, 2], \"proto\": %, \"min_proto\": %, \"server\": \"%\", \"fc2\": %}", PROTO, ifx c.server.min_proto then c.server.min_proto else MIN_PROTO, version, c.fc2 && c.server.root != null));
 			continue;
 		}
 		if req.method == "GET" && req.path == RECORD_PATH {
@@ -1795,10 +2066,12 @@ session_user :: (c: *Conn, token: string) -> id: s64, name: string {
 	if !unhex(token, t) return 0, "";
 	h := crypto.blake3(t);
 	locks.guard(*s.db_mu);
-	st := sqlite.prepare(s.db, "SELECT u.id, u.name FROM sessions s JOIN users u ON u.id = s.user WHERE s.token_hash = ?;");
+	st := sqlite.prepare(s.db, "SELECT u.id, u.name, s.bind IS NOT NULL FROM sessions s JOIN users u ON u.id = s.user WHERE s.token_hash = ?;");
 	defer sqlite.finalize(st);
 	sqlite.bind(st, 1, cast([]u8) h);
 	if sqlite.step(st) != .Row return 0, "";
+	// A session made by the fc/2 handshake works only on a connection that proved it holds the session's key (FEDERATED.md 16.6).
+	if sqlite.col_int(st, 2) != 0 && (!c.fc2 || !crypto.constant_time_equal(c.bound, h)) return 0, "";
 	atomic_store(*c.authed, true);
 	return sqlite.col_int(st, 0), copy_string(sqlite.col_text(st, 0 + 1),, temp);
 }

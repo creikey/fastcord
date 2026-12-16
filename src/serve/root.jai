@@ -434,6 +434,20 @@ record_state :: (recs: *Records, root: [32]u8) -> pin: [32]u8, address: string, 
 	return st.certificate, copy_string(address,, temp), l.view.checkpoint.expiry, true;
 }
 
+// record_signing_key is the BLINCS-128 key the newest history held for root names: what the server signs its fc/2 set with.
+record_signing_key :: (recs: *Records, root: [32]u8) -> [crypto.BLINCS_PUBLIC_BYTES]u8, bool {
+	k: [crypto.BLINCS_PUBLIC_BYTES]u8;
+	locks.guard(*recs.mu);
+	e := witness.find(*recs.w, root);
+	if !e || !e.update.count return k, false;
+	l, ok := auth.load(root, e.update);
+	if !ok return k, false;
+	defer auth.free_log(*l);
+	if !l.view.state.has2 return k, false;
+	memcpy(k.data, l.view.state.key2[0].data, k.count);
+	return k, true;
+}
+
 // fetch_record dials host:port and reads the server's record. It doesn't check the server's certificate: the record
 // proves itself against the root (observe checks every signature), and the connection that follows is pinned to
 // the hash it names, so whoever answers here learns nothing a stranger couldn't. pin, if known, is tried first.

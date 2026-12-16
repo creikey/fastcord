@@ -481,7 +481,7 @@ gateway_connect :: (g: *Gateway) {
 	ok: bool;
 	if hosted {
 		host, path = c.cfg.hosted.server_id, GATEWAY_QUERY_PLAIN;
-		stream, ok = dial_hosted(c.cfg.hosted);
+		stream, ok = dial_hosted(c.cfg.hosted, client_token(c));
 	} else {
 		stream, _, ok = dial_tls_stream(host, .["http/1.1"]);
 	}
