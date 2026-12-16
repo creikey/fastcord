@@ -16,6 +16,7 @@ Hosted_Server :: struct {
 	retry_at: float64; // When a failed login of a joined server is tried again; 0 when none is due.
 	key_root: string;  // The keypair (root, hex) chosen for this server in Settings > Keys; "" for the default.
 	forget: bool;      // Remove Server: dropped, without contacting it, once a login in flight ends.
+	fc2_seen: bool;    // This server did the fc/2 login: it is never logged in to without it. Kept in settings.json beside moved_seen.
 	moved_seen: bool;  // This server has seen our suite 2 log: it is never sent a v1 login again (FEDERATED.md 16.9). Kept in settings.json.
 	pin: [32]u8;       // The certificate hash to connect under: the invite's, or the one the server's record names (set by the login thread).
 	bind: [32]u8;      // The key of the fc/2 session the login made (has_bind), which each connection proves before it uses the token.
@@ -188,7 +189,7 @@ on_forked_server :: () -> bool {
 
 // hosted_join adds a server by invite and logs in on a thread. False, with the reason, on a bad invite
 // or one already joined.
-hosted_join :: (url: string, moved_seen := false) -> bool, string {
+hosted_join :: (url: string, moved_seen := false, fc2_seen := false) -> bool, string {
 	inv, ok := serve.parse_invite(url);
 	if !ok return false, L("That isn't a valid fastcord invite.");
 	for hosted if it.inv.id_hex == inv.id_hex return false, L("You're already in that server.");
@@ -197,6 +198,7 @@ hosted_join :: (url: string, moved_seen := false) -> bool, string {
 	h := New(Hosted_Server);
 	h.invite = copy_string(url);
 	h.moved_seen = moved_seen;
+	h.fc2_seen = fc2_seen;
 	h.inv = serve.parse_invite(h.invite);
 	me := "";
 	if app.discord && app.discord.store.ready me = dc.user_name(*app.discord.store, app.discord.store.me);
@@ -355,7 +357,9 @@ hosted_invites :: () -> []string {
 
 // names: each server's last known name by server ID, drawn while it is down.
 hosted_restore :: (invites: []string, names: *Table(string, string), moved: *Table(string, string) = null) {
-	for invites if hosted_join(it, moved != null && table_find_pointer(moved, serve.parse_invite(it).id_hex) != null) {
+	for invites {
+		seen := ifx moved then table_find_pointer(moved, serve.parse_invite(it).id_hex) else null;
+		if !hosted_join(it, seen != null, seen != null && seen.* == "2f") continue;
 		h := hosted[hosted.count - 1];
 		h.joined = true;
 		title := table_find_pointer(names, h.inv.id_hex);
@@ -374,7 +378,7 @@ hosted_keys_restore :: (chosen: *Table(string, string)) {
 hosted_moved_snapshot :: () -> Table(string, string) {
 	out: Table(string, string);
 	out.allocator = temp;
-	for hosted if it.moved_seen && !it.forget table_set(*out, it.inv.id_hex, "2");
+	for hosted if it.moved_seen && !it.forget table_set(*out, it.inv.id_hex, ifx it.fc2_seen then "2f" else "2");
 	return out;
 }
 
@@ -628,11 +632,12 @@ hosted_login :: (h: *Hosted_Server) {
 				h.error = copy_string(L("This identity's authority log can't be read. See Settings > Keys."));
 				break;
 			}
-			token, status, message, info := serve.member_login(h.inv, k, h.name, ifx k2 then update else v1_update, k2, v1_update, h.moved_seen, *hosted_recs);
+			token, status, message, info := serve.member_login(h.inv, k, h.name, ifx k2 then update else v1_update, k2, v1_update, h.moved_seen, *hosted_recs, h.fc2_seen);
 			h.pin, h.forked = info.pin, info.forked;
 			h.bind, h.has_bind = info.bind, info.has_bind;
 			h.token, h.status, h.error = token, status, copy_string(message);
 			if info.sent2 h.moved_seen = true;
+			if info.fc2 h.fc2_seen = true;
 			if status == 200 && k2 && h.inv.has_root && update.count {
 				// A chain of LMS keys for this server, filed with it so others can check what we post (seconds: the key tree).
 				sg := hosted_new_chain(h, k2, update, token);

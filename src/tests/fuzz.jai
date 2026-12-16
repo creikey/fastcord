@@ -136,6 +136,7 @@ TARGETS :: Target.[
 	.{"fingerprint", run_fingerprint, "\x01", "", .Bytes},
 	.{"directory_bundle", run_directory_bundle, "\x01", "", .Bytes},
 	.{"hosted_root", run_hosted_root, "\x01", "", .Bytes},
+	.{"fc2_handshake", run_fc2_handshake, "\x01", "", .Bytes},
 ];
 
 oracle :: (ok: bool, what: string, args: ..Any) {
@@ -813,6 +814,42 @@ run_hosted_root :: (data: []u8) {
 }
 
 hex_of :: (b: []u8) -> string { return serve.hex(b); }
+
+// The fc/2 handshake's parsers (serve.hs1_parse, login_parse, bind_parse), which need no TLS session. The first byte picks one;
+// the rest is raw text, or damage overlaid on a good body so the accepting path stays reachable.
+fc2_bases: [3]string;
+run_fc2_handshake :: (data: []u8) {
+	if !data.count return;
+	if !fc2_bases[0] {
+		id: [32]u8;
+		for 0..31 id[it] = xx (it + 1);
+		h := hex_of(id);
+		shares := base64_encode(cast(string) NewArray(suite2.SHARES_BYTES, u8,, temp));
+		fc2_bases[0] = copy_string("{\"proto\": 2, \"client\": \"fastcord/1.2.3\"}",, context.default_allocator);
+		fc2_bases[1] = copy_string(tprint("{\"proto\": 2, \"root\": \"%\", \"signing_pub\": \"%\", \"proof\": [\"%\", \"%\"], \"sig\": \"AAAA\", \"shares\": \"%\", \"name\": \"Zed\", \"code\": \"abc\", \"bind\": \"root\"}", h, h, h, h, shares),, context.default_allocator);
+		fc2_bases[2] = copy_string(tprint("{\"mac\": \"%\"}", h),, context.default_allocator);
+	}
+	which := data[0] % 3;
+	rest := array_view(data, 1, data.count - 1);
+	body := cast(string) ifx data[0] / 3 % 2 == 0 then rest else overlay(cast([]u8) fc2_bases[which], rest);
+	if which == 0 {
+		r, ok := serve.hs1_parse(body);
+		if took("hs1", ok) oracle(r.client.count <= 64, "fc2: a client name over 64 bytes was kept");
+	} else if which == 1 {
+		hs := data[0] / 6 % 2 == 0;
+		r, ok := serve.login_parse(body, hs);
+		took("login_json", r.json);
+		if took("login", ok) {
+			oracle(r.json, "fc2: a login parsed without being JSON");
+			oracle(!r.suite2_login || r.update.count > 0, "fc2: a suite 2 login parsed with no log");
+		}
+	} else {
+		_, _, ok := serve.bind_parse(hex_of(.[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]), body);
+		took("bind", ok);
+		_, _, ok = serve.bind_parse(body, fc2_bases[2]);
+		took("bind_token", ok);
+	}
+}
 
 	identity_setup();
 	s := *identity_base;

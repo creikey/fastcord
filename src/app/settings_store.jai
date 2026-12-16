@@ -100,7 +100,7 @@ Persisted :: struct {
 	hosted_names: Table(string, string); // self-hosted server ID (hex) -> its name, shown while it is down
 	default_key: string; // Settings > Keys: the root (hex) of the keypair new servers use
 	hosted_keys: Table(string, string); // self-hosted server ID (hex) -> the root (hex) of the keypair it logs in with
-	hosted_moved: Table(string, string); // self-hosted server ID (hex) -> "2" once it saw our suite 2 log: no v1 login to it again
+	hosted_moved: Table(string, string); // self-hosted server ID (hex) -> "2" once it saw our suite 2 log (no v1 login to it again), "2f" once it also did fc/2 (no login without it)
 	hosted_records: Table(string, string); // server root (hex) -> base64 of the newest authority log held for it, so a rollback is refused after a restart
 	hosted_forks: Table(string, string); // server root (hex) -> base64 of the conflicting log, when it showed two histories
 	directory_floors: Table(string, string); // root (hex) -> the highest key directory bundle seq seen for it, so an older copy is refused (directory.jai)

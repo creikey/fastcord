@@ -139,7 +139,15 @@ main :: () {
 	check(ost == 200 && !oinfo.has_bind && !oinfo.v2_server, tprint("a new client on an old server falls back to v1: % %", ost, omsg));
 	s.legacy_login = false;
 	_, ost, omsg, oinfo = serve.member_login(inv2, wk, "Wes", full, *wk2, v1, false, recs = *recs);
-	check(ost == 200 && oinfo.has_bind && oinfo.v2_server, tprint("and over fc/2 once the server takes it: % %", ost, omsg));
+	check(ost == 200 && oinfo.has_bind && oinfo.v2_server && oinfo.fc2, tprint("and over fc/2 once the server takes it: % %", ost, omsg));
+
+	// A server that did fc/2 is never logged in to without it, as a forged certificate that offers only fc/1 would make the client do.
+	s.legacy_login = true;
+	_, ost, omsg, oinfo = serve.member_login(inv2, wk, "Wes", full, *wk2, v1, true, recs = *recs, fc2_seen = true);
+	check(ost == 0 && contains(omsg, "downgrade") && !oinfo.sent2, tprint("a server that did fc/2 offering only fc/1 is refused: % %", ost, omsg));
+	s.legacy_login = false;
+	_, ost, omsg, oinfo = serve.member_login(inv2, wk, "Wes", full, *wk2, v1, true, recs = *recs, fc2_seen = true);
+	check(ost == 200 && oinfo.fc2, tprint("and logs in when it offers fc/2: % %", ost, omsg));
 
 	// A server that no longer serves old clients says so in words, and a client that needs a newer server says so too.
 	s.min_proto = serve.PROTO;

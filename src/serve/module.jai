@@ -373,6 +373,7 @@ Login_Info :: struct {
 	server: string;  // The server's "fastcord/<version>", when it says (context.allocator).
 	bind: [32]u8;    // The key of an fc/2 session (has_bind): every connection that uses the token proves it holds this (tls.bind_mac).
 	has_bind: bool;
+	fc2: bool;       // The login went through the fc/2 handshake.
 }
 
 // login_fc2 is the member's half of the fc/2 handshake (hs_one and login are the server's), on the connection member_login
@@ -458,7 +459,7 @@ SUITES_PATH :: "/api/v9/fc/suites";
 // An invite that names a root (inv.has_root, FEDERATED.md 14) needs recs: the server's record is read first, checked
 // against the root and held there, and its certificate hash is what the connection is pinned to. A server whose record
 // shows two histories is refused (info.forked) with status 0. info.pin is the hash the connection used.
-member_login :: (inv: Invite, k: keys.Keypair, name: string, log_update: []u8 = .[], k2: *suite2.Keys2 = null, v1_update: []u8 = .[], moved_seen := false, recs: *Records = null) -> token: string, status: int, message: string, info: Login_Info {
+member_login :: (inv: Invite, k: keys.Keypair, name: string, log_update: []u8 = .[], k2: *suite2.Keys2 = null, v1_update: []u8 = .[], moved_seen := false, recs: *Records = null, fc2_seen := false) -> token: string, status: int, message: string, info: Login_Info {
 	info: Login_Info;
 	ready2 := k2 != null && k2.cache.count == crypto.BLINCS_CACHE_BYTES && log_update.count > 0;
 	pin := inv.pin;
@@ -486,6 +487,8 @@ member_login :: (inv: Invite, k: keys.Keypair, name: string, log_update: []u8 = 
 	}
 	defer tls.close(session);
 	fc2 := tls.negotiated_alpn(session) == ALPN2;
+	// A server that did fc/2 before is never logged in to without it: a forged certificate could otherwise offer only fc/1.
+	if fc2_seen && !fc2 return "", 0, "This server used the newer login before and now only offers the old one: refused, since that could be a downgrade.", info;
 	h: http.H1_Conn;
 	http.h1_init(*h, tls.stream(session),, temp);
 	defer http.h1_destroy(*h, false);
@@ -512,6 +515,7 @@ member_login :: (inv: Invite, k: keys.Keypair, name: string, log_update: []u8 = 
 		token, key, status, message := login_fc2(session, *h, inv, sni, name, k2, log_update, recs);
 		if status == 200 {
 			info.bind, info.has_bind = key, true;
+			info.fc2 = true;
 			bind_remember(token, key);
 		}
 		return token, status, message, info;
@@ -787,43 +791,18 @@ login :: (c: *Conn, session: *tls.Session, req: http.Request, hs := false) -> bo
 	s := c.server;
 	if c.login_tried || limited(c, .Login) return rate_limited(c);
 	c.login_tried = true;
-	v, err := etf.from_json(cast(string) req.body,, temp);
-	if err != .None || v.kind != .Map return json_error(c, 400, 50035, "Invalid Form Body");
-	field :: (name: string) -> string #expand {
-		f, _ := etf.map_get(`v.map, name);
-		return ifx f.kind == .String then f.s else "";
-	}
+	r, parsed := login_parse(cast(string) req.body, hs);
+	if !r.json return json_error(c, 400, 50035, "Invalid Form Body");
 	// A client older than this server still serves (min_proto) gets the plain sentence instead of a bare refusal.
-	if !client_proto_ok(s, v) return json_error(c, 426, 0, "This server runs a newer fastcord than yours. Update fastcord to join it.");
+	if !client_proto_ok(s, r.proto) return json_error(c, 426, 0, "This server runs a newer fastcord than yours. Update fastcord to join it.");
 	// fc/2: the handshake hs/1 began. It is used once, whatever comes of it.
 	state := c.hs;
 	c.hs = null;
 	defer if state { free(state.client); free(state); }
-	shares: suite2.Shares;
-	if hs {
-		shares_text, shares_ok := base64_decode(field("shares"),, temp);
-		if !state || !s.root || !shares_ok || shares_text.count != suite2.SHARES_BYTES return json_error(c, 400, 50035, "Invalid Form Body");
-		memcpy(*shares, shares_text.data, suite2.SHARES_BYTES);
-	}
-	root, pub: [32]u8;
-	pub2: [crypto.BLINCS_PUBLIC_BYTES]u8; // A suite 2 identity's BLINCS signing key, 96 hex digits instead of 64.
-	proof: [2][32]u8;
-	p, _ := etf.map_get(v.map, "proof");
-	key_hex := field("signing_pub");
-	suite2_login := key_hex.count == 2 * crypto.BLINCS_PUBLIC_BYTES;
-	if suite2_login && s.legacy_login return json_error(c, 400, 50035, "Invalid Form Body");
-	ok := unhex(field("root"), root) && (ifx suite2_login then unhex(key_hex, pub2) else unhex(key_hex, pub));
-	update_text, update_ok := base64_decode(field("log"),, temp);
-	update := cast([]u8) update_text;
-	if suite2_login && !update.count ok = false; // Nothing but a log can name BLINCS keys.
-	if !update.count {
-		ok = ok && p.kind == .List && p.list.count == 2
-			&& p.list[0].kind == .String && unhex(p.list[0].s, proof[0]) && p.list[1].kind == .String && unhex(p.list[1].s, proof[1]);
-	}
-	sig, sig_ok := base64_decode(field("sig"),, temp);
-	if !ok || !sig_ok || !update_ok return json_error(c, 400, 50035, "Invalid Form Body");
+	if hs && (!state || !s.root) return json_error(c, 400, 50035, "Invalid Form Body");
+	if !parsed || (r.suite2_login && s.legacy_login) return json_error(c, 400, 50035, "Invalid Form Body");
+	shares, root, pub, pub2, proof, suite2_login, update, sig, by_root := r.shares, r.root, r.pub, r.pub2, r.proof, r.suite2_login, r.update, r.sig, r.by_root;
 	// A login that names the root binds that, not the server ID (an invite that carried the root has no ID).
-	by_root := field("bind") == "root";
 	if by_root && !s.root return json_error(c, 400, 50035, "Invalid Form Body");
 	msg: []u8;
 	has_msg: bool;
@@ -888,7 +867,7 @@ login :: (c: *Conn, session: *tls.Session, req: http.Request, hs := false) -> bo
 			status, code, message = 403, 40007, "The user is banned from this guild.";
 			user = 0;
 		} else if !user || gone {
-			name := trim(field("name"));
+			name := trim(r.name);
 			// The key the host named as the owner (-owner:<key>) joins with no invite at all.
 			owner_key := meta_get(s, "owner_root");
 			owner := owner_key.count == 32 && memcmp(owner_key.data, root.data, 32) == 0;
@@ -896,13 +875,13 @@ login :: (c: *Conn, session: *tls.Session, req: http.Request, hs := false) -> bo
 			temporary := false; // Grant temporary membership: kicked on disconnecting with no role (gateway_ended)
 			if !owner {
 				st = sqlite.prepare(s.db, tprint("SELECT owner, temporary FROM invites WHERE code = ? AND %;", INVITE_LIVE));
-				sqlite.bind(st, 1, field("code"));
+				sqlite.bind(st, 1, r.code);
 				if sqlite.step(st) == .Row owner, temporary = sqlite.col_int(st, 0) != 0, sqlite.col_int(st, 1) != 0;
 				sqlite.finalize(st);
 			}
 			if !owner && invites_paused_locked(s) {
 				status, code, message = 403, 40069, "Invites are paused for this server.";
-			} else if !by_key && (!sqlite.run(s.db, tprint("UPDATE invites SET uses_left = uses_left - (uses_left > 0) WHERE code = ? AND %;", INVITE_LIVE), field("code")) || sqlite.changes(s.db) != 1) {
+			} else if !by_key && (!sqlite.run(s.db, tprint("UPDATE invites SET uses_left = uses_left - (uses_left > 0) WHERE code = ? AND %;", INVITE_LIVE), r.code) || sqlite.changes(s.db) != 1) {
 				status, code, message = 404, 10006, "Unknown Invite";
 			} else if !name || name.count > 32 || !text_ok(name) {
 				status, code, message = 400, 50035, "Invalid Form Body";
@@ -972,11 +951,84 @@ HS_SET_SECONDS :: 120;
 
 // client_proto_ok: a client that sends no protocol number is protocol 1. One below what this server still serves is told to
 // update, in words, instead of getting a refusal it can't explain.
-client_proto_ok :: (s: *Server, v: etf.Value) -> bool {
-	proto: etf.Value;
-	if v.kind == .Map proto = etf.map_get(v.map, "proto");
-	mine := ifx proto.kind == .Int then proto.i else 1;
-	return mine >= ifx s.min_proto then s.min_proto else MIN_PROTO;
+client_proto_ok :: (s: *Server, proto: s64) -> bool {
+	return proto >= ifx s.min_proto then s.min_proto else MIN_PROTO;
+}
+
+// The handshake's parsers take bytes only, so the fuzzer reaches them without a TLS session. Strings point into temp.
+Hs1_Request :: struct {
+	proto: s64;    // 1 when the client sent none.
+	client: string; // Its "fastcord/<version>", at most 64 bytes, or empty.
+}
+
+hs1_parse :: (body: string) -> Hs1_Request, bool {
+	r: Hs1_Request;
+	v, err := etf.from_json(body,, temp);
+	if err != .None || v.kind != .Map return r, false;
+	p, _ := etf.map_get(v.map, "proto");
+	r.proto = ifx p.kind == .Int then p.i else 1;
+	client, _ := etf.map_get(v.map, "client");
+	r.client = ifx client.kind == .String && client.s.count <= 64 then client.s else "";
+	return r, true;
+}
+
+// A login's body, v1 or hs/2 (hs: the shares are read). json is whether it was a JSON object at all, with proto read; ok is
+// whether every field the login needs is well formed.
+Login_Request :: struct {
+	json: bool;
+	proto: s64;
+	shares: suite2.Shares;
+	root, pub: [32]u8;
+	pub2: [crypto.BLINCS_PUBLIC_BYTES]u8; // A suite 2 identity's BLINCS signing key, 96 hex digits instead of 64.
+	suite2_login: bool;
+	proof: [2][32]u8;
+	update, sig: []u8;
+	by_root: bool;
+	name, code: string;
+}
+
+login_parse :: (body: string, hs: bool) -> Login_Request, bool {
+	r: Login_Request;
+	v, err := etf.from_json(body,, temp);
+	if err != .None || v.kind != .Map return r, false;
+	r.json = true;
+	field :: (name: string) -> string #expand {
+		f, _ := etf.map_get(`v.map, name);
+		return ifx f.kind == .String then f.s else "";
+	}
+	p, _ := etf.map_get(v.map, "proto");
+	r.proto = ifx p.kind == .Int then p.i else 1;
+	if hs {
+		shares_text, shares_ok := base64_decode(field("shares"),, temp);
+		if !shares_ok || shares_text.count != suite2.SHARES_BYTES return r, false;
+		memcpy(*r.shares, shares_text.data, suite2.SHARES_BYTES);
+	}
+	proof, _ := etf.map_get(v.map, "proof");
+	key_hex := field("signing_pub");
+	r.suite2_login = key_hex.count == 2 * crypto.BLINCS_PUBLIC_BYTES;
+	ok := unhex(field("root"), r.root) && (ifx r.suite2_login then unhex(key_hex, r.pub2) else unhex(key_hex, r.pub));
+	update_text, update_ok := base64_decode(field("log"),, temp);
+	r.update = cast([]u8) update_text;
+	if r.suite2_login && !r.update.count ok = false; // Nothing but a log can name BLINCS keys.
+	if !r.update.count {
+		ok = ok && proof.kind == .List && proof.list.count == 2
+			&& proof.list[0].kind == .String && unhex(proof.list[0].s, r.proof[0]) && proof.list[1].kind == .String && unhex(proof.list[1].s, r.proof[1]);
+	}
+	sig_text, sig_ok := base64_decode(field("sig"),, temp);
+	r.sig = cast([]u8) sig_text;
+	r.by_root = field("bind") == "root";
+	r.name, r.code = field("name"), field("code");
+	return r, ok && sig_ok && update_ok;
+}
+
+// A bind: the session token from the Authorization header and the MAC in the body.
+bind_parse :: (token_header: string, body: string) -> token: [32]u8, mac: [32]u8, ok: bool {
+	t, mac: [32]u8;
+	v, err := etf.from_json(body,, temp);
+	f: etf.Value;
+	if err == .None && v.kind == .Map f = etf.map_get(v.map, "mac");
+	ok := unhex(token_header, t) && f.kind == .String && unhex(f.s, mac);
+	return t, mac, ok;
 }
 
 shares_bytes :: (sh: *suite2.Shares) -> []u8 { return .{suite2.SHARES_BYTES, cast(*u8) sh}; }
@@ -1015,10 +1067,9 @@ hs_keys :: (sk: [suite2.SESSION_KEY_BYTES]u8) -> token_key: [32]u8, confirm: [32
 hs_one :: (c: *Conn, req: http.Request) -> bool {
 	s := c.server;
 	if !s.root || c.hs || limited(c, .Login) return rate_limited(c);
-	v, err := etf.from_json(cast(string) req.body,, temp);
-	if err != .None || v.kind != .Map return json_error(c, 400, 50035, "Invalid Form Body");
-	if !client_proto_ok(s, v) return json_error(c, 426, 0, "This server runs a newer fastcord than yours. Update fastcord to join it.");
-	client, _ := etf.map_get(v.map, "client");
+	r, parsed := hs1_parse(cast(string) req.body);
+	if !parsed return json_error(c, 400, 50035, "Invalid Form Body");
+	if !client_proto_ok(s, r.proto) return json_error(c, 426, 0, "This server runs a newer fastcord than yours. Update fastcord to join it.");
 	st := New(Hs_State);
 	set, priv := suite2.prekey_set_generate(s.root.keys.root, cast(u64) snowflake(s), unix_ms() / 1000 + HS_SET_SECONDS);
 	signed, ok := suite2.prekey_set_sign(*set, s.root.keys.signing, s.root.keys.signing_pub, s.root.keys.cache);
@@ -1027,23 +1078,25 @@ hs_one :: (c: *Conn, req: http.Request) -> bool {
 	array_free(signed);
 	st.priv = priv;
 	crypto.zero(*priv);
-	st.client = copy_string(ifx client.kind == .String && client.s.count <= 64 then client.s else "");
+	st.client = copy_string(r.client);
 	c.hs = st;
 	return respond(c, 200, tprint("{\"proto\": %, \"server\": \"%\", \"set\": \"%\"}", PROTO, version, base64_encode(cast(string) st.set,, temp)));
 }
 
 // POST bind: show this connection holds a bound session's key, with the token in the header and a MAC of this connection's
-// exporter in the body. A few wrong tries end the connection.
+// exporter in the body. A few wrong tries end the connection, and each wrong one also spends the address's Login tokens, so
+// opening a new connection for each guess is slowed too.
 bind :: (c: *Conn, session: *tls.Session, req: http.Request) -> bool {
 	s := c.server;
 	if c.bind_tries >= 3 || !s.root return false;
 	c.bind_tries += 1;
 	token, _ := http.header_get(req.headers, "authorization");
-	t, mac: [32]u8;
-	v, err := etf.from_json(cast(string) req.body,, temp);
-	f: etf.Value;
-	if err == .None && v.kind == .Map f = etf.map_get(v.map, "mac");
-	if !unhex(token, t) || f.kind != .String || !unhex(f.s, mac) return json_error(c, 401, 0, "401: Unauthorized");
+	refuse :: (c: *Conn) -> bool {
+		if limited(c, .Login) return rate_limited(c);
+		return json_error(c, 401, 0, "401: Unauthorized");
+	}
+	t, mac, parsed := bind_parse(token, cast(string) req.body);
+	if !parsed return refuse(c);
 	h := crypto.blake3(t);
 	key: [32]u8;
 	has_key := false;
@@ -1058,7 +1111,7 @@ bind :: (c: *Conn, session: *tls.Session, req: http.Request) -> bool {
 		}
 	}
 	want, ok := tls.bind_mac(session, key, s.root.keys.root);
-	if !has_key || !ok || !crypto.constant_time_equal(want, mac) return json_error(c, 401, 0, "401: Unauthorized");
+	if !has_key || !ok || !crypto.constant_time_equal(want, mac) return refuse(c);
 	c.bound = h;
 	return respond(c, 204);
 }
