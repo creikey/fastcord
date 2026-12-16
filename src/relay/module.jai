@@ -135,8 +135,9 @@ watch :: (rs: *Resolver, root: [32]u8) -> *Watch {
 sequence_of :: (w: *Watch) -> u64 { return w.f.current.checkpoint.sequence; }
 
 // resolver_put caches a resolution made through the identities in path, valid for the TTL. The links are
-// watched from here on. It records each link's sequence as of now, so call it right after resolving.
-resolver_put :: (rs: *Resolver, name: string, value: string, path: [][32]u8, now: s64) {
+// watched from here on. It records each link's sequence as of now, so call it right after resolving. until, when
+// set, is when the earliest grant in the chain expires (Unix ms): the resolution dies then, TTL or not.
+resolver_put :: (rs: *Resolver, name: string, value: string, path: [][32]u8, now: s64, until: s64 = 0) {
     resolver_drop(rs, name);
     res := New(Resolution);
     res.name = copy_string(name);
@@ -147,6 +148,7 @@ resolver_put :: (rs: *Resolver, name: string, value: string, path: [][32]u8, now
         array_add(*res.seqs, sequence_of(watch(rs, it)));
     }
     res.expires = now + ifx rs.ttl_ms then rs.ttl_ms else DEFAULT_TTL_MS;
+    if until && until < res.expires res.expires = until;
     array_add(*rs.cache, res);
 }
 

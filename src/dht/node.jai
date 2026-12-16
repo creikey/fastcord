@@ -169,15 +169,21 @@ register_verifier :: (tag: string, verify: (r: *Record, now_ms: s64) -> s64, max
 
 // value_cap is the largest value a tag's records may carry: its verifier's own cap, at most MAX_VALUE.
 value_cap :: (tag: string) -> int {
-	for verifiers if it.tag == tag && it.max_value > 0 return min(it.max_value, MAX_VALUE);
+	for verifiers if tag_matches(it.tag, tag) && it.max_value > 0 return min(it.max_value, MAX_VALUE);
 	return MAX_VALUE;
+}
+
+// A verifier's tag ending in '*' covers every tag that starts with the rest (src/names puts a label's hash in the tag).
+tag_matches :: (pattern: string, tag: string) -> bool {
+	if pattern.count && pattern[pattern.count - 1] == #char "*" return begins_with(tag, .{pattern.count - 1, pattern.data});
+	return pattern == tag;
 }
 
 verify_record :: (r: *Record, now_ms: s64) -> s64 {
 	if r.expiry <= now_ms || r.value.count > value_cap(r.tag) return 0;
 	valid: s64;
 	if r.tag == CHECKPOINT_TAG valid = verify_checkpoint(r, now_ms);
-	else for verifiers if it.tag == r.tag { valid = it.verify(r, now_ms); break; }
+	else for verifiers if tag_matches(it.tag, r.tag) { valid = it.verify(r, now_ms); break; }
 	return min(min(valid, r.expiry), now_ms + MAX_TTL_MS);
 }
 
