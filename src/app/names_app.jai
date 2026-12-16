@@ -334,7 +334,8 @@ names_owner_section :: () {
 	h: *Hosted_Server;
 	for hosted if app.client && it.client == app.client h = it;
 	if !h || !h.inv.has_root return;
-	field_title(L("Server name"));
+	label(L("Server name"), .Semibold, 16, T("--text-strong"), 20);
+	spacer(.Y, 8);
 	set_para("nhelp", L("Publish a name for this server under your identity. People who trust your identity can then find the server by it, and invites you copy carry it."), .Normal, 12, 16, T("--text-muted"));
 	spacer(.Y, 8);
 	have := names_published(h.inv.root);
