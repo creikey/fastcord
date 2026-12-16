@@ -33,4 +33,4 @@ settle 2
 shot build/ui-names_lookalike.png
 expect_visible "Its name mixes letters of different alphabets, a common way to fake a name."
 expect_visible "Its name isn't plain ASCII but looks like it. Check that it is the name you meant."
-expect_visible "Its name looks like \"paypal\", the name of another identity you trust."
+expect_visible "Its name looks like “paypal”, the name of another identity you trust."

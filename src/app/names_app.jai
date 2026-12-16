@@ -117,7 +117,7 @@ names_warnings :: (root: [32]u8) -> []string {
 	for trs.store.names if !same_root(it.root, root) array_add(*others, it.path);
 	for mine: shown for other: others {
 		if mine == other || names.skeleton_of(mine) == names.skeleton_of(other) {
-			array_add(*out, tprint(L("Its name looks like \"%\", the name of another identity you trust."), other));
+			array_add(*out, tprint(L("Its name looks like “%”, the name of another identity you trust."), other));
 			break;
 		}
 	}
