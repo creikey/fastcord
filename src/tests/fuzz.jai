@@ -132,6 +132,7 @@ TARGETS :: Target.[
 	.{"witness", run_witness, "u\0\0\0\0", "", .Bytes},
 	.{"page", run_page, "<html><head><title>a &amp; b</title><meta property=\"og:title\" content='x'><meta name=description content=\"d\"></head>", "", .Bytes},
 	.{"names", run_names, "\x02\0\0\x7f", "", .Bytes},
+	.{"hosted_root", run_hosted_root, "\x01", "", .Bytes},
 ];
 
 oracle :: (ok: bool, what: string, args: ..Any) {
@@ -752,6 +753,64 @@ run_witness :: (data: []u8) {
 }
 
 run_read_log :: (data: []u8) {
+// A hosted server's root invites and chain records (src/serve root.jai, signed.jai). The first byte picks the parser:
+// an invite (raw, or overlaid on a well-formed one), a chain record overlaid on a well-formed unsigned one, or a message
+// signature checked against a chain with a made-up key.
+hosted_invite: string;
+hosted_record: []u8;
+
+run_hosted_root :: (data: []u8) {
+	if !hosted_record.count {
+		hosted_invite = tprint("fc://%/code123?hint=127.0.0.1:7000", hex_of(.[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32]));
+		hosted_invite = copy_string(hosted_invite,, context.default_allocator);
+		rec: [..]u8;
+		rec.allocator = context.default_allocator;
+		array_add(*rec, 1);
+		for 0..serve.CHAIN_HEAD - 2 array_add(*rec, xx it);
+		for 0..crypto.BLINCS_SIGNATURE_BYTES - 1 array_add(*rec, xx (it * 7));
+		for 0..3 array_add(*rec, xx ifx it == 0 then 8 else 0);
+		for 0..7 array_add(*rec, xx (it + 99));
+		hosted_record = rec;
+	}
+	if !data.count return;
+	rest := array_view(data, 1, data.count - 1);
+	mode := data[0] % 4;
+	if mode == 0 || mode == 1 {
+		text := ifx mode == 0 then cast(string) rest else cast(string) overlay(cast([]u8) hosted_invite, rest);
+		inv, ok := serve.parse_invite(text);
+		if took("invite", ok) && inv.has_root {
+			oracle(inv.host && inv.port > 0 && inv.port < 65536 && inv.id_hex.count == 64, "hosted: a parsed root invite has no usable address");
+			again := serve.invite_url_root(inv.root, inv.host, inv.port, inv.code);
+			inv2, ok2 := serve.parse_invite(again);
+			oracle(ok2 && inv2.has_root && memcmp(inv2.root.data, inv.root.data, 32) == 0 && inv2.port == inv.port && inv2.host == inv.host, "hosted: a root invite doesn't parse back to itself");
+		}
+	} else if mode == 2 {
+		rec := overlay(hosted_record, rest);
+		c, sig, log, ok := serve.parse_chain_record(rec);
+		took("chain record", ok);
+		z: [32]u8;
+		_, good := serve.verify_chain_record(rec, z, 1000);
+		oracle(!good, "hosted: junk verified as a chain record");
+	} else {
+		cc: serve.Chain_Cache;
+		c: serve.Chain;
+		for 0..c.id.count - 1 c.id[it] = xx it;
+		for 0..c.pub.count - 1 c.pub[it] = xx (it * 3);
+		c.expiry = 10000;
+		serve.cache_add(*cc, c);
+		sig: [..]u8;
+		sig.allocator = temp;
+		array_add(*sig, ..rest);
+		while sig.count < crypto.LMS_SIGNATURE_BYTES array_add(*sig, 0);
+		v := serve.check_message(*cc, c.id, cast(int) data[0] * 4, sig, rest, c.author, 1000);
+		took("message", v != .Pending);
+		oracle(v != .Verified, "hosted: junk verified as a signed message");
+		array_free(cc.chains);
+	}
+}
+
+hex_of :: (b: []u8) -> string { return serve.hex(b); }
+
 	identity_setup();
 	s := *identity_base;
 	if !data.count return;

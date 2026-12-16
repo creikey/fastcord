@@ -266,6 +266,9 @@ main :: () {
 		}
 		host, port := serve.invite_address(s);
 		mine := host != "localhost";
+		// The server's root: made on first start (several seconds), and its record follows the certificate and address.
+		root_why := serve.ensure_root(s, ifx mine then host else "", port);
+		if root_why fail("could not set up the server's root: %", root_why);
 		first := serve.first_invite(s);
 		if first note("Serving % (fastcord %) on port %. Invite%:\n%", opt.serve, VERSION, s.listener.port, ifx mine then "" else " (put your address in place of localhost)", serve.invite_url(s, host, port, first));
 		else note("Serving % (fastcord %) on port %. No invite works any more: members make new ones from the Invite button.", opt.serve, VERSION, s.listener.port);

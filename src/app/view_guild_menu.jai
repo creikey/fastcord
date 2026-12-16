@@ -438,6 +438,7 @@ invite_url :: () -> string {
 	if gm.inv_code_len == 0 return "";
 	if app.client && app.client.cfg.hosted.host {
 		h := hosted_invite_address();
+		if h.has_root return serve.invite_url_root(h.root, h.host, h.port, invite_code());
 		return serve.invite_url(h.pin, h.host, h.port, h.server_id, invite_code());
 	}
 	return tprint("https://discord.gg/%", invite_code());

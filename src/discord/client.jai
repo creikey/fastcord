@@ -42,7 +42,9 @@ Hosted :: struct {
 	host: string;
 	port: int;
 	pin: [32]u8;      // BLAKE3 of the server's certificate, from the invite.
-	server_id: string; // 32 hex digits, from the invite.
+	server_id: string; // 32 hex digits, from the invite; 64 for an invite that names the server's root.
+	root: [32]u8;      // The server's root, when the invite names it (has_root): pin is then the certificate its record names.
+	has_root: bool;
 }
 
 // ---- events (network threads -> UI thread) ----

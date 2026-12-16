@@ -2604,6 +2604,12 @@ message_body :: (m: *dc.Message, terms: []string = .[], decrypted := false, name
 			if name_inline && bi == 0 compact_name_clicks(b, m);
 		}
 	}
+	if app.client && app.client.cfg.hosted.has_root && (m.kind == 0 || m.kind == 19) && !m.webhook_name && !m.pending {
+		// FEDERATED.md 16.10: a member's post on a server with a root carries their signature; one that doesn't hold is flagged.
+		v := hosted_verdict(app.client, m);
+		if v == .Bad || v == .Reused label(L("Signature doesn't match: the host may have changed this message."), .Normal, chat_px(10), T("--status-danger"), chat_px(22));
+		else if v == .No_Chain label(L("Not signed by its author."), .Normal, chat_px(10), T("--text-muted"), chat_px(22));
+	}
 	if m.edited_timestamp && !edited_inline {
 		ed := label(L("(edited)"), .Normal, chat_px(10), T("--text-muted"), chat_px(22));
 		if ui.mouse_over(ed) tooltip_below(full_timestamp(dc.iso_to_ms(m.edited_timestamp)), ed.rect);

@@ -17,6 +17,9 @@ Hosted_Server :: struct {
 	key_root: string;  // The keypair (root, hex) chosen for this server in Settings > Keys; "" for the default.
 	forget: bool;      // Remove Server: dropped, without contacting it, once a login in flight ends.
 	moved_seen: bool;  // This server has seen our suite 2 log: it is never sent a v1 login again (FEDERATED.md 16.9). Kept in settings.json.
+	pin: [32]u8;       // The certificate hash to connect under: the invite's, or the one the server's record names (set by the login thread).
+	signer: *serve.Msg_Signer; // Signs what we post here (FEDERATED.md 16.10); null for a v1 key or an invite without a root.
+	forked: bool;      // The server's record shows two histories: it stays blocked until its recovery key continues them (FEDERATED.md 7).
 	lowered: bool;     // The server doesn't take suite 2 logins, so we log in with the old keys and warn (set by the login thread).
 	backoff: float64;
 	// What mirror_presence last told status_client, which a re-login replaces.
@@ -27,12 +30,147 @@ Hosted_Server :: struct {
 
 hosted: [..]*Hosted_Server;
 
+// The server records this client follows (FEDERATED.md 6 and 7): each root's newest authority log, and the evidence when
+// it showed two. Kept in settings.json (hosted_records, hosted_forks), so a rollback is refused after a restart.
+hosted_recs: serve.Records;
+
+hosted_records_restore :: (records: *Table(string, string), forks: *Table(string, string)) {
+	for text, key: records.* {
+		held: serve.Held;
+		update, ok := base64_decode(text,, temp);
+		root, rok := serve.root_from_hex(key);
+		if !ok || !rok continue;
+		held.root = root;
+		held.update = cast([]u8) update;
+		other := table_find_pointer(forks, key);
+		if other {
+			o, ook := base64_decode(other.*,, temp);
+			if ook held.other = cast([]u8) o;
+		}
+		serve.records_import(*hosted_recs, held);
+	}
+}
+
+hosted_records_snapshot :: () -> Table(string, string), Table(string, string) {
+	records, forks: Table(string, string);
+	records.allocator, forks.allocator = temp, temp;
+	for serve.records_export(*hosted_recs) {
+		key := keys.root_hex(it.root);
+		table_set(*records, key, base64_encode(cast(string) it.update,, temp));
+		if it.other.count table_set(*forks, key, base64_encode(cast(string) it.other,, temp));
+	}
+	return records, forks;
+}
+
+// Signed messages (FEDERATED.md 16.10). hosted_chains holds the chains seen, shared by every server (a chain names the
+// server it is for); hosted_authors pins the root first seen for each author of each server, so the host can't hand
+// a member's name another key later (kept for this run only).
+hosted_chains: serve.Chain_Cache;
+hosted_authors: Table(string, string);
+hosted_chain_asked: Table(string, float64);
+hosted_chain_threads: [..]*Thread;
+
+Chain_Ask :: struct {
+	host: string;
+	port: int;
+	pin: [32]u8;
+	token: string;
+	server: [32]u8;
+	id: [16]u8;
+}
+
+hosted_of :: (c: *dc.Client) -> *Hosted_Server {
+	for hosted if it.client == c return it;
+	return null;
+}
+
+// hosted_sign is dc.hosted_signer: the "fc_sig" for a message or an edit we send to a server with a root, or "".
+hosted_sign :: (c: *dc.Client, channel: dc.Snowflake, message: dc.Snowflake, nonce: dc.Snowflake, reply_to: dc.Snowflake, content: string) -> string {
+	h := hosted_of(c);
+	if !h || !h.signer return "";
+	if message return serve.sign_edit(h.signer, message, content);
+	return serve.sign_message(h.signer, channel, reply_to, nonce, content);
+}
+
+// hosted_verdict says whether a message from a server with a root carries a signature that holds, checking once and
+// keeping the answer on the message. An unknown chain is fetched on a thread and the message stays Pending until it is here.
+hosted_verdict :: (c: *dc.Client, m: *dc.Message) -> serve.Verdict {
+	if m.fc_verdict != 0 && m.fc_verdict != cast(u8) serve.Verdict.Pending return xx m.fc_verdict;
+	h := hosted_of(c);
+	if !h || !h.inv.has_root return .Unchecked;
+	v := hosted_check(h, m);
+	m.fc_verdict = xx v;
+	return v;
+}
+
+#scope_file
+
+hosted_check :: (h: *Hosted_Server, m: *dc.Message) -> serve.Verdict {
+	if !m.fc_chain return .No_Chain;
+	id: [16]u8;
+	author: [32]u8;
+	sig, ok := base64_decode(m.fc_sig,, temp);
+	if !ok || !serve.unhex(m.fc_chain, id) || !serve.unhex(m.fc_root, author) return .Bad;
+	key := tprint("%/%", keys.root_hex(h.inv.root), m.author_id);
+	pinned := table_find_pointer(*hosted_authors, key);
+	if pinned {
+		if pinned.* != m.fc_root return .Bad;
+	} else {
+		table_set(*hosted_authors, copy_string(key), copy_string(m.fc_root));
+	}
+	server := h.inv.root;
+	bytes: []u8;
+	if m.fc_edit bytes = serve.edit_bytes(server, m.id, m.content);
+	else {
+		n, nok := string_to_int(m.fc_n, T = u64);
+		if !nok return .Bad;
+		bytes = serve.message_bytes(server, m.channel_id, m.referenced_id, n, m.content);
+	}
+	v := serve.check_message(*hosted_chains, id, m.fc_q, cast([]u8) sig, bytes, author, serve.unix_ms() / 1000);
+	if v == .Pending hosted_chain_request(h, id);
+	return v;
+}
+
+hosted_chain_request :: (h: *Hosted_Server, id: [16]u8) {
+	now := seconds_since_init();
+	key := serve.hex(id);
+	asked := table_find_pointer(*hosted_chain_asked, key);
+	if asked && now - asked.* < 30 return;
+	table_set(*hosted_chain_asked, copy_string(key), now);
+	for < hosted_chain_threads if thread_is_done(hosted_chain_threads[it_index]) {
+		thread_deinit(hosted_chain_threads[it_index]);
+		free(hosted_chain_threads[it_index]);
+		array_unordered_remove_by_index(*hosted_chain_threads, it_index);
+	}
+	if !h.token return;
+	push_allocator(context.default_allocator);
+	ask := New(Chain_Ask);
+	ask.host, ask.port, ask.pin, ask.token = copy_string(h.inv.host), h.inv.port, h.pin, copy_string(h.token);
+	ask.server, ask.id = h.inv.root, id;
+	array_add(*hosted_chain_threads, dc.spawn(ask, (a: *Chain_Ask) {
+		serve.fetch_chain(a.host, a.port, a.pin, keys.root_hex(a.server), a.token, a.server, a.id, *hosted_chains);
+		free(a.host);
+		free(a.token);
+		free(a);
+		platform.request_frame();
+	}));
+}
+
+#scope_export
+
+// on_forked_server: the selected server's record shows two histories, so nothing new is sent to it.
+on_forked_server :: () -> bool {
+	for hosted if app.client && it.client == app.client return it.forked;
+	return false;
+}
+
 // hosted_join adds a server by invite and logs in on a thread. False, with the reason, on a bad invite
 // or one already joined.
 hosted_join :: (url: string, moved_seen := false) -> bool, string {
 	inv, ok := serve.parse_invite(url);
 	if !ok return false, L("That isn't a valid fastcord invite.");
 	for hosted if it.inv.id_hex == inv.id_hex return false, L("You're already in that server.");
+	dc.hosted_signer = hosted_sign;
 	h := New(Hosted_Server);
 	h.invite = copy_string(url);
 	h.moved_seen = moved_seen;
@@ -72,10 +210,12 @@ hosted_frame :: () {
 			thread_deinit(h.thread);
 			free(h.thread);
 			h.thread = null;
+			if h.inv.has_root settings_save(); // The login may have advanced the server's record.
+			if h.forked toast_show(tprint(L("% has two histories and stays blocked until its owner's recovery key signs a continuation."), ifx h.title then h.title else h.inv.host), false);
 			if h.token {
 				h.joined, h.backoff, h.retry_at = true, 0, 0;
 				cfg := dc.Config.{token = h.token, wakeup = (_: *void) { platform.request_frame(); }};
-				cfg.hosted = .{host = h.inv.host, port = h.inv.port, pin = h.inv.pin, server_id = h.inv.id_hex};
+				cfg.hosted = .{host = h.inv.host, port = h.inv.port, pin = ifx h.inv.has_root then h.pin else h.inv.pin, server_id = h.inv.id_hex, root = h.inv.root, has_root = h.inv.has_root};
 				old := h.client;
 				h.client = dc.client_create(cfg);
 				dc.client_start(h.client);
@@ -162,7 +302,7 @@ hosted_follow_address :: (h: *Hosted_Server, address: string) {
 	if host.count > 2 && host[0] == #char "[" && host[host.count - 1] == #char "]" host = slice(host, 1, host.count - 2);
 	port := string_to_int(advance(address, colon + 1));
 	if !host || port <= 0 || port > 65535 || (host == h.inv.host && port == h.inv.port) return;
-	url := serve.invite_url(h.inv.pin, host, port, h.inv.id_hex, h.inv.code,, context.default_allocator);
+	url := ifx h.inv.has_root then serve.invite_url_root(h.inv.root, host, port, h.inv.code,, context.default_allocator) else serve.invite_url(h.inv.pin, host, port, h.inv.id_hex, h.inv.code,, context.default_allocator);
 	inv, ok := serve.parse_invite(url);
 	if !ok { free(url); return; }
 	free(h.invite);
@@ -388,6 +528,7 @@ use_guild_client :: (gid: dc.Snowflake) -> *dc.Client {
 #scope_file
 
 hosted_free :: (h: *Hosted_Server) {
+	serve.free_signer(h.signer);
 	free(h.invite);
 	free(h.name);
 	free(h.title);
@@ -427,9 +568,18 @@ hosted_login :: (h: *Hosted_Server) {
 				h.error = copy_string(L("This identity's authority log can't be read. See Settings > Keys."));
 				break;
 			}
-			token, status, message, info := serve.member_login(h.inv, k, h.name, ifx k2 then update else v1_update, k2, v1_update, h.moved_seen);
+			token, status, message, info := serve.member_login(h.inv, k, h.name, ifx k2 then update else v1_update, k2, v1_update, h.moved_seen, *hosted_recs);
+			h.pin, h.forked = info.pin, info.forked;
 			h.token, h.status, h.error = token, status, copy_string(message);
 			if info.sent2 h.moved_seen = true;
+			if status == 200 && k2 && h.inv.has_root && update.count {
+				// A chain of LMS keys for this server, filed with it so others can check what we post (seconds: the key tree).
+				sg := serve.make_chain(lms_home(), k2, update, h.inv.root);
+				if sg && serve.publish_chain(h.inv.host, h.inv.port, info.pin, keys.root_hex(h.inv.root), token, sg) {
+					serve.free_signer(h.signer);
+					h.signer = sg;
+				} else serve.free_signer(sg);
+			}
 			if status == 200 h.lowered = !info.v2_server;
 			// A v1 login refused by a server that takes suite 2: it may already hold our moved log, from another
 			// device. Wait for our move and try once with the new keys.

@@ -289,6 +289,16 @@ Message :: struct {
 	forward_author_id: Snowflake; // an encrypted forward's original author, from inside its packet (the app sets it)
 	flags: u64;
 	nonce: string;
+	// A hosted server's signature on the message (the "fc_sig" the host stores as the member sent it), checked by
+	// the app (hosted.jai): the chain (hex), the author's root (hex), the leaf, the signature (base64), the nonce
+	// it covers, whether it is an edit's, and the verdict (serve.Verdict, 0 until checked).
+	fc_chain: string;
+	fc_root: string;
+	fc_sig: string;
+	fc_n: string;
+	fc_q: int;
+	fc_edit: bool;
+	fc_verdict: u8;
 	webhook_name: string; // a webhook's name for this message alone ("" otherwise); each post may pick its own
 	poll: *Poll; // store-owned, polls.jai; null for none
 	components: *Components; // store-owned, components.jai; null for none

@@ -215,6 +215,10 @@ free_message :: (s: *Store, m: *Message) {
 	free_str(m.command_name, a);
 	free_str(m.forward_timestamp, a);
 	free_str(m.nonce, a);
+	free_str(m.fc_chain, a);
+	free_str(m.fc_root, a);
+	free_str(m.fc_sig, a);
+	free_str(m.fc_n, a);
 	free_str(m.webhook_name, a);
 	free_str(m.reply_content, a);
 	for * m.attachments free_attachment(s, it);
@@ -615,6 +619,17 @@ parse_message_fields :: (s: *Store, msg: *Message, m: etf.Map) {
 		for flist(call, "participants") if vsnow(it) == s.me msg.call_joined = true;
 	}
 	if vhas(m, "nonce") set_str(s, *msg.nonce, nonce_text(vget(m, "nonce")));
+	if vhas(m, "content") {
+		// A hosted server's own signature, replaced whenever the text is (an edit without one leaves it unsigned).
+		fcs := fmap(m, "fc_sig");
+		set_str(s, *msg.fc_chain, ifx fcs then fstr(fcs, "chain") else "");
+		set_str(s, *msg.fc_root, ifx fcs then fstr(fcs, "root") else "");
+		set_str(s, *msg.fc_sig, ifx fcs then fstr(fcs, "sig") else "");
+		set_str(s, *msg.fc_n, ifx fcs then fstr(fcs, "n") else "");
+		msg.fc_q = ifx fcs then cast(int) fint(fcs, "q") else 0;
+		msg.fc_edit = fcs && fbool(fcs, "e");
+		msg.fc_verdict = 0;
+	}
 	if vhas(m, "flags") msg.flags = cast(u64) fint(m, "flags");
 	if vhas(m, "mention_everyone") msg.mention_everyone = fbool(m, "mention_everyone");
 	if vhas(m, "pinned") msg.pinned = fbool(m, "pinned");

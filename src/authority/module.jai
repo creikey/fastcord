@@ -1053,7 +1053,7 @@ extend :: (v: *View, anchor: *View, items: []Update_Item, need_recovery: bool) -
 		x := items[i];
 		r := apply(*n, x.checkpoint, x.signature, x.entries);
 		if r != .Ok return r;
-		if x.checkpoint.signer == .Recovery || x.checkpoint.sequence == 1 { a = n; recovered = true; }
+		if x.checkpoint.signer == .Recovery || x.checkpoint.signer == .Recovery2 || x.checkpoint.sequence == 1 { a = n; recovered = true; }
 	}
 	if need_recovery && !recovered return .Not_Extending;
 	v.*, anchor.* = n, a;

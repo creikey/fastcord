@@ -32,6 +32,8 @@ mls :: #import "voice_mls";
 #load "dms.jai";
 #load "host.jai";
 #load "install.jai";
+#load "root.jai";
+#load "signed.jai";
 
 ALPN :: "fc/1";
 #load "dht.jai";
@@ -89,6 +91,7 @@ Server :: struct {
 	rate_mu: locks.Mutex;
 	rates: Table(u64, Buckets);
 	host: Host; // host.jai
+	root: *Server_Root; // root.jai: null until ensure_root, and then invites name the root.
 }
 
 	dht: *Dht_Host; // dht.jai
@@ -237,7 +240,15 @@ webhook_pin :: (s: *Server) -> string {
 
 // invite_url is what a member pastes into fastcord to join: the pin, where to connect and which server.
 invite_url :: (s: *Server, host: string, port: int, code: string, allocator := temp) -> string {
+	if s.root return invite_url_root(s.root.keys.root, host, port, code, allocator);
 	return invite_url(s.pin, host, port, hex(s.id,, temp), code, allocator);
+}
+
+// invite_url_root is an invite that names the server's root, not its certificate: fc://<root>/<code>?hint=<host:port>.
+// The hint is only where to connect first; the server's record (RECORD_PATH) says which certificate it holds now.
+invite_url_root :: (root: [32]u8, host: string, port: int, code: string, allocator := temp) -> string {
+	h := ifx contains(host, ":") then tprint("[%]", host) else host;
+	return sprint("fc://%/%?hint=%:%", hex(root,, temp), code, h, port,, allocator);
 }
 
 invite_url :: (pin: [32]u8, host: string, port: int, id_hex: string, code: string, allocator := temp) -> string {
@@ -277,12 +288,18 @@ LOGIN_CONTEXT :: "fastcord 2026-10-28 login v1";
 LOGIN_EXPORTER :: "EXPORTER-fastcord-login";
 
 login_message :: (session: *tls.Session, server_id: [16]u8) -> []u8, bool {
+	m, ok := login_message_bind(session, array_view(server_id, 0, 16));
+	return m, ok;
+}
+
+// login_message binds the server's ID (16 bytes) or, for a login that names the root (the invite did), its root (32).
+login_message_bind :: (session: *tls.Session, bind: []u8) -> []u8, bool {
 	ex: [32]u8;
-	if !tls.exporter(session, LOGIN_EXPORTER, server_id, ex) return .[], false;
-	m := NewArray(32 + ALPN.count + 16, u8,, temp);
+	if !tls.exporter(session, LOGIN_EXPORTER, bind, ex) return .[], false;
+	m := NewArray(32 + ALPN.count + bind.count, u8,, temp);
 	memcpy(m.data, ex.data, 32);
 	memcpy(m.data + 32, ALPN.data, ALPN.count);
-	memcpy(m.data + 32 + ALPN.count, server_id.data, 16);
+	memcpy(m.data + 32 + ALPN.count, bind.data, bind.count);
 	return m, true;
 }
 
@@ -292,14 +309,20 @@ Invite :: struct {
 	host: string;
 	port: int;
 	id: [16]u8;
-	id_hex: string; // The server ID as SNI sends it.
+	id_hex: string; // The server ID as SNI sends it; for an invite that names a root, the root in hex.
 	code: string;
+	has_root: bool; // fc://<root>/<code>?hint=<host:port>: pin is unset, and resolve_record finds it.
+	root: [32]u8;
 }
 
 parse_invite :: (url: string) -> Invite, bool {
 	inv: Invite;
 	if !begins_with(url, "fc://") return inv, false;
 	rest := advance(url, "fc://".count);
+	if rest.count >= 65 && rest[64] == #char "/" {
+		r, rok := parse_invite_root(url);
+		return r, rok;
+	}
 	if rest.count < 65 || rest[64] != #char "@" || !unhex(slice(rest, 0, 64), inv.pin) return inv, false;
 	rest = advance(rest, 65);
 	slash := find_index_from_left(rest, #char "/");
@@ -324,6 +347,8 @@ parse_invite :: (url: string) -> Invite, bool {
 Login_Info :: struct {
 	v2_server: bool; // The server says it takes suite 2 logins.
 	sent2: bool;     // The login request carried the moved log.
+	pin: [32]u8;     // The certificate hash the connection was pinned to: the invite's, or the one the server's record names.
+	forked: bool;    // The server's record shows two histories (root invites only): nothing was sent.
 }
 
 SUITES_PATH :: "/api/v9/fc/suites";
@@ -345,13 +370,27 @@ SUITES_PATH :: "/api/v9/fc/suites";
 // history, and the answer's v2_server is false so the app can warn. moved_seen says this server already saw our
 // moved log: it is never sent a v1 login again, and one that no longer takes suite 2 is refused with status 0.
 // info.sent2 says the request carried the moved log, so the caller records moved_seen for this server.
-member_login :: (inv: Invite, k: keys.Keypair, name: string, log_update: []u8 = .[], k2: *suite2.Keys2 = null, v1_update: []u8 = .[], moved_seen := false) -> token: string, status: int, message: string, info: Login_Info {
+//
+// An invite that names a root (inv.has_root, FEDERATED.md 14) needs recs: the server's record is read first, checked
+// against the root and held there, and its certificate hash is what the connection is pinned to. A server whose record
+// shows two histories is refused (info.forked) with status 0. info.pin is the hash the connection used.
+member_login :: (inv: Invite, k: keys.Keypair, name: string, log_update: []u8 = .[], k2: *suite2.Keys2 = null, v1_update: []u8 = .[], moved_seen := false, recs: *Records = null) -> token: string, status: int, message: string, info: Login_Info {
 	info: Login_Info;
 	ready2 := k2 != null && k2.cache.count == crypto.BLINCS_CACHE_BYTES && log_update.count > 0;
+	pin := inv.pin;
+	sni := ifx inv.has_root then inv.id_hex else hex(inv.id,, temp);
+	if inv.has_root {
+		if !recs return "", 0, "This invite needs the server's record to be followed.", info;
+		r := resolve_record(inv, recs);
+		info.forked = r.forked;
+		if !r.ok return "", 0, copy_string(r.message), info;
+		pin = r.pin;
+	}
+	info.pin = pin;
 	tcp, derr := netio.dial_tcp(inv.host, inv.port);
 	if derr != .None return "", 0, "Couldn't reach the server.", info;
 	under := netio.tcp_stream(tcp);
-	session, _, terr := tls.connect(under, .{alpn = .[ALPN], server_name = hex(inv.id,, temp), pin = inv.pin});
+	session, _, terr := tls.connect(under, .{alpn = .[ALPN], server_name = sni, pin = pin});
 	if !session {
 		netio.close(under);
 		return "", 0, ifx terr == .Untrusted_Certificate then "The server's certificate doesn't match the invite." else "Couldn't reach the server.", info;
@@ -361,7 +400,7 @@ member_login :: (inv: Invite, k: keys.Keypair, name: string, log_update: []u8 = 
 	http.h1_init(*h, tls.stream(session),, temp);
 	defer http.h1_destroy(*h, false);
 	{
-		resp, err := http.h1_round_trip(*h, .{method = "GET", path = SUITES_PATH, authority = hex(inv.id,, temp)},, temp);
+		resp, err := http.h1_round_trip(*h, .{method = "GET", path = SUITES_PATH, authority = sni},, temp);
 		if err != .None return "", 0, "Couldn't reach the server.", info;
 		v, _ := etf.from_json(cast(string) resp.body,, temp);
 		list: etf.Value;
@@ -372,7 +411,7 @@ member_login :: (inv: Invite, k: keys.Keypair, name: string, log_update: []u8 = 
 	if !use2 && moved_seen return "", 0, ifx ready2 then "This server took our new keys before and now only asks for the old ones: refused, since that could be a downgrade." else "This server has our new keys on record, which aren't ready yet.", info;
 	send_log := ifx !use2 && ready2 then v1_update else log_update;
 	info.sent2 = use2;
-	msg, ok := login_message(session, inv.id);
+	msg, ok := login_message_bind(session, ifx inv.has_root then cast([]u8) inv.root else cast([]u8) inv.id);
 	if !ok return "", 0, "Couldn't reach the server.", info;
 	sig: []u8;
 	if use2 {
@@ -383,7 +422,8 @@ member_login :: (inv: Invite, k: keys.Keypair, name: string, log_update: []u8 = 
 	} else {
 		sig = crypto.slhdsa_sign(k.signing, LOGIN_CONTEXT, msg,, temp);
 	}
-	b := etf.map_builder(7,, temp);
+	b := etf.map_builder(8,, temp);
+	if inv.has_root etf.map_put(*b, "bind", etf.vstring("root"));
 	etf.map_put(*b, "root", etf.vstring(hex(ifx use2 then k2.root else k.root,, temp)));
 	etf.map_put(*b, "signing_pub", etf.vstring(ifx use2 then hex(k2.signing_pub,, temp) else hex(k.signing_pub,, temp)));
 	if send_log.count {
@@ -402,7 +442,7 @@ member_login :: (inv: Invite, k: keys.Keypair, name: string, log_update: []u8 = 
 	etf.to_json(etf.vmap(etf.map_done(*b)), *sb);
 	body := builder_to_string(*sb,, temp);
 
-	req := http.Request.{method = "POST", path = "/api/v9/fc/login", authority = hex(inv.id,, temp), body = cast([]u8) body,
+	req := http.Request.{method = "POST", path = "/api/v9/fc/login", authority = sni, body = cast([]u8) body,
 		headers = .[.{"content-type", "application/json"}, .{"content-length", tprint("%", body.count)}]};
 	resp, err := http.h1_round_trip(*h, req,, temp);
 	if err != .None return "", 0, "Couldn't reach the server.", info;
@@ -478,6 +518,14 @@ stop :: (s: *Server) {
 
 close :: (s: *Server) {
 	if s.ctx tls.SSL_CTX_free(s.ctx);
+	if s.root {
+		suite2.free_keys2(*s.root.keys);
+		auth.free_log(*s.root.log);
+		clear_pending(s.root);
+		free(s.root.record.data);
+		free(s.root.host);
+		free(s.root);
+	}
 	sqlite.close(s.db);
 	free(s.name);
 	free(s.host.path);
@@ -511,6 +559,8 @@ meta_put :: (s: *Server, k: string, v: string) -> bool { return meta_put(s, k, c
 SCHEMA :: #string SQL
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v BLOB NOT NULL);
 CREATE TABLE IF NOT EXISTS users(id INTEGER PRIMARY KEY, root BLOB UNIQUE NOT NULL, signing_pub BLOB NOT NULL, name TEXT NOT NULL, left INTEGER NOT NULL DEFAULT 0, banned INTEGER NOT NULL DEFAULT 0, ban_reason TEXT, joined_name TEXT, avatar TEXT, avatar_type TEXT, avatar_data BLOB);
+CREATE TABLE IF NOT EXISTS fc_chains(id BLOB PRIMARY KEY, user INTEGER NOT NULL, record BLOB NOT NULL, made INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS fc_sigs(message INTEGER PRIMARY KEY, chain BLOB NOT NULL, q INTEGER NOT NULL, sig BLOB NOT NULL, nonce INTEGER NOT NULL, edit INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS sessions(token_hash BLOB PRIMARY KEY, user INTEGER NOT NULL REFERENCES users(id));
 CREATE INDEX IF NOT EXISTS sessions_user ON sessions(user);
 CREATE TABLE IF NOT EXISTS uploads(token TEXT PRIMARY KEY, user INTEGER NOT NULL, channel INTEGER NOT NULL, filename TEXT NOT NULL, size INTEGER NOT NULL,
@@ -654,7 +704,10 @@ login :: (c: *Conn, session: *tls.Session, req: http.Request) -> bool {
 	}
 	sig, sig_ok := base64_decode(field("sig"),, temp);
 	if !ok || !sig_ok || !update_ok return json_error(c, 400, 50035, "Invalid Form Body");
-	msg, has_msg := login_message(session, s.id);
+	// A login that names the root binds that, not the server ID (an invite that carried the root has no ID).
+	by_root := field("bind") == "root";
+	if by_root && !s.root return json_error(c, 400, 50035, "Invalid Form Body");
+	msg, has_msg := login_message_bind(session, ifx by_root then cast([]u8) s.root.keys.root else cast([]u8) s.id);
 	if !has_msg return json_error(c, 401, 0, "401: Unauthorized");
 	signed_ok := ifx suite2_login then crypto.blincs_verify(pub2, login_message2(msg), cast([]u8) sig) else crypto.slhdsa_verify(pub, LOGIN_CONTEXT, msg, cast([]u8) sig);
 	if !signed_ok return json_error(c, 401, 0, "401: Unauthorized");
@@ -903,7 +956,7 @@ serve_conn :: (c: *Conn) {
 	// Anything but fastcord (curl, CI runners, monitoring) reaches webhooks and nothing else, by any name.
 	plain := tls.negotiated_alpn(session) != ALPN;
 	name := tls.server_name(session);
-	if name && name != id_hex(c.server) && !plain return;
+	if name && name != id_hex(c.server) && !(c.server.root && name == root_hex(c.server)) && !plain return;
 
 	conn_requests(c, session, plain);
 }
@@ -949,6 +1002,18 @@ conn_requests :: (c: *Conn, session: *tls.Session, plain: bool) {
 		if req.method == "GET" && req.path == SUITES_PATH && !c.server.legacy_login {
 			// What a client reads before it logs in: which suites' logins this server takes (FEDERATED.md 16.9).
 			respond(c, 200, "{\"login\": [1, 2]}");
+			continue;
+		}
+		if req.method == "GET" && req.path == RECORD_PATH {
+			if !record_get(c) return;
+			continue;
+		}
+		if (req.method == "PUT" && req.path == CHAINS_PATH) || (req.method == "GET" && begins_with(req.path, tprint("%/", CHAINS_PATH))) {
+			if !chains_route(c, req) return;
+			continue;
+		}
+		if req.method == "POST" && req.path == ROTATE_PATH {
+			if !root_route(c, req) return;
 			continue;
 		}
 		if req.method == "POST" && req.path == "/api/v9/auth/logout" {
@@ -1998,10 +2063,19 @@ row_message :: (s: *Server, st: *sqlite.Stmt, nested := false, viewer: s64 = 0, 
 		sqlite.finalize(r);
 		reactions = etf.vlist(list);
 	}
-	return message_value(s, id, sqlite.col_int(st, 1), sqlite.col_int(st, 2), copy_string(sqlite.col_text(st, 3),, temp),
+	v := message_value(s, id, sqlite.col_int(st, 1), sqlite.col_int(st, 2), copy_string(sqlite.col_text(st, 3),, temp),
 		copy_string(sqlite.col_text(st, 4),, temp), sqlite.col_int(st, 5), reply, referenced, nonce, reactions, etf.vlist(mentioned), sqlite.col_int(st, 7) != 0, !sqlite.col_is_null(st, 8), kind, attachments_locked(s, id), ifx kind == POLL_RESULT then poll_result_embeds_locked(s, reply) else embeds_locked(s, id, (sqlite.col_int(st, 10) & SUPPRESS_EMBEDS) != 0), sqlite.col_int(st, 10),
 		ifx sqlite.col_is_null(st, 11) then etf.Value.{} else channel_locked(s, id), sqlite.col_int(st, 12) != 0, copy_string(sqlite.col_text(st, 13),, temp), copy_string(sqlite.col_text(st, 14),, temp),
 		ifx sqlite.col_is_null(st, 15) then etf.Value.{} else poll_locked(s, id, viewer));
+	fc := message_sig_value(s, id);
+	if v.kind == .Map && fc.kind == .Map {
+		pairs: [..]etf.Pair;
+		pairs.allocator = temp;
+		array_add(*pairs, ..v.map);
+		array_add(*pairs, .{etf.vstring("fc_sig"), fc});
+		v.map = pairs;
+	}
+	return v;
 }
 
 // drop_files deletes the files of the messages in set (SQL listing message IDs, which may use ?1), run
@@ -2912,6 +2986,7 @@ channel_messages :: (c: *Conn, req: http.Request) -> bool {
 				id, question, poll_answers, (id >> 22) + DISCORD_EPOCH_MS + poll_hours * 3_600_000, cast(int) multiselect);
 			if forward && ok ok = sqlite.run(s.db, "INSERT INTO snapshot_files(message, attachment) SELECT ?, id FROM attachments WHERE message = ?;", id, source);
 			if ok ok = sqlite.run(s.db, "UPDATE thread_members SET joined = 1 WHERE thread = ? AND user = ?;", channel, user); // posting rejoins a thread
+			if ok ok = save_message_sig(s, id, v.map, false);
 			for ids if ok ok = sqlite.run(s.db, "INSERT OR IGNORE INTO mentions(message, user) SELECT ?, id FROM users WHERE id = ? AND left = 0;", id, it);
 			bad_file := false;
 			if ok ok, bad_file = attach_uploads_locked(s, id, user, channel, atts);
@@ -3005,6 +3080,7 @@ one_message :: (c: *Conn, req: http.Request, user: s64, name: string, channel: s
 				&& sqlite.run(s.db, "UPDATE messages SET content = ?, edited = ?, everyone = ? WHERE id = ?;", content.s, snowflake(s), cast(int) everyone, message)
 				&& sqlite.run(s.db, "DELETE FROM mentions WHERE message = ? AND user IS NOT (SELECT r.author FROM messages m JOIN messages r ON r.id = m.reply WHERE m.id = ?);", message, message);
 			for mention_ids(content.s) if ok ok = sqlite.run(s.db, "INSERT OR IGNORE INTO mentions(message, user) SELECT ?, id FROM users WHERE id = ? AND left = 0;", message, it);
+			if ok ok = save_message_sig(s, message, v.map, true);
 			// Previews of links the edit removed go now; the worker refreshes the rest.
 			links: [MAX_LINKS]string;
 			for link_urls(content.s) links[it_index] = it;

@@ -101,6 +101,8 @@ Persisted :: struct {
 	default_key: string; // Settings > Keys: the root (hex) of the keypair new servers use
 	hosted_keys: Table(string, string); // self-hosted server ID (hex) -> the root (hex) of the keypair it logs in with
 	hosted_moved: Table(string, string); // self-hosted server ID (hex) -> "2" once it saw our suite 2 log: no v1 login to it again
+	hosted_records: Table(string, string); // server root (hex) -> base64 of the newest authority log held for it, so a rollback is refused after a restart
+	hosted_forks: Table(string, string); // server root (hex) -> base64 of the conflicting log, when it showed two histories
 	drafts: Table(string, string); // channel -> unsent composer text, kept across restarts (not encrypted DMs')
 	keybinds: []Persisted_Keybind; // Settings > Keybinds (keybinds.jai)
 	expressions: Persisted_Expressions; // the pickers' skin tone, favourite emoji and use counts (pickers_data.jai)
@@ -352,6 +354,7 @@ apply_persisted :: (p: *Persisted) {
 	youtube_ytdlp = clamp(p.youtube_ytdlp, YT_ASK, YT_OFF);
 	app.view.hide_members = p.members_hidden;
 	app.view.hide_dm_profile = p.dm_profile_hidden;
+	hosted_records_restore(*p.hosted_records, *p.hosted_forks);
 	hosted_restore(p.hosted_servers, *p.hosted_names, *p.hosted_moved);
 	default_key = copy_string(p.default_key);
 	hosted_keys_restore(*p.hosted_keys);
@@ -421,6 +424,7 @@ snapshot :: () -> string {
 	p.default_key = default_key;
 	p.hosted_keys = hosted_keys_snapshot();
 	p.hosted_moved = hosted_moved_snapshot();
+	p.hosted_records, p.hosted_forks = hosted_records_snapshot();
 	for * cs, cid: app.chats {
 		text := ui.editor_text(*cs.editor);
 		ch := dc.channel_get(store(), cid);

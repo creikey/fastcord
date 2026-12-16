@@ -417,6 +417,7 @@ Send_Options :: struct {
 	location: string; // x-context-properties location ("" -> "chat_input")
 	sticker_ids: []Snowflake;
 	poll: *Poll_Draft; // a new poll (content empty), polls.jai
+	fc_sig: string; // A hosted server's signature of this message (a JSON object, serve.sign_message), sent as "fc_sig"; set by send_message.
 	files: []Upload_File; // uploaded at send (POST /attachments + PUT each, then the message)
 	attachments: []Draft_Attachment; // already staged with upload_draft (the composer's flow)
 	tag: u64;
@@ -428,6 +429,10 @@ write_message_body_prefix :: (w: *Json, channel_id: Snowflake, content: string, 
 	json_kstr(w, "content", content);
 	json_kstr(w, "nonce", snowflake_string(nonce));
 	json_kbool(w, "tts", opts.tts);
+	if opts.fc_sig {
+		json_key(w, "fc_sig");
+		json_raw(w, opts.fc_sig);
+	}
 	if opts.forward_message {
 		json_key(w, "message_reference");
 		json_obj(w);
@@ -481,8 +486,14 @@ message_send_body :: (channel_id: Snowflake, content: string, nonce: Snowflake, 
 
 // send_message inserts an optimistic pending message (replaced by the
 // MESSAGE_CREATE / response with the same nonce) and queues the POST.
-send_message :: (c: *Client, channel_id: Snowflake, content: string, opts := Send_Options.{}) -> Snowflake {
+// hosted_signer, set by the app, signs a message for a self-hosted server whose invite named its root: it returns the
+// "fc_sig" JSON object (in temp), or "" when there is no key ready to sign with. edit_message gets the message's ID.
+hosted_signer: (c: *Client, channel_id: Snowflake, message_id: Snowflake, nonce: Snowflake, reply_to: Snowflake, content: string) -> string;
+
+send_message :: (c: *Client, channel_id: Snowflake, content: string, opts_ := Send_Options.{}) -> Snowflake {
 	nonce := nonce_next(*c.id.nonces);
+	opts := opts_;
+	if c.cfg.hosted.has_root && hosted_signer && content opts.fc_sig = hosted_signer(c, channel_id, 0, nonce, opts.reply_to, content);
 	s := *c.store;
 	msg := new_message(s);
 	msg.id = nonce;
@@ -522,6 +533,7 @@ send_message :: (c: *Client, channel_id: Snowflake, content: string, opts := Sen
 		o2.attachments = .[];
 		o2.location = "";
 		o2.sticker_ids = array_copy(opts.sticker_ids,, a);
+		o2.fc_sig = copy_string(opts.fc_sig,, a);
 		if opts.attachments {
 			j.drafts = NewArray(opts.attachments.count, Draft_Attachment,, a);
 			for opts.attachments j.drafts[it_index] = .{it.handle, copy_string(it.filename,, a), copy_string(it.description,, a), it.spoiler};
@@ -574,6 +586,13 @@ edit_message :: (c: *Client, channel_id: Snowflake, message_id: Snowflake, conte
 	json_init(*w);
 	json_obj(*w);
 	json_kstr(*w, "content", content);
+	if c.cfg.hosted.has_root && hosted_signer {
+		sig := hosted_signer(c, channel_id, message_id, 0, 0, content);
+		if sig {
+			json_key(*w, "fc_sig");
+			json_raw(*w, sig);
+		}
+	}
 	json_obj_end(*w);
 	j := job_new(.Api, .Edit_Message);
 	j.method = "PATCH";
