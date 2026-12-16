@@ -1152,6 +1152,28 @@ script_command :: (path: string, f: []string, t: *float64, depth := 0) {
 		// serve_dht: the next serve_join also runs a DHT node (loopback, a random UDP port), so members can file and fetch key bundles.
 		script_dht = true;
 		return;
+	case "expect_pool";
+		// expect_pool: the serve_join server keeps single-use sets of ours (the app sent its pool with its bundle), within 120 s.
+		if !script_server script_fail(path, "expect_pool: no serve_join");
+		start := current_time_monotonic();
+		while !serve.pool_count(script_server) && to_float64_seconds(current_time_monotonic() - start) < 120 {
+			script_frame(t);
+			sleep_milliseconds(16);
+		}
+		if !serve.pool_count(script_server) script_fail(path, "expect_pool: the server holds no single-use set");
+		return;
+	case "expect_directory_fetch";
+		// expect_directory_fetch: a fetch of our own bundle through the server (as a first DM with someone who filed one would)
+		// comes back checked and its seq is kept as the floor, within 120 s.
+		if !script_server || !idk.v2.count script_fail(path, "expect_directory_fetch: needs serve_dht, serve_join and suite2_move");
+		if !directory_start(1234, 5678, idk.v2[0].keys.root) script_fail(path, "expect_directory_fetch: no server to ask");
+		start := current_time_monotonic();
+		while !dir.floors.count && to_float64_seconds(current_time_monotonic() - start) < 120 {
+			script_frame(t);
+			sleep_milliseconds(16);
+		}
+		if !dir.floors.count script_fail(path, "expect_directory_fetch: the bundle never came back");
+		return;
 	case "expect_directory";
 		// expect_directory: the serve_join server's DHT node holds our bundle (the app filed it after login), within 120 s.
 		if !script_server || !script_server.dht || !idk.v2.count script_fail(path, "expect_directory: needs serve_dht, serve_join and suite2_move");

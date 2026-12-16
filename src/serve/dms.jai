@@ -654,6 +654,14 @@ e2e_bundle :: (c: *Conn, req: http.Request) -> bool {
 
 HELLO_KIND :: 1; // E2E's packet kind of a Hello (src/e2e/protocol.jai).
 
+// Tests only (the app's expect_pool script command): how many single-use sets the server holds for its members.
+pool_count :: (s: *Server) -> int {
+	locks.guard(*s.db_mu);
+	st := sqlite.prepare(s.db, "SELECT COUNT(*) FROM e2e_sets;");
+	defer sqlite.finalize(st);
+	return ifx sqlite.step(st) == .Row then sqlite.col_int(st, 0) else 0;
+}
+
 // Tests only (the app's serve_member script command): the bundle of the member called name, unchecked.
 bundle_for_test :: (s: *Server, name: string, bundle: string) {
 	locks.guard(*s.db_mu);

@@ -127,7 +127,8 @@ encrypted_frame :: () {
 		e2e_submit(e2e.request(.Outbox, .{carrier = carrier_name(c)}));
 	}
 	for ee.bundled if !array_find(connections(), it.client) || platform.time_now() - it.at > BUNDLE_S remove it;
-	if identity_ready() for c: connections() if c.cfg.hosted.host && c.store.ready {
+	// A suite 2 identity files its Directory bundle and pool instead (directory.jai).
+	if identity_ready() for c: connections() if c.cfg.hosted.host && c.store.ready && !identity_k2(identity_of_client(c)) {
 		published := false;
 		for ee.bundled if it.client == c published = true;
 		if published continue;
@@ -189,6 +190,7 @@ encrypted_frame :: () {
 					ch.has_session, ch.loaded = true, false; // Reload for the peer's root.
 					if !r.quiet ch.encrypted = true;
 					for ee.bundled if carrier_name(it.client) == r.conv.carrier remove it; // maybe ours was answered: publish another
+					directory_answered(r.conv.carrier);
 					e2e_submit(e2e.request(.Gifts, r.conv));
 				}
 				// On a hosted server every DM is encrypted, so a peer's Hello is answered without asking; so is a

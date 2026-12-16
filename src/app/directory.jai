@@ -89,6 +89,33 @@ directory_made :: (r: *e2e.Request) {
 	j.bundle = array_copy(cast([]u8) r.packet,, context.default_allocator);
 	directory_hosts(j, c);
 	directory_spawn(j);
+	directory_pool(c, r.packet);
+}
+
+// directory_pool hands the hosted server the bundle's sets too, as the Hellos serve keeps for its members: set 0 as the
+// bundle and the rest as the pool it gives out one at a time. A set's private half answers an Init on any carrier.
+directory_pool :: (c: *dc.Client, bundle: string) {
+	b, ok := e2e.parse_bundle2(xx bundle, key_now_ms());
+	if !ok return;
+	hello :: (b: *e2e.Bundle2, i: int) -> string {
+		p: e2e.Packet;
+		if !e2e.bundle2_hello(b, i, *p) return "";
+		return fc_text.encode(e2e.bytes(*p),, temp);
+	}
+	sb: String_Builder;
+	sb.allocator = temp;
+	append(*sb, tprint("{\"bundle\": \"%\", \"sets\": [", hello(*b, 0)));
+	for 1..b.count - 1 {
+		if it > 1 append(*sb, ", ");
+		append(*sb, tprint("\"%\"", hello(*b, it)));
+	}
+	append(*sb, "]}");
+	dc.e2e_bundle_call(c, "PUT", "/users/@me/e2e-bundle", builder_to_string(*sb,, temp));
+}
+
+// directory_answered: a set of ours was used on this carrier, so a new bundle replaces it.
+directory_answered :: (carrier: string) {
+	for dir.published if carrier_name(it.client) == carrier remove it;
 }
 
 // directory_hosts: the servers a job may ask. A put goes through only, and a get through each of, the connections we
