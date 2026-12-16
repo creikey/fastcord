@@ -43,6 +43,7 @@ dc :: #import "discord";
 dht :: #import "dht";
 witness :: #import "witness";
 relay :: #import "relay";
+names :: #import "names";
 DAVE :: #import "voice_dave";
 e2e :: #import "e2e";
 sqlite :: #import "sqlite";
@@ -129,6 +130,7 @@ TARGETS :: Target.[
 	.{"dht", run_dht, "\x03\x01\0\0\0", "", .Bytes},
 	.{"witness", run_witness, "u\0\0\0\0", "", .Bytes},
 	.{"page", run_page, "<html><head><title>a &amp; b</title><meta property=\"og:title\" content='x'><meta name=description content=\"d\"></head>", "", .Bytes},
+	.{"names", run_names, "\x02\0\0\x7f", "", .Bytes},
 ];
 
 oracle :: (ok: bool, what: string, args: ..Any) {
@@ -749,6 +751,52 @@ Memory_Stream :: struct { rest: []u8; chunk: int; }
 memory_stream :: (data: []u8, chunk: int) -> netio.Stream {
 	m := New(Memory_Stream,, temp);
 	m.* = .{data, chunk};
+// Delegated names (src/names). The first byte picks the parser: a label, a path, a delegation overlaid on a
+// well-formed unsigned one (so the accepting path is reachable), or a packed grant with its log.
+names_template: []u8;
+
+run_names :: (data: []u8) {
+	if !names_template.count {
+		z: [32]u8;
+		names_template = names.delegation_body(z, .BLINCS_128, 1, .{label = "community", delegable = true, depth = 2, types = names.REC_ALL, seq = 1, issued = 1000, expiry = 2000});
+	}
+	if !data.count return;
+	rest := array_view(data, 1, data.count - 1);
+	mode := data[0] % 4;
+	if mode == 0 {
+		label, e := names.normalize_label(cast(string) rest);
+		if took("label", e == .None) {
+			again, e2 := names.normalize_label(label);
+			oracle(e2 == .None && again == label && label.count <= names.MAX_LABEL, "names: a folded label folds to something else");
+			for 0..label.count - 1 oracle(label[it] != #char "/", "names: a label holds a slash");
+			names.label_flags(label);
+		}
+	} else if mode == 1 {
+		p, r := names.normalize_path(cast(string) rest);
+		if took("path", r == .Ok) {
+			again, r2 := names.normalize_path(p);
+			oracle(r2 == .Ok && again == p, "names: a folded path folds to something else");
+		}
+		if rest.count > 2 names.confusable(cast(string) array_view(rest, 0, rest.count / 2), cast(string) array_view(rest, rest.count / 2, rest.count - rest.count / 2));
+	} else if mode == 2 {
+		d, body, sig, r := names.parse_delegation(overlay(names_template, rest));
+		if took("delegation", r == .Ok) {
+			l, e := names.normalize_label(d.label);
+			oracle(e == .None && l == d.label && d.depth <= names.MAX_DEPTH && (d.delegable || d.depth == 0) && d.expiry > d.issued, "names: a parsed delegation breaks its own rules");
+			oracle(body.count + sig.count == names_template.count, "names: a parsed delegation has the wrong size");
+		}
+	} else {
+		a, b, ok := names.unpack_proof(rest);
+		if took("proof", ok) {
+			again := names.pack_proof(a, b);
+			oracle(again.count == rest.count && memcmp(again.data, rest.data, rest.count) == 0, "names: a packed grant doesn't pack back to its bytes");
+		}
+		z: [32]u8;
+		_, r := names.check_proof(rest, z, 0, 1500);
+		oracle(r != .Ok, "names: junk verified as a grant");
+	}
+}
+
 	read :: (p: *void, dst: []u8) -> int, netio.Error {
 		m := cast(*Memory_Stream) p;
 		if !m.rest.count return 0, .Closed;

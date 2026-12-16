@@ -402,7 +402,7 @@ test_dht :: (now: s64, A: *Id, B: *Id, C: *Id) {
 	nb, nu, _ := names.unpack_proof(store_fetch(null, B.k.root, "chat"));
 	check(names.publish(s.nodes[6], nb, nu) >= 4, "a newer grant is stored");
 	r, res = names.resolve(*ctx, B.k.root, "chat", names.REC_SERVER, now);
-	check(res == .Ok, "and still resolves");
+	check(res == .Ok, tprint("and still resolves (%)", res));
 }
 
 seed: u64;
