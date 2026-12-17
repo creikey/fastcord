@@ -131,8 +131,20 @@ set_backup_dir :: (s: *Server, dir: string) -> bool {
 // digits), so no bearer invite is needed. A member with that key owns the server at once; anyone else owns it
 // when they first join with that key, invite or not, and the one-use owner invite is dropped.
 set_owner_key :: (s: *Server, root_hex: string) -> bool, string {
+	ok, message, owner := set_owner_key_db(s, root_hex);
+	if ok && owner {
+		g := etf.map_builder(3,, temp);
+		etf.map_put(*g, "id", snow(s.guild));
+		etf.map_put(*g, "owner_id", snow(owner));
+		etf.map_put(*g, "pending_owner_id", .{});
+		broadcast(s, "GUILD_UPDATE", etf.vmap(etf.map_done(*g)));
+	}
+	return ok, message;
+}
+
+set_owner_key_db :: (s: *Server, root_hex: string) -> bool, string, s64 {
 	root: [32]u8;
-	if root_hex.count != 64 || !unhex(root_hex, root) return false, "an owner key is 64 hex digits (fastcord -key prints yours)";
+	if root_hex.count != 64 || !unhex(root_hex, root) return false, "an owner key is 64 hex digits (fastcord -key prints yours)", 0;
 	locks.guard(*s.db_mu);
 	st := sqlite.prepare(s.db, "SELECT id, name FROM users WHERE root = ? AND left = 0 AND banned = 0;");
 	sqlite.bind(st, 1, cast([]u8) root);
@@ -143,9 +155,9 @@ set_owner_key :: (s: *Server, root_hex: string) -> bool, string {
 	ok := sqlite.exec(s.db, "BEGIN;") && sqlite.run(s.db, "DELETE FROM invites WHERE owner = 1;");
 	if member ok = ok && meta_put(s, "owner", tprint("%", member)) && sqlite.run(s.db, "DELETE FROM meta WHERE k IN ('owner_root', 'pending_owner', 'pending_owner_nonce');");
 	else ok = ok && meta_put(s, "owner_root", root);
-	if !ok || !sqlite.exec(s.db, "COMMIT;") { sqlite.exec(s.db, "ROLLBACK;"); return false, copy_string(sqlite.errmsg(s.db),, temp); }
-	if member return true, tprint("% now owns the server.", name);
-	return true, "The key you named owns the server once it joins, with any invite or none.";
+	if !ok || !sqlite.exec(s.db, "COMMIT;") { sqlite.exec(s.db, "ROLLBACK;"); return false, copy_string(sqlite.errmsg(s.db),, temp), 0; }
+	if member return true, tprint("% now owns the server.", name), member;
+	return true, "The key you named owns the server once it joins, with any invite or none.", 0;
 }
 
 // invite_address is where invites send members: the owner's public address and port (Server Settings' Network),

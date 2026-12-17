@@ -1,0 +1,22 @@
+# The owner hands a hosted server on, and the record still names them (Hosting 5): the app asks them to approve the new
+# owner, since apps refuse the server's changes until the record follows. Two members, the old owner approves.
+wait 5
+suite2_move
+serve_root
+serve_join
+serve_member bob
+settle 3
+click 36 157
+settle 3
+serve_claim
+serve_owner bob
+settle 3
+shot build/ui-host_ratify-prompt.png
+expect_visible "Approve the New Owner"
+click_text "Approve"
+shot build/ui-host_ratify-working.png
+settle 60
+expect_not_visible "The server answered with an error"
+expect_not_visible "Approve the New Owner"
+shot build/ui-host_ratify-after.png
+expect_served

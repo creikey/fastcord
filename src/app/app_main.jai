@@ -1241,14 +1241,16 @@ script_command :: (path: string, f: []string, t: *float64, depth := 0) {
 		// serve_member <name> [bundle]: another member joins the serve_join server with a fresh key, on a
 		// thread; with bundle, serve also keeps an E2E prekey bundle of theirs.
 		if !script_server || f.count < 2 script_fail(path, "serve_member: needs serve_join and a name");
-		Member :: struct { invite: string; name: string; bundle: bool; }
+		Member :: Script_Member;
 		// On the heap: the thread outlives this frame's temp, which each script frame resets.
 		push_allocator(context.default_allocator);
 		m := New(Member);
 		m.invite = serve.invite_url(script_server, "127.0.0.1", script_server.listener.port, serve.first_invite(script_server), allocator = context.default_allocator);
 		m.name, m.bundle = copy_string(f[1]), f.count > 2 && f[2] == "bundle";
+		array_add(*script_members, m);
 		th := dc.spawn(m, (m: *Member) {
 			k := keys.generate(m.name);
+			m.root = k.root;
 			recs: serve.Records; // A server with a root needs its record followed.
 			token, status, message := serve.member_login(serve.parse_invite(m.invite), k, m.name, recs = *recs);
 			if !token log_error("serve_member %: % %", m.name, status, message);
@@ -1265,6 +1267,41 @@ script_command :: (path: string, f: []string, t: *float64, depth := 0) {
 			sleep_milliseconds(5);
 		}
 		if !thread_is_done(th) script_fail(path, "serve_member: % never joined", m.name);
+		return;
+	case "serve_claim";
+		// serve_claim: the serve_join server (with a root) names its owner in its record, as its next start would, and the app
+		// reads that record. Seconds. The root is rebuilt in place, so only for a test.
+		h := root_key_hosted();
+		if !script_server || !script_server.root || !h script_fail(path, "serve_claim: needs serve_root, serve_join and a joined server");
+		script_server.root = null;
+		why := serve.ensure_root(script_server, "127.0.0.1", script_server.listener.port);
+		if why script_fail(path, "serve_claim: %", why);
+		Claim :: struct { inv: serve.Invite; ok: bool; message: string; }
+		push_allocator(context.default_allocator);
+		cl := New(Claim);
+		cl.inv = h.inv;
+		th := dc.spawn(cl, (cl: *Claim) {
+			res := serve.resolve_record(cl.inv, *hosted_recs);
+			cl.ok = res.ok;
+			cl.message = copy_string(res.message);
+		});
+		start := current_time_monotonic();
+		while !thread_is_done(th) && to_float64_seconds(current_time_monotonic() - start) < 60 {
+			script_frame(t);
+			sleep_milliseconds(5);
+		}
+		if !thread_is_done(th) || !cl.ok script_fail(path, "serve_claim: %", cl.message);
+		return;
+	case "serve_owner";
+		// serve_owner <name>: the serve_join server's owner becomes that serve_member on the file, as -owner:<key> does. Its record
+		// still names us, so a server with a root then asks us to approve the new owner.
+		if !script_server || f.count < 2 script_fail(path, "serve_owner: needs serve_join and a member's name");
+		for script_members if it.name == f[1] {
+			ok, why := serve.set_owner_key(script_server, keys.root_hex(it.root));
+			if !ok script_fail(path, "serve_owner: %", why);
+			return;
+		}
+		script_fail(path, "serve_owner: no member %", f[1]);
 		return;
 	case "suite2_move";
 		// suite2_move [rotate]: the headless run's throwaway key is written, with its log, under build/suite2_ui_data (never the
@@ -1582,6 +1619,8 @@ script_root: bool; // serve_root's
 script_dht: bool; // serve_dht's
 script_name: string; // serve_name's, heap
 script_server: *serve.Server; // serve_join's
+Script_Member :: struct { invite: string; name: string; bundle: bool; root: [32]u8; }
+script_members: [..]*Script_Member; // serve_member's, heap
 
 // Runs script lines, by default on the shared clock (the sweep replays per-screen setup this way).
 script_exec :: (lines: []string, path: string, t := *script_t) {
