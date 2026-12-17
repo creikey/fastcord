@@ -16,6 +16,10 @@ Dht_Host :: struct {
 	list_tags: []string; // The topics this server lists itself under (list_set), none when it isn't listed.
 	list_about: string;
 	next_list: s64;      // Unix seconds when the listing is announced again.
+	list_thread: *Thread; // Signs and mines the next announcement (list_tick); the DHT thread only files it.
+	list_busy: bool;      // Atomic: list_thread is working.
+	list_mu: locks.Mutex;
+	list_ready: listing.Prepared; // Under list_mu: made by list_thread, not yet filed.
 }
 
 dht_tags_registered: bool; // The verifier table is the process's: tests start several servers.
@@ -104,6 +108,8 @@ dht_stop :: (s: *Server) {
 	if !h return;
 	atomic_store(*h.stop, true);
 	locks.join(h.thread);
+	if h.list_thread locks.join(h.list_thread);
+	listing.free_prepared(*h.list_ready);
 	dht.stop_quic(h.listener);
 	free(h.node);
 	free(h);
@@ -136,13 +142,11 @@ dht_loop :: (s: *Server) {
 			locks.guard(*s.db_mu);
 			meta_put(s, "dht_peers", state);
 		}
-		if h.list_tags.count && s.root && unix_ms() / 1000 >= h.next_list {
-			list_announce(s);
-			h.next_list = unix_ms() / 1000 + listing.REANNOUNCE_S;
-		}
 		for 1..DHT_REPUBLISH_S {
+			list_tick(s);
 			if atomic_load(*h.stop) return;
 			sleep_milliseconds(1000);
+			reset_temporary_storage();
 		}
 	}
 }

@@ -56,11 +56,67 @@ list_restore :: (s: *Server) {
 }
 
 // list_announce signs this server's listing and files it, with a pointer per topic, on its own node and the nearest ones.
-// False when it can't be made. Signing and mining take a few seconds.
+// False when it can't be made. Signing and mining take a few seconds, so the DHT thread doesn't call this: it starts
+// list_work on a thread of its own (list_tick) and files what that made. This is both steps in a row, for a caller that
+// can wait.
 list_announce :: (s: *Server) -> bool {
+	p, ok := list_prepare(s);
+	if !ok return false;
+	list_file(s, p);
+	listing.free_prepared(*p);
+	return true;
+}
+
+// list_tick is the DHT thread's part of the listing, once a second: it files an announcement the listing thread finished, and
+// when the next one is due (every REANNOUNCE_S, or at once after list_set) starts that thread. The thread signs and mines;
+// the DHT thread, which must keep answering its peers, only files the finished records.
+list_tick :: (s: *Server) {
+	h := s.dht;
+	locks.lock(*h.list_mu);
+	p := h.list_ready;
+	h.list_ready = .{};
+	locks.unlock(*h.list_mu);
+	if p.records.count {
+		list_file(s, p);
+		listing.free_prepared(*p);
+	}
+	if !h.list_tags.count || !s.root || unix_ms() / 1000 < h.next_list || atomic_load(*h.list_busy) return;
+	if h.list_thread locks.join(h.list_thread);
+	atomic_store(*h.list_busy, true);
+	h.next_list = unix_ms() / 1000 + listing.REANNOUNCE_S;
+	h.list_thread = spawn(s, list_work);
+}
+
+list_work :: (s: *Server) {
+	h := s.dht;
+	p, ok := list_prepare(s);
+	if ok {
+		locks.lock(*h.list_mu);
+		listing.free_prepared(*h.list_ready);
+		h.list_ready = p;
+		locks.unlock(*h.list_mu);
+	}
+	reset_temporary_storage();
+	atomic_store(*h.list_busy, false);
+}
+
+list_file :: (s: *Server, p: listing.Prepared) {
+	h := s.dht;
+	acks := listing.file_prepared(h.node, p);
+	tags: []string;
+	{
+		locks.guard(*s.db_mu);
+		tags = h.list_tags;
+	}
+	host_log(s, "Listed under %: % stores on other nodes", join(..tags, separator = ", "), acks);
+}
+
+// list_prepare is list_announce up to the network: the signed listing and the mined pointers. Any thread may run it.
+list_prepare :: (s: *Server) -> listing.Prepared, bool {
+	none: listing.Prepared;
 	h := s.dht;
 	r := s.root;
-	if !h || !r || !h.list_tags.count return false;
+	if !h || !r || !h.list_tags.count return none, false;
 	host, port := invite_address(s);
 	code := first_invite(s);
 	members := 0;
@@ -72,17 +128,17 @@ list_announce :: (s: *Server) -> bool {
 		tags = h.list_tags;
 		about = h.list_about;
 	}
-	if !tags.count return false;
+	if !tags.count return none, false;
 	locks.lock(*r.mu);
 	update := array_copy(r.record,, temp);
 	locks.unlock(*r.mu);
 	spec := listing.Spec.{name = ifx s.name then s.name else "fastcord server", description = about, invite = ifx code then invite_url(s, host, port, code) else "",
 		tags = tags, members = cast(u32) members, seq = cast(u64) (unix_ms() / 1000)};
 	value := listing.make(*r.keys, update, spec);
-	if !value.count { host_log(s, "The server's listing couldn't be made."); return false; }
-	acks := listing.announce(h.node, r.keys.root, value, spec);
-	host_log(s, "Listed under %: % stores on other nodes", join(..tags, separator = ", "), acks);
-	return true;
+	if !value.count { host_log(s, "The server's listing couldn't be made."); return none, false; }
+	p := listing.prepare(h.node, r.keys.root, value, spec);
+	if !p.records.count { host_log(s, "The server's listing couldn't be made."); return none, false; }
+	return p, true;
 }
 
 // GET LISTING_PATH/<topic>: the servers listed under a topic, as {"listings": [{"root": hex, "weight": n, "value": base64}]}, the

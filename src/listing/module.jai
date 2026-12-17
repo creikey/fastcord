@@ -269,20 +269,47 @@ record_verify :: (r: *dht.Record, now_ms: s64) -> s64 {
 // announce files the signed listing (value, from make) under the server's root and a pointer to it in each topic's bucket, on the
 // nodes nearest each key. It returns how many stores the nodes accepted in all. Mining a pointer takes a moment per topic.
 announce :: (n: *dht.Node, root: [32]u8, value: []u8, s: Spec) -> int {
+    p := prepare(n, root, value, s);
+    acks := file_prepared(n, p);
+    free_prepared(*p);
+    return acks;
+}
+
+// A Prepared is an announcement ready to file: its records, every pointer's proof of work already mined. Its memory is the heap's,
+// so it can pass from the thread that made it to the one that files it.
+Prepared :: struct { records: [..]dht.Record; }
+
+// prepare does announce's work apart from the network: checking the value and mining a pointer per topic, which takes a moment
+// each. It only reads the node's clock, so any thread may run it; the records are none if the value or the spec is bad.
+prepare :: (n: *dht.Node, root: [32]u8, value: []u8, s: Spec) -> Prepared {
+    p: Prepared;
     now := dht.now_ms(n);
     l, res := check_value(value, root, now);
-    if res != .Ok || !spec_ok(s) return 0;
-    rec := dht.Record.{root, RECORD_TAG, l.seq, min(l.expiry, l.log_expiry), value};
-    acks := dht.publish_record(n, *rec);
+    if res != .Ok || !spec_ok(s) return p;
+    array_add(*p.records, .{root, RECORD_TAG, l.seq, min(l.expiry, l.log_expiry), array_copy(value)});
     for s.tags {
         b := bucket_of(root, it);
         br := bucket_root(it, b);
         e := make_pointer(br, root, s.seq);
         expiry, _ := pointer_check(e, br, now);
-        pr := dht.Record.{br, INDEX_TAG, s.seq, expiry, e};
-        acks += dht.publish_record(n, *pr);
+        pointer: []u8 = e;
+        array_add(*p.records, .{br, INDEX_TAG, s.seq, expiry, array_copy(pointer)});
     }
+    return p;
+}
+
+// file_prepared stores a prepared announcement on the nodes nearest each key, and returns how many stores they accepted in all. It is
+// network traffic on the node, so the node's own thread does it.
+file_prepared :: (n: *dht.Node, p: Prepared) -> int {
+    acks := 0;
+    for * p.records acks += dht.publish_record(n, it);
     return acks;
+}
+
+free_prepared :: (p: *Prepared) {
+    for p.records array_free(it.value);
+    array_free(p.records);
+    p.* = .{};
 }
 
 Found :: struct {
