@@ -1110,6 +1110,7 @@ Keep Current Permissions
 Keep Other Accounts Connected
 Keep these somewhere safe. Each code signs you in once if you lose your authenticator app; they are shown only now.
 Keep your server private, or open it up for more people to join.
+Key
 Key taken when the conversation began; safety numbers not compared.
 Keybinds
 Keybinds only work while fastcord is focused. To use them in other apps, allow fastcord under Input Monitoring in System Settings, then restart fastcord.

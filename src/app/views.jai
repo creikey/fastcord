@@ -809,6 +809,13 @@ chat_header :: (ch: *dc.Channel) {
 				spacer(.X, 8);
 			}
 			label(dm_name(ch), .Medium, 16, T("--text-strong"), 20);
+			// The root their session is with: an impostor's pasted About Me line starts a session with someone else's keys.
+			if ch.kind == .DM && encrypted_dm(ch) && encrypted_channel(ch.id).has_peer {
+				spacer(.X, 10);
+				label(L("Key"), .Medium, 12, T("--text-muted"), 16);
+				spacer(.X, 4);
+				label(peer_fingerprint(encrypted_channel(ch.id).peer_root), .Mono, 12, T("--text-muted"), 16);
+			}
 		} else {
 			thread_header_prefix(ch);
 			icon("hash", channel_icon_name(ch), 20, T("--channel-icon"));

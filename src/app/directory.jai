@@ -216,6 +216,12 @@ directory_heard :: (dm: dc.Snowflake) {
 	for dir.starts if it.dm == dm { free(it.bundle.data); remove it; }
 }
 
+// peer_fingerprint is the first 10 characters of a root's About Me line, to see which root a DM is with at a glance.
+peer_fingerprint :: (root: [32]u8) -> string {
+	line := keydir.fingerprint_line(root);
+	return slice(line, keydir.FINGERPRINT_TAG.count, 10);
+}
+
 // directory_root_of: the root a person put in their About Me as "fastcord:" and 43 base64url characters, if we've seen
 // their profile. It is opt-in, since it shows everyone that the account uses fastcord. A wrong one only fails: the
 // bundle filed under a root is signed by that root.
