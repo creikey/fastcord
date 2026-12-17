@@ -179,6 +179,7 @@ names_job_free :: (j: *Name_Job) {
 
 // names_frame finishes the lookups and the publishing that ended. Called every frame by trust_frame.
 names_frame :: () {
+	root_key_frame();
 	for < nms.jobs {
 		j := it;
 		if !thread_is_done(j.thread) continue;

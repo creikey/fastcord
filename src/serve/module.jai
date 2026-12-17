@@ -1077,7 +1077,9 @@ hs_one :: (c: *Conn, req: http.Request) -> bool {
 	if !client_proto_ok(s, r.proto) return json_error(c, 426, 0, "This server runs a newer fastcord than yours. Update fastcord to join it.");
 	st := New(Hs_State);
 	set, priv := suite2.prekey_set_generate(s.root.keys.root, cast(u64) snowflake(s), unix_ms() / 1000 + HS_SET_SECONDS);
+	locks.lock(*s.root.pending_mu); // A rotation swaps the signing key and frees its cache under this.
 	signed, ok := suite2.prekey_set_sign(*set, s.root.keys.signing, s.root.keys.signing_pub, s.root.keys.cache);
+	locks.unlock(*s.root.pending_mu);
 	if !ok { free(st); return json_error(c, 500, 0, "500: Internal Server Error"); }
 	memcpy(st.set.data, signed.data, signed.count);
 	array_free(signed);

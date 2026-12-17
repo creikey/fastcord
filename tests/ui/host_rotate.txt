@@ -1,0 +1,37 @@
+# An owner rotates their server's signing key from Server Settings > Server Info (Hosting 5): the page says plainly that
+# members are untouched, the owner's identity signs the approval on a thread, and the server takes it into its record.
+wait 5
+suite2_move
+serve_root
+serve_join
+settle 3
+click 36 157
+settle 3
+click 160 58
+settle 2
+click_text "Server Settings"
+settle 2
+move 250 500
+scroll 0 -800
+settle 1
+shot build/ui-host_rotate-side.png
+click_text "Server Info"
+settle 2
+move 700 500
+scroll 0 -300
+settle 1
+expect_visible "Rotate Server Key"
+shot build/ui-host_rotate-before.png
+click_text "Rotate Server Key"
+settle 2
+shot build/ui-host_rotate-confirm.png
+expect_visible "Cancel"
+click_text "Rotate"
+settle 2
+shot build/ui-host_rotate-working.png
+settle 60
+expect_visible "Done. The server has a new key. Members and invites are unaffected."
+shot build/ui-host_rotate-after.png
+key escape
+settle 1
+expect_served

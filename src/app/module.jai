@@ -71,6 +71,7 @@ voice :: #import "voice";
 #load "hosted.jai";
 #load "trust.jai";
 #load "names_app.jai";
+#load "root_key_app.jai";
 #load "icons.jai";
 #load "images.jai";
 #load "markdown.jai";

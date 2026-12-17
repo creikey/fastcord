@@ -5079,6 +5079,8 @@ host_page :: (g: *dc.Guild, s: Server_Section) -> bool {
 		copy_field("wpin", dc.fstr(info, "webhook_pin"));
 		spacer(.Y, 16);
 		names_owner_section();
+		spacer(.Y, 16);
+		root_key_section();
 		spacer(.Y, 24);
 		r := row("ltop");
 		r.semantic_size = .[ui.pct(1), ui.px(38)];

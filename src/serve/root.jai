@@ -538,6 +538,18 @@ record_floor :: (recs: *Records, root: [32]u8) -> u8 {
 	return l.view.state.floor;
 }
 
+// record_owner is the owner the newest history held for root names; found is false with none held or none named.
+record_owner :: (recs: *Records, root: [32]u8) -> [32]u8, bool {
+	z: [32]u8;
+	locks.guard(*recs.mu);
+	e := witness.find(*recs.w, root);
+	if !e || !e.update.count return z, false;
+	l, ok := auth.load(root, e.update);
+	if !ok return z, false;
+	defer auth.free_log(*l);
+	return l.view.state.owner, !is_zero32(l.view.state.owner);
+}
+
 // fetch_record dials host:port and reads the server's record. It doesn't check the server's certificate: the record
 // proves itself against the root (observe checks every signature), and the connection that follows is pinned to
 // the hash it names, so whoever answers here learns nothing a stranger couldn't. pin, if known, is tried first.

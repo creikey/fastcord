@@ -129,12 +129,15 @@ list_prepare :: (s: *Server) -> listing.Prepared, bool {
 		about = h.list_about;
 	}
 	if !tags.count return none, false;
+	// A rotation replaces the signing key and frees its cache while it holds pending_mu, so the record and the key are read under it.
+	locks.lock(*r.pending_mu);
 	locks.lock(*r.mu);
 	update := array_copy(r.record,, temp);
 	locks.unlock(*r.mu);
 	spec := listing.Spec.{name = ifx s.name then s.name else "fastcord server", description = about, invite = ifx code then invite_url(s, host, port, code) else "",
 		tags = tags, members = cast(u32) members, seq = cast(u64) (unix_ms() / 1000)};
 	value := listing.make(*r.keys, update, spec);
+	locks.unlock(*r.pending_mu);
 	if !value.count { host_log(s, "The server's listing couldn't be made."); return none, false; }
 	p := listing.prepare(h.node, r.keys.root, value, spec);
 	if !p.records.count { host_log(s, "The server's listing couldn't be made."); return none, false; }
