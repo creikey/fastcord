@@ -34,9 +34,19 @@ start_dht :: (s: *Server, port: int, address: string, seeds: string) -> string {
 		names.register_tag();
 		listing.register_tags();
 	}
-	k, ok := keys.decode(meta_get(s, "dht_keys"));
+	// The server's maintenance and connection threads already run on the database connection, so every access takes db_mu.
+	dht_keys, nonce_bytes, tls_key, tls_cert: []u8;
+	{
+		locks.guard(*s.db_mu);
+		dht_keys = meta_get(s, "dht_keys");
+		nonce_bytes = meta_get(s, "dht_nonce");
+		tls_key = meta_get(s, "tls_key");
+		tls_cert = meta_get(s, "tls_cert");
+	}
+	k, ok := keys.decode(dht_keys);
 	if !ok {
 		k = keys.generate("DHT");
+		locks.guard(*s.db_mu);
 		if !meta_put(s, "dht_keys", keys.encode(k)) return "Couldn't save the DHT keys.";
 	}
 	here: dht.Addr;
@@ -45,11 +55,11 @@ start_dht :: (s: *Server, port: int, address: string, seeds: string) -> string {
 	parts := split(address, ".");
 	if parts.count != 4 return "The DHT address must be an IPv4 address.";
 	for parts here.ip[it_index] = xx string_to_int(it, T = u8);
-	nonce_bytes := meta_get(s, "dht_nonce");
 	nonce: u64;
 	if nonce_bytes.count == 8 memcpy(*nonce, nonce_bytes.data, 8);
 	else {
 		nonce = dht.mine(k.root, DHT_DIFFICULTY);
+		locks.guard(*s.db_mu);
 		if !meta_put(s, "dht_nonce", ([]u8).{8, cast(*u8) *nonce}) return "Couldn't save the DHT nonce.";
 	}
 
@@ -69,11 +79,10 @@ start_dht :: (s: *Server, port: int, address: string, seeds: string) -> string {
 	h.quic.node = h.node;
 	if !dht.start(h.node, k.root, nonce, here, dht.quic_transport(*h.quic), DHT_DIFFICULTY) { free(h); return "The DHT node couldn't start."; }
 	h.node.identity = array_copy(auth.update(*h.log, 0));
-	key := meta_get(s, "tls_key");
-	if key.count != 32 { free(h); return "The server has no TLS key."; }
+	if tls_key.count != 32 { free(h); return "The server has no TLS key."; }
 	k32: [32]u8;
-	memcpy(k32.data, key.data, 32);
-	h.listener = dht.serve_quic(h.node, k32, meta_get(s, "tls_cert"), port);
+	memcpy(k32.data, tls_key.data, 32);
+	h.listener = dht.serve_quic(h.node, k32, tls_cert, port);
 	crypto.zero(k32);
 	if !h.listener { free(h); return "Couldn't listen for the DHT on that UDP port."; }
 	host_log(s, "DHT node on UDP %; to join through it: -dht-seed:\"% 0 %:%\"", port, keys.root_hex(k.root,, temp), address, port);
