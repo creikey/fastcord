@@ -4756,6 +4756,8 @@ HOST_LIMITS :: struct { key: string; title: string; help: string; page: Server_S
 hs: struct {
 	limits: [HOST_LIMITS.count]ui.Editor;
 	address: ui.Editor;
+	list_topics: ui.Editor;
+	list_about: ui.Editor;
 	sel: [..]dc.Snowflake; // Attachments: the files picked for Delete
 	by_size: bool;
 };
@@ -4763,6 +4765,8 @@ hs: struct {
 host_free :: () {
 	for * hs.limits ui.editor_destroy(it);
 	ui.editor_destroy(*hs.address);
+	ui.editor_destroy(*hs.list_topics);
+	ui.editor_destroy(*hs.list_about);
 	array_free(hs.sel);
 	hs = .{};
 }
@@ -4790,13 +4794,17 @@ host_reset :: () {
 	limits := dc.fmap(host_info(), "limits");
 	for HOST_LIMITS ui.editor_set_text(*hs.limits[it_index], tprint("%", dc.fint(limits, it.key)));
 	ui.editor_set_text(*hs.address, dc.fstr(host_info(), "address"));
+	ui.editor_set_text(*hs.list_topics, dc.fstr(host_info(), "list_topics"));
+	ui.editor_set_text(*hs.list_about, dc.fstr(host_info(), "list_about"));
 }
 
 host_dirty :: () -> bool {
 	if !reply(.Host) return false;
 	limits := dc.fmap(host_info(), "limits");
 	for HOST_LIMITS if it.page == ss.section && trim(ui.editor_text(*hs.limits[it_index])) != tprint("%", dc.fint(limits, it.key)) return true;
-	return ss.section == .Host_Network && trim(ui.editor_text(*hs.address)) != dc.fstr(host_info(), "address");
+	if ss.section != .Host_Network return false;
+	if dc.fint(host_info(), "dht") && (trim(ui.editor_text(*hs.list_topics)) != dc.fstr(host_info(), "list_topics") || trim(ui.editor_text(*hs.list_about)) != dc.fstr(host_info(), "list_about")) return true;
+	return trim(ui.editor_text(*hs.address)) != dc.fstr(host_info(), "address");
 }
 
 host_save :: (g: *dc.Guild) {
@@ -4815,6 +4823,9 @@ host_save :: (g: *dc.Guild) {
 		fields += 1;
 	}
 	if ss.section == .Host_Network print_to_builder(*b, "%1\"address\":%2", ifx fields then "," else "", dc.json_quote(trim(ui.editor_text(*hs.address))));
+	if ss.section == .Host_Network && dc.fint(host_info(), "dht") {
+		print_to_builder(*b, "%1\"list_topics\":%2,\"list_about\":%3", ifx fields then "," else "", dc.json_quote(trim(ui.editor_text(*hs.list_topics))), dc.json_quote(trim(ui.editor_text(*hs.list_about))));
+	}
 	append(*b, "}");
 	ss_error("");
 	save_call(g, .Save, "PATCH", "/fc/host", builder_to_string(*b,, temp));
@@ -5014,6 +5025,18 @@ host_page :: (g: *dc.Guild, s: Server_Section) -> bool {
 		set_para("addrhelp", L("A DNS name or IP address, without a port. Empty: invites carry the address the inviting member reached the server at."), .Normal, 12, 16, T("--text-muted"));
 		spacer(.Y, 16);
 		limit_fields();
+		if dc.fint(info, "dht") {
+			field_title(L("Public listing topics"));
+			if set_input("ltopics", *hs.list_topics, "chat, games", max_runes = 100) == .Submit submit = true;
+			spacer(.Y, 4);
+			set_para("ltopicshelp", L("One to four lower-case words, separated by commas, under which people can find this server in Browse Public Servers. Empty: the server isn't listed."), .Normal, 12, 16, T("--text-muted"));
+			spacer(.Y, 16);
+			field_title(L("About the listing"));
+			if set_input("labout", *hs.list_about, "", max_runes = 300) == .Submit submit = true;
+			spacer(.Y, 4);
+			set_para("laboutu", L("A line shown to people who browse public servers."), .Normal, 12, 16, T("--text-muted"));
+			spacer(.Y, 16);
+		}
 		host_fact("port", L("Serving on"), tprint(L("Port % (TCP for the server, UDP for voice)"), dc.fint(info, "port")));
 	case .Host_Sessions;
 		page_subtitle(L("Who is connected now, and from where. Ending a member's sessions signs every device of theirs out; their key signs them back in, so to keep someone out, ban them."));

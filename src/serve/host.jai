@@ -724,6 +724,11 @@ host_info :: (c: *Conn) -> bool {
 	etf.map_put(*m, "port", etf.vint(ifx s.listener then s.listener.port else 0));
 	etf.map_put(*m, "address", etf.vstring(public_address_locked(s)));
 	etf.map_put(*m, "backup_dir", etf.vstring(backup_dir_locked(s)));
+	if s.dht {
+		etf.map_put(*m, "dht", etf.vint(1));
+		etf.map_put(*m, "list_topics", etf.vstring(join(..s.dht.list_tags, separator = ", ",, temp)));
+		etf.map_put(*m, "list_about", etf.vstring(s.dht.list_about));
+	}
 	etf.map_put(*m, "file_bytes", etf.vint(file));
 	etf.map_put(*m, "disk_free_bytes", etf.vint(disk_free(path_strip_filename_or_dot(s.host.path))));
 	st := etf.map_builder(10,, temp);
@@ -762,12 +767,32 @@ host_settings :: (c: *Conn, req: http.Request) -> bool {
 	s := c.server;
 	v, err := etf.from_json(cast(string) req.body,, temp);
 	if err != .None || v.kind != .Map return json_error(c, 400, 50035, "Invalid Form Body");
+	topics, about: string;
+	listed := false;
+	for p: v.map if p.key.kind == .String && (p.key.s == "list_topics" || p.key.s == "list_about") {
+		if p.value.kind != .String return json_error(c, 400, 50035, "Invalid Form Body");
+		listed = true;
+	}
+	if listed {
+		{
+			locks.guard(*s.db_mu);
+			topics = cast(string) meta_get(s, "host_list_topics");
+			about = cast(string) meta_get(s, "host_list_about");
+		}
+		for p: v.map {
+			if p.key.s == "list_topics" topics = p.value.s;
+			if p.key.s == "list_about" about = p.value.s;
+		}
+		why := list_set(s, topics, about);
+		if why return host_error(c, 400, why);
+	}
 	g := etf.map_builder(2,, temp);
 	etf.map_put(*g, "id", snow(s.guild));
 	{
 		locks.guard(*s.db_mu);
 		for p: v.map {
 			if p.key.kind != .String return json_error(c, 400, 50035, "Invalid Form Body");
+			if p.key.s == "list_topics" || p.key.s == "list_about" continue;
 			if p.key.s == "address" {
 				if p.value.kind != .String || !address_ok(p.value.s) return json_error(c, 400, 50035, "Invalid Form Body");
 				continue;
@@ -783,6 +808,8 @@ host_settings :: (c: *Conn, req: http.Request) -> bool {
 		ok := true;
 		for p: v.map if ok {
 			if p.key.s == "address" ok = meta_put(s, "host_address", p.value.s);
+			else if p.key.s == "list_topics" ok = meta_put(s, "host_list_topics", p.value.s);
+			else if p.key.s == "list_about" ok = meta_put(s, "host_list_about", p.value.s);
 			else ok = meta_put(s, tprint("host_%", p.key.s), tprint("%", p.value.i));
 		}
 		if !ok || !sqlite.exec(s.db, "COMMIT;") { sqlite.exec(s.db, "ROLLBACK;"); return json_error(c, 500, 0, "500: Internal Server Error"); }

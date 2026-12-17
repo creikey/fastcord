@@ -274,7 +274,8 @@ main :: () {
 		if opt.list {
 			why := serve.list_set(s, opt.list, opt.list_about);
 			if why fail("could not list the server: %", why);
-		}
+			serve.list_persist(s);
+		} else serve.list_restore(s);
 		host, port := serve.invite_address(s);
 		mine := host != "localhost";
 		// The server's root: made on first start (several seconds), and its record follows the certificate and address.

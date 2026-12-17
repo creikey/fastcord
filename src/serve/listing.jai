@@ -9,7 +9,8 @@ listing :: #import "listing";
 
 LISTING_PATH :: "/api/v9/fc/listing";
 
-// list_set turns the listing on for this server: topics (comma separated, lower case words) and a line about the server. "" or why not.
+// list_set turns the listing on for this server: topics (comma separated, lower case words) and a line about the server; no topics
+// turns it off (what was announced expires on the DHT by itself). "" or why not.
 list_set :: (s: *Server, topics: string, about: string) -> string {
 	h := s.dht;
 	if !h return "A listing needs the server's DHT node (-dht).";
@@ -20,12 +21,38 @@ list_set :: (s: *Server, topics: string, about: string) -> string {
 		if !listing.tag_text_ok(tag) return tprint("A topic is a short lower-case word: %", tag);
 		array_add(*tags, copy_string(tag));
 	}
-	if !tags.count || tags.count > listing.MAX_TAGS return "Name one to four topics.";
+	if tags.count > listing.MAX_TAGS return "Name one to four topics.";
 	if !listing.text_ok(about, listing.MAX_DESCRIPTION) return "The line about the server is too long or has control characters.";
-	h.list_tags = tags;
-	h.list_about = copy_string(about);
+	{
+		locks.guard(*s.db_mu);
+		h.list_tags = tags;
+		h.list_about = copy_string(about);
+	}
 	h.next_list = 0;
 	return "";
+}
+
+// list_persist keeps the topics and the line in the server's file, where the owner's Network page and the next start read them.
+list_persist :: (s: *Server) {
+	h := s.dht;
+	if !h return;
+	locks.guard(*s.db_mu);
+	meta_put(s, "host_list_topics", join(..h.list_tags, separator = ",",, temp));
+	meta_put(s, "host_list_about", h.list_about);
+}
+
+// list_restore starts the listing the owner set from the app, when no -list: flag says otherwise.
+list_restore :: (s: *Server) {
+	if !s.dht return;
+	topics, about: string;
+	{
+		locks.guard(*s.db_mu);
+		topics = cast(string) meta_get(s, "host_list_topics");
+		about = cast(string) meta_get(s, "host_list_about");
+	}
+	if !topics return;
+	why := list_set(s, topics, about);
+	if why host_log(s, "The stored listing was not restored: %", why);
 }
 
 // list_announce signs this server's listing and files it, with a pointer per topic, on its own node and the nearest ones.
@@ -37,19 +64,24 @@ list_announce :: (s: *Server) -> bool {
 	host, port := invite_address(s);
 	code := first_invite(s);
 	members := 0;
+	tags: []string;
+	about: string;
 	{
 		locks.guard(*s.db_mu);
 		members = cast(int) query_int(s.db, "SELECT COUNT(*) FROM users WHERE left = 0 AND banned = 0;");
+		tags = h.list_tags;
+		about = h.list_about;
 	}
+	if !tags.count return false;
 	locks.lock(*r.mu);
 	update := array_copy(r.record,, temp);
 	locks.unlock(*r.mu);
-	spec := listing.Spec.{name = ifx s.name then s.name else "fastcord server", description = h.list_about, invite = ifx code then invite_url(s, host, port, code) else "",
-		tags = h.list_tags, members = cast(u32) members, seq = cast(u64) (unix_ms() / 1000)};
+	spec := listing.Spec.{name = ifx s.name then s.name else "fastcord server", description = about, invite = ifx code then invite_url(s, host, port, code) else "",
+		tags = tags, members = cast(u32) members, seq = cast(u64) (unix_ms() / 1000)};
 	value := listing.make(*r.keys, update, spec);
 	if !value.count { host_log(s, "The server's listing couldn't be made."); return false; }
 	acks := listing.announce(h.node, r.keys.root, value, spec);
-	host_log(s, "Listed under %: % stores on other nodes", join(..h.list_tags, separator = ", "), acks);
+	host_log(s, "Listed under %: % stores on other nodes", join(..tags, separator = ", "), acks);
 	return true;
 }
 
