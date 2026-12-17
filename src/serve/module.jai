@@ -465,12 +465,14 @@ member_login :: (inv: Invite, k: keys.Keypair, name: string, log_update: []u8 = 
 	ready2 := k2 != null && k2.cache.count == crypto.BLINCS_CACHE_BYTES && log_update.count > 0;
 	pin := inv.pin;
 	sni := ifx inv.has_root then inv.id_hex else hex(inv.id,, temp);
+	spoken: u8; // What the server's own record says it speaks: a login below it is refused by a client that can do better.
 	if inv.has_root {
 		if !recs return "", 0, "This invite needs the server's record to be followed.", info;
 		r := resolve_record(inv, recs);
 		info.forked = r.forked;
 		if !r.ok return "", 0, copy_string(r.message), info;
 		pin = r.pin;
+		spoken = r.floor;
 	}
 	info.pin = pin;
 	tcp, derr := netio.dial_tcp(inv.host, inv.port);
@@ -509,6 +511,7 @@ member_login :: (inv: Invite, k: keys.Keypair, name: string, log_update: []u8 = 
 		}
 	}
 	use2 := ready2 && info.v2_server;
+	if spoken >= 2 && ready2 && !(fc2 && use2) return "", 0, "This server's record says it takes the newer login, but this connection only offers the old one: refused, since that could be a downgrade.", info;
 	if !use2 && moved_seen return "", 0, ifx ready2 then "This server took our new keys before and now only asks for the old ones: refused, since that could be a downgrade." else "This server has our new keys on record, which aren't ready yet.", info;
 	send_log := ifx !use2 && ready2 then v1_update else log_update;
 	info.sent2 = use2;

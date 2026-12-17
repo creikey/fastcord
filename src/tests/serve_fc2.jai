@@ -134,12 +134,29 @@ main :: () {
 	check(wok && werr == "" && auth.move_to_suite2(*wlog, wk, wk2, exp), "wes moves to suite 2");
 	full := auth.update(*wlog, 0);
 	v1 := auth.update_v1(*wlog);
-	s.legacy_login = true;
-	_, ost, omsg, oinfo := serve.member_login(inv2, wk, "Wes", full, *wk2, v1, false, recs = *recs);
+	// An old server's record says nothing of fc/2: this one was made before its build wrote the floor (legacy_login is set first).
+	old_s, old_ok := serve.open(tprint("%/old.db", DIR));
+	if old_ok old_s.legacy_login = true;
+	check(old_ok && serve.listen(old_s, 0) && serve.ensure_root(old_s, "127.0.0.1", old_s.listener.port) == "", "an old server's root");
+	if failed exit(1);
+	check(old_s.root.log.view.state.floor == 0 && s.root.log.view.state.floor == 2, "a current server's record states fc/2, an old one's doesn't");
+	old_inv, _ := serve.parse_invite(serve.invite_url(old_s, "127.0.0.1", old_s.listener.port, serve.first_invite(old_s)));
+	_, ost, omsg, oinfo := serve.member_login(old_inv, wk, "Wes", full, *wk2, v1, false, recs = *recs);
 	check(ost == 200 && !oinfo.has_bind && !oinfo.v2_server, tprint("a new client on an old server falls back to v1: % %", ost, omsg));
-	s.legacy_login = false;
-	_, ost, omsg, oinfo = serve.member_login(inv2, wk, "Wes", full, *wk2, v1, false, recs = *recs);
+	old_s.legacy_login = false;
+	_, ost, omsg, oinfo = serve.member_login(old_inv, wk, "Wes", full, *wk2, v1, false, recs = *recs);
 	check(ost == 200 && oinfo.has_bind && oinfo.v2_server && oinfo.fc2, tprint("and over fc/2 once the server takes it: % %", ost, omsg));
+	serve.close(old_s);
+
+	// First contact: a server whose record says fc/2 is never logged in to below it by a client with suite 2 keys, even one that
+	// never logged in to it before (no fc2_seen), as a forged certificate that offers only fc/1 would make it do. A client with
+	// no suite 2 keys yet has nothing better and still logs in over v1.
+	s.legacy_login = true;
+	_, ost, omsg, oinfo = serve.member_login(inv2, wk, "Wes", full, *wk2, v1, false, recs = *recs);
+	check(ost == 0 && contains(omsg, "record says") && contains(omsg, "downgrade") && !oinfo.sent2, tprint("a record that says fc/2, answered with fc/1 only, is refused on first contact: % %", ost, omsg));
+	_, ost, omsg, _ = serve.member_login(inv2, bob, "Bob", recs = *recs);
+	check(ost == 200, tprint("while a client with no suite 2 keys yet still joins: % %", ost, omsg));
+	s.legacy_login = false;
 
 	// A server that did fc/2 is never logged in to without it, as a forged certificate that offers only fc/1 would make the client do.
 	s.legacy_login = true;
