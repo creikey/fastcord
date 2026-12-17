@@ -110,14 +110,23 @@ dht_loop :: (s: *Server) {
 		reset_temporary_storage();
 		if first {
 			first = false;
-			dht.bootstrap(h.node, dht.import_state(h.node, tprint("%\n%", cast(string) meta_get(s, "dht_peers"), h.seeds)));
+			peers: string;
+			{
+				locks.guard(*s.db_mu); // The database connection is shared: every other thread holds db_mu around its statements.
+				peers = cast(string) meta_get(s, "dht_peers");
+			}
+			dht.bootstrap(h.node, dht.import_state(h.node, tprint("%\n%", peers, h.seeds)));
 		}
 		update := auth.update(*h.log, 0);
 		if update.count && update.count <= dht.MAX_VALUE {
 			r := dht.Record.{root = h.node.self.root, tag = dht.CHECKPOINT_TAG, seq = h.log.view.checkpoint.sequence, expiry = h.log.view.checkpoint.expiry, value = update};
 			dht.publish_record(h.node, *r);
 		} else host_log(s, "The DHT identity's log is too long to publish as one record.");
-		meta_put(s, "dht_peers", dht.export_state(h.node));
+		state := dht.export_state(h.node);
+		{
+			locks.guard(*s.db_mu);
+			meta_put(s, "dht_peers", state);
+		}
 		if h.list_tags.count && s.root && unix_ms() / 1000 >= h.next_list {
 			list_announce(s);
 			h.next_list = unix_ms() / 1000 + listing.REANNOUNCE_S;
