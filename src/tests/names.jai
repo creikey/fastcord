@@ -402,6 +402,10 @@ test_dht :: (now: s64, A: *Id, B: *Id, C: *Id) {
 	nb, nu, _ := names.unpack_proof(store_fetch(null, B.k.root, "chat"));
 	check(names.publish(s.nodes[6], nb, nu) >= 4, "a newer grant is stored");
 	r, res = names.resolve(*ctx, B.k.root, "chat", names.REC_SERVER, now);
+	if res != .Ok {
+		fr := dht.find_record(s.nodes[9], B.k.root, names.tag_of("chat"), 3);
+		print("diagnosis: resolve gave %; a 3-path lookup found %, % paths, % agree, seq %\n", res, fr.found, fr.paths, fr.agree, fr.record.seq);
+	}
 	check(res == .Ok, tprint("and still resolves (%)", res));
 }
 

@@ -662,6 +662,7 @@ meta_get :: (s: *Server, k: string) -> []u8 {
 }
 
 meta_put :: (s: *Server, k: string, v: []u8) -> bool {
+	if !v.data return sqlite.run(s.db, "INSERT OR REPLACE INTO meta(k, v) VALUES(?, '');", k); // An empty blob would bind as NULL, which the column refuses.
 	return sqlite.run(s.db, "INSERT OR REPLACE INTO meta(k, v) VALUES(?, ?);", k, v);
 }
 meta_put :: (s: *Server, k: string, v: string) -> bool { return meta_put(s, k, cast([]u8) v); }

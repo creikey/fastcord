@@ -8,8 +8,10 @@ serve_join
 settle 3
 click 36 157
 settle 3
+shot build/ui-host_listing-rail.png
 click 160 58
 settle 1
+shot build/ui-host_listing-menu.png
 click_text "Server Settings"
 settle 2
 move 250 500
@@ -20,15 +22,17 @@ settle 2
 expect_visible "Public listing topics"
 click_text "chat, games"
 type chess, puzzles
-click_text "About the listing"
+click 775 540
+type Chess and puzzles every evening
 settle 1
 shot build/ui-host_listing-before.png
 click_text "Save Changes"
 settle 2
 key escape
-settle 1
+settle 3
+shot build/ui-host_listing-closed.png
 click 160 58
-settle 1
+settle 2
 click_text "Server Settings"
 settle 2
 move 250 500
@@ -37,6 +41,7 @@ settle 1
 click_text "Network"
 settle 2
 expect_visible "chess, puzzles"
+expect_visible "Chess and puzzles every evening"
 shot build/ui-host_listing-after.png
 key escape
 settle 1
