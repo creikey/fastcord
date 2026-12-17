@@ -100,6 +100,7 @@
 %1 has blocked a message in %2
 %1 has flagged a message in %2
 %1 is now a speaker.
+%1 is now the owner of %2. The server's record still names you, so apps will refuse its changes, such as a new key, until you approve the new owner. Approving signs it with your identity.
 %1 joined %2 and has been a subscriber of %3 for %4 month!|%1 joined %2 and has been a subscriber of %3 for %4 months!
 %1 joined %2 as a subscriber of %3!
 %1 just boosted the server %2 times!
@@ -367,7 +368,11 @@ Appends ┬─┬ノ( º _ ºノ) to your message.
 Applications
 Apply These Changes##trustapply
 Apply to Join
+Approve
+Approve the New Owner
 Approve##ok
+Approved. The server's record now names its new owner.
+Approving...
 Apps
 Apps Permissions
 Archived
@@ -478,6 +483,7 @@ Cancel##aliascancel
 Cancel##c
 Cancel##cancel
 Cancel##modcancel
+Cancel##rkno
 Cancel##sbcancel
 Cancel##sbmcancel
 Cancel##trustcancel
@@ -627,6 +633,7 @@ Couldn't save the image.
 Couldn't save the token.
 Couldn't save the trust store.
 Couldn't seal the bottle.
+Couldn't sign the approval.
 Couldn't sign the export.
 Couldn't sign the name.
 Couldn't turn on encryption.
@@ -780,6 +787,7 @@ Don't show role colors
 Done
 Done##done
 Done##save
+Done. The server has a new key. Members and invites are unaffected.
 Download
 Download Model (% MB)##trdl
 Downloading… % of % MB
@@ -1173,6 +1181,7 @@ MEMBER SINCE
 MEMBERS
 MUTE
 Main Profile
+Make a new key for this server? Nothing happens to members: the server keeps the same ID, invites keep working and nobody has to rejoin. It takes about half a minute, and your identity signs the approval.
 Make a selection
 Make the Selected Keypair the Default##keydefault
 Manage Accounts
@@ -1659,10 +1668,13 @@ Role name
 Roles
 Romanian, Romania
 Rotate
+Rotate Server Key##rkopen
 Rotate replaces one key, signed by the recovery key. Everyday keys can't rotate themselves.
 Rotate the Exchange Key##rotexch
 Rotate the Recovery Key##rotrec
 Rotate the Signing Key##rotsign
+Rotate##rkgo
+Rotating...##rkgo
 Rule: %
 Rules or Guidelines Channel
 Running for
@@ -1763,6 +1775,7 @@ Server Tag
 Server Template
 Server Widget
 Server file
+Server key
 Server members
 Server members can only send you friend requests from servers where you also allow Direct Messages.
 Server name
@@ -1947,8 +1960,13 @@ The related emoji must be one emoji.
 The results were tied
 The selected channel has too many webhooks. Please remove a webhook or select another channel.
 The server
+The server answered with an error (HTTP %).
+The server asked for an approval that isn't for this change. Nothing was signed.
 The server copies its file to a backup folder, checks each copy, and keeps the newest. Restoring puts a backup in place of everything since; the state it replaces is backed up first, and members stay signed in.
 The server didn't take the name. It needs a DHT node, and room for your identity's history.
+The server signs its listing and its logins with a key. Rotating it makes a new one and records the change in the server's history, with your approval signed by your identity.
+The server's answer wasn't what was expected.
+The server's record names a different owner, who must approve your ownership first.
 The start time must be in the future.
 The thread stops showing in the channel list after being inactive for this long.
 Theme
@@ -2219,6 +2237,7 @@ Winning answer · %1%2
 Words that are never blocked, separated by commas
 Words to block, separated by commas
 Words to block, separated by commas (* matches anything)
+Working...
 Working…
 Working… this takes a few seconds.
 Would you like to sync %1 permissions with %2?
@@ -2289,6 +2308,7 @@ Your invite link expires in %.
 Your invite link expires in %1, or after %2.
 Your invite link expires in 7 days.
 Your invite link will never expire.
+Your keys aren't ready: approving needs the new keys (Settings > Keys).
 Your keys aren't ready: signing a name needs the new keys (Settings > Keys).
 Your keys aren't ready: signing needs the new keys (Settings > Keys).
 Your keys can't be opened
