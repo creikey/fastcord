@@ -28,7 +28,7 @@ settle 1
 shot build/ui-host_listing-before.png
 click_text "Save Changes"
 settle 2
-key escape
+click 1181 78
 settle 3
 shot build/ui-host_listing-closed.png
 click 160 58
