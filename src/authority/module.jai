@@ -20,6 +20,16 @@ suite2 :: #import "suite2";
 //                  key signs, and the last one: from then on every checkpoint is signed by a BLINCS key.
 //     Rotate2:     a leaf (0 Signing, 1 Recovery), the algorithm, then the new BLINCS public key. Only in a
 //                  checkpoint the BLINCS recovery key signs.
+//     Owner:       the server owner's identity root (32 bytes), in a checkpoint the BLINCS recovery key signs. The first
+//                  one is the recovery key's word alone. Changing or clearing it (root of zeros) then needs the
+//                  current owner's approval: a u16 proof length, the proof (the owner's own log, update(log, 0)), then
+//                  the owner's signature over owner_message. The owner's signing key is the one that log names, so an
+//                  owner who rotated or recovered their identity still signs. Not allowed inside a proof log.
+//     Rotate2Owned: Rotate2's leaf, algorithm and key, then the same approval. Once a log names an owner a plain
+//                  Rotate2 is refused: a thief holding the server file has the recovery key but not the owner's.
+//     Floor:       the oldest login the server stands behind, one byte: 2 says it speaks fc/2 (FEDERATED.md 16.9). It only
+//                  rises, any key of the identity may raise it, and a client that holds suite 2 keys and read it in a
+//                  record it verified refuses to log in below it, so a man in the middle can't offer it only fc/1.
 // A BLINCS checkpoint's signer byte is Signing2 or Recovery2, its signature is 6656 bytes instead of 7856, and
 // it signs SIGNATURE_CONTEXT2 followed by the checkpoint bytes. The state root gains "key2/signing" and
 // "key2/recovery" (algorithm byte, then the key) once an identity has them, and a native identity has no
@@ -47,7 +57,7 @@ suite2 :: #import "suite2";
 // The state is a sparse Merkle tree over 256-bit keys derive_key(STATE_KEY_CONTEXT, name), MSB first, with
 // leaf derive_key(STATE_LEAF_CONTEXT, key || value) and empty subtrees hashing to empty[h] = node(empty[h-1],
 // empty[h-1]) from 32 zero bytes. Names: "key/signing", "key/exchange", "key/recovery", "key/policy",
-// "address/4", "address/6" and "certificate", the last three only while set.
+// "address/4", "address/6", "certificate", "owner" and "floor", the last five only while set.
 //
 // A checkpoint is root[32] sequence[u64] size[u64] history[32] state[32] previous[32] expiry[s64 ms]
 // signer[u8], all LE, then the SLH-DSA signature over those bytes under SIGNATURE_CONTEXT. Sequence 1 holds
@@ -65,8 +75,9 @@ SIGNATURE_CONTEXT :: "fastcord 2026-10-30 authority checkpoint signature v1";
 SIGNATURE_CONTEXT2 :: "fastcord 2026-12-16 authority checkpoint signature v2";
 POLICY_CONTEXT :: "fastcord 2026-12-15 authority policy v1";
 DEVICE_CONTEXT :: "fastcord 2026-12-15 device certificate v1";
+OWNER_CONTEXT :: "fastcord 2026-12-17 server owner approval v1";
 
-Kind :: enum u8 { Genesis :: 0; Rotate :: 1; Address :: 2; Certificate :: 3; Policy :: 4; Genesis2 :: 5; Move2 :: 6; Rotate2 :: 7; }
+Kind :: enum u8 { Genesis :: 0; Rotate :: 1; Address :: 2; Certificate :: 3; Policy :: 4; Genesis2 :: 5; Move2 :: 6; Rotate2 :: 7; Owner :: 8; Rotate2Owned :: 9; Floor :: 10; }
 MAX_POLICY_KEYS :: 16;
 Signer :: enum u8 { Signing :: 0; Recovery :: 1; Signing2 :: 2; Recovery2 :: 3; }
 
@@ -75,6 +86,8 @@ BLINCS_SIG :: crypto.BLINCS_SIGNATURE_BYTES;
 GENESIS2_BYTES :: 2 + 2 * BLINCS_KEY + 32;
 MOVE2_BYTES :: 2 + 2 * BLINCS_KEY + 2 * BLINCS_SIG;
 ROTATE2_BYTES :: 3 + BLINCS_KEY;
+OWNER_HEAD :: 33;
+MAX_OWNER_PROOF :: 48000; // An entry's length is a u16: the proof leaves room for the signature (at most 7856 bytes).
 
 // signer_signature_bytes is the size of a checkpoint's signature, by who signs it.
 signer_signature_bytes :: (s: Signer) -> int { return ifx s >= .Signing2 then BLINCS_SIG else crypto.SLHDSA_SIGNATURE_BYTES; }
@@ -96,6 +109,8 @@ State :: struct {
 	key2: [2][BLINCS_KEY]u8; // BLINCS-128 signing and recovery, once has2.
 	has2: bool;   // Checkpoints are signed by BLINCS keys.
 	native: bool; // Born suite v2 (Genesis2): there are no suite v1 keys.
+	owner: [32]u8; // The owner's identity root, zeros for none. In the state root as "owner" only while set.
+	floor: u8;     // The login floor, 0 for none. In the state root as "floor" only while set.
 }
 
 Checkpoint :: struct {
@@ -115,6 +130,7 @@ View :: struct {
 	hash: [32]u8; // Zeros before the first.
 	peaks: [32][32]u8; // Left (tallest) to right, as many as size has set bits.
 	state: State;
+	proof: bool; // An owner's proof log (load_proof): Owner entries are refused in it, so a proof never holds another proof.
 }
 
 Result :: enum u8 {
@@ -176,6 +192,77 @@ rotate2_entry :: (recovery: bool, pub: []u8) -> []u8 {
 	e[0], e[1], e[2] = xx Kind.Rotate2, ifx recovery then cast(u8) 1 else cast(u8) 0, xx Alg.BLINCS_128;
 	memcpy(e.data + 3, pub.data, BLINCS_KEY);
 	return e;
+}
+
+floor_entry :: (value: int) -> []u8 {
+	e := NewArray(2, u8,, temp);
+	e[0], e[1] = xx Kind.Floor, xx value;
+	return e;
+}
+
+// owner_entry names an owner for the first time (no approval: the recovery key's word alone); owner_change_entry
+// replaces or clears (root of zeros) the one in force, with that owner's approval of owner_message(..., .Owner, root).
+owner_entry :: (root: [32]u8) -> []u8 {
+	e := NewArray(OWNER_HEAD, u8,, temp);
+	e[0] = xx Kind.Owner;
+	memcpy(e.data + 1, root.data, 32);
+	return e;
+}
+
+owner_change_entry :: (root: [32]u8, proof: []u8, sig: []u8) -> []u8 {
+	e := NewArray(OWNER_HEAD + 2 + proof.count + sig.count, u8,, temp);
+	e[0] = xx Kind.Owner;
+	memcpy(e.data + 1, root.data, 32);
+	put_approval(e, OWNER_HEAD, proof, sig);
+	return e;
+}
+
+rotate2_owned_entry :: (recovery: bool, pub: []u8, proof: []u8, sig: []u8) -> []u8 {
+	e := NewArray(ROTATE2_BYTES + 2 + proof.count + sig.count, u8,, temp);
+	e[0], e[1], e[2] = xx Kind.Rotate2Owned, ifx recovery then cast(u8) 1 else cast(u8) 0, xx Alg.BLINCS_128;
+	memcpy(e.data + 3, pub.data, BLINCS_KEY);
+	put_approval(e, ROTATE2_BYTES, proof, sig);
+	return e;
+}
+
+put_approval :: (e: []u8, at: int, proof: []u8, sig: []u8) {
+	e[at], e[at + 1] = xx (proof.count & 0xFF), xx (proof.count >> 8);
+	memcpy(e.data + at + 2, proof.data, proof.count);
+	memcpy(e.data + at + 2 + proof.count, sig.data, sig.count);
+}
+
+// owner_body_rotate is the body an owner approves in a Rotate2Owned entry: its bytes between the kind and the approval.
+// An Owner entry's body is the 32-byte root it names.
+owner_body_rotate :: (recovery: bool, pub: []u8) -> []u8 {
+	b := NewArray(2 + pub.count, u8,, temp);
+	b[0], b[1] = ifx recovery then cast(u8) 1 else cast(u8) 0, xx Alg.BLINCS_128;
+	memcpy(b.data + 2, pub.data, pub.count);
+	return b;
+}
+
+// owner_message is what the owner signs to approve an Owner or Rotate2Owned entry as the sequence-th checkpoint of the
+// log of server_root: BLINCS signs it as it is, SLH-DSA with OWNER_CONTEXT again as its context. Bound to the sequence, so
+// an approval isn't a standing permission.
+owner_message :: (server_root: [32]u8, sequence: u64, kind: Kind, body: []u8) -> []u8 {
+	m := NewArray(OWNER_CONTEXT.count + 32 + 8 + 1 + body.count, u8,, temp);
+	p := m.data;
+	memcpy(p, OWNER_CONTEXT.data, OWNER_CONTEXT.count); p += OWNER_CONTEXT.count;
+	memcpy(p, server_root.data, 32); p += 32;
+	for 0..7 { p[0] = xx ((sequence >> (8 * it)) & 0xFF); p += 1; }
+	p[0] = xx kind; p += 1;
+	memcpy(p, body.data, body.count);
+	return m;
+}
+
+// verify_owner_sig checks sig over msg against the signing key the owner's own log (proof) names: a BLINCS key once the
+// identity has them, else its SLH-DSA one.
+verify_owner_sig :: (owner_root: [32]u8, proof: []u8, sig: []u8, msg: []u8) -> bool {
+	l, ok := load_proof(owner_root, proof);
+	if !ok return false;
+	defer free_log(*l);
+	s := *l.view.state;
+	if s.has2 return sig.count == BLINCS_SIG && crypto.blincs_verify(s.key2[0], msg, sig);
+	return sig.count == crypto.SLHDSA_SIGNATURE_BYTES && crypto.slhdsa_verify(s.key[keys.Leaf.Signing], OWNER_CONTEXT, msg, sig);
 }
 
 encode_checkpoint :: (checkpoint: Checkpoint) -> [CHECKPOINT_BYTES]u8 {
@@ -901,8 +988,20 @@ update_to :: (log: *Log, after: u64, until: int) -> []u8 {
 
 // load rebuilds an identity's log from update(log, 0), checking every checkpoint as a follower does.
 load :: (root: [32]u8, data: []u8) -> Log, bool {
+	log, ok := load_with(root, data, false);
+	return log, ok;
+}
+
+// load_proof is load for a log offered as proof of an owner's key: it may not itself carry owner approvals.
+load_proof :: (root: [32]u8, data: []u8) -> Log, bool {
+	log, ok := load_with(root, data, true);
+	return log, ok;
+}
+
+load_with :: (root: [32]u8, data: []u8, proof: bool) -> Log, bool {
 	log: Log;
 	log.view.checkpoint.root = root;
+	log.view.proof = proof;
 	items, ok := parse_update(data);
 	if !ok || !items return log, false;
 	for items {
@@ -995,8 +1094,25 @@ step :: (n: *View, entries: [][]u8, signer: Signer, first: bool) -> bool {
 				memcpy(n.state.key2[1].data, recovery_pub.data, BLINCS_KEY);
 				n.state.has2 = true;
 			case .Rotate2;
-				if e.count != ROTATE2_BYTES || e[1] > 1 || e[2] != xx Alg.BLINCS_128 || signer != .Recovery2 || first || !n.state.has2 return false;
+				if e.count != ROTATE2_BYTES || e[1] > 1 || e[2] != xx Alg.BLINCS_128 || signer != .Recovery2 || first || !n.state.has2 || !same32(n.state.owner, none) return false;
 				memcpy(n.state.key2[e[1]].data, e.data + 3, BLINCS_KEY);
+			case .Rotate2Owned;
+				if e.count < ROTATE2_BYTES + 2 || e[1] > 1 || e[2] != xx Alg.BLINCS_128 || signer != .Recovery2 || first || !n.state.has2 || n.proof return false;
+				if same32(n.state.owner, none) || !owner_approved(n, e, ROTATE2_BYTES, .Rotate2Owned) return false;
+				memcpy(n.state.key2[e[1]].data, e.data + 3, BLINCS_KEY);
+			case .Floor;
+				if e.count != 2 || first || e[1] <= n.state.floor return false;
+				n.state.floor = e[1];
+			case .Owner;
+				if e.count < OWNER_HEAD || signer != .Recovery2 || first || !n.state.has2 || n.proof return false;
+				root: [32]u8;
+				memcpy(root.data, e.data + 1, 32);
+				if same32(n.state.owner, none) {
+					if e.count != OWNER_HEAD || same32(root, none) return false;
+				} else if !owner_approved(n, e, OWNER_HEAD, .Owner) {
+					return false;
+				}
+				n.state.owner = root;
 			case .Rotate;
 				if e.count != 34 || e[1] > xx keys.Leaf.Recovery || signer != .Recovery || first || n.state.has2 return false;
 				memcpy(n.state.key[e[1]].data, e.data + 2, 32);
@@ -1025,6 +1141,18 @@ step :: (n: *View, entries: [][]u8, signer: Signer, first: bool) -> bool {
 		append_leaf(n, e);
 	}
 	return true;
+}
+
+// owner_approved checks the approval at e[at...] (proof length, proof, signature) of the entry e against the owner in n's state,
+// for the checkpoint n's next one will be.
+owner_approved :: (n: *View, e: []u8, at: int, kind: Kind) -> bool {
+	if e.count < at + 2 return false;
+	plen := (cast(int) e[at]) | ((cast(int) e[at + 1]) << 8);
+	if plen > MAX_OWNER_PROOF || e.count < at + 2 + plen return false;
+	proof := array_view(e, at + 2, plen);
+	sig := array_view(e, at + 2 + plen, e.count - (at + 2 + plen));
+	m := owner_message(n.checkpoint.root, n.checkpoint.sequence + 1, kind, array_view(e, 1, at - 1));
+	return verify_owner_sig(n.state.owner, proof, sig, m);
 }
 
 // append_leaf adds an entry to the history: equal-height peaks merge, as a binary counter carries.
@@ -1112,6 +1240,8 @@ state_items :: (s: *State) -> []Item {
 	if s.address_count[1] put("address/6", array_view(s.address[1], 0, s.address_count[1]));
 	none: [32]u8;
 	if !same32(s.certificate, none) put("certificate", s.certificate);
+	if !same32(s.owner, none) put("owner", s.owner);
+	if s.floor { fb: [1]u8; fb[0] = s.floor; put("floor", fb); }
 	return items;
 }
 

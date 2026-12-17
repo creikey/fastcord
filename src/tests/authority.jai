@@ -138,6 +138,7 @@ main :: () {
 
 	old_formats();
 	suite2_logs(now);
+	owner_logs(now);
 	persistence_and_rotation(now);
 	policy(now);
 	device_certs(now);
@@ -537,6 +538,174 @@ suite2_logs :: (now: s64) {
 	check(cr == .Ok, "an Ed25519 certificate signed by the SLH-DSA key still verifies against a moved log");
 	suite2.free_keys2(*k2);
 	suite2.free_keys2(*k3b);
+}
+
+// approve_v1 is an SLH-DSA identity's approval of an Owner or Rotate2Owned entry, as owner_message says.
+approve_v1 :: (owner: keys.Keypair, server_root: [32]u8, sequence: u64, kind: authority.Kind, body: []u8) -> []u8 {
+	m := authority.owner_message(server_root, sequence, kind, body);
+	return crypto.slhdsa_sign(owner.signing, authority.OWNER_CONTEXT, m,, temp);
+}
+
+// forge_rotate2 is record plus a checkpoint the recovery key signs, adding a plain Rotate2 entry the way sign2 would if
+// it didn't refuse: what a server that accepted the rotation without the owner would publish.
+forge_rotate2 :: (log: authority.Log, recovery: [crypto.BLINCS_PRIVATE_BYTES]u8, recovery_pub: []u8, new_pub: []u8) -> []u8 {
+	entry := authority.rotate2_entry(false, new_pub);
+	v := log.view;
+	c := authority.Checkpoint.{root = v.checkpoint.root, sequence = v.checkpoint.sequence + 1, previous = v.hash, expiry = v.checkpoint.expiry, signer = .Recovery2};
+	state := v.state;
+	memcpy(state.key2[0].data, new_pub.data, authority.BLINCS_KEY);
+	peaks := v.peaks;
+	size := v.checkpoint.size;
+	cur := crypto.blake3_derive(authority.LEAF_CONTEXT, entry);
+	n := 0;
+	for 0..63 if size & (cast(u64) 1 << it) n += 1;
+	sz := size;
+	while sz & 1 { n -= 1; cur = node(peaks[n], cur); sz >>= 1; }
+	peaks[n] = cur;
+	c.size = size + 1;
+	c.history, c.state = authority.history_root(peaks, c.size), authority.state_root(*state);
+	sig, sok := crypto.blincs_sign(recovery, recovery_pub, authority.checkpoint_message(c), .[]);
+	if !sok return .[];
+	b := authority.encode_checkpoint(c);
+	bytes := NewArray(authority.CHECKPOINT_BYTES + authority.BLINCS_SIG, u8,, temp);
+	memcpy(bytes.data, b.data, authority.CHECKPOINT_BYTES);
+	memcpy(bytes.data + authority.CHECKPOINT_BYTES, sig.data, authority.BLINCS_SIG);
+	copy := log;
+	memset(*copy.entries, 0, size_of(type_of(copy.entries)));
+	memset(*copy.signed, 0, size_of(type_of(copy.signed)));
+	for log.entries array_add(*copy.entries, it);
+	for log.signed array_add(*copy.signed, it);
+	authority.add(*copy, entry);
+	array_add(*copy.signed, bytes);
+	return authority.update(*copy, 0);
+}
+
+// owner_logs: a server's log names its owner (the recovery key's word, once), and from then on a rotation needs the
+// owner's approval, checked by whoever follows the log: signed over the sequence and the new key, with the owner's own
+// log as proof of the signing key. Transfers and clearing need it too; everything else still reads as before.
+owner_logs :: (now: s64) {
+	later := now + 30 * DAY;
+	k2 := suite2.identity_generate();
+	log, ok := authority.create2(*k2, later);
+	owner := keys.generate("Owner");
+	olog, _ := authority.create(owner, later);
+	oproof := array_copy(authority.update(*olog, 0));
+	thief := keys.generate("Thief");
+	tlog, _ := authority.create(thief, later);
+	tproof := array_copy(authority.update(*tlog, 0));
+	f := authority.follow(k2.root);
+	check(ok && authority.accept(*f, authority.update(*log, 0), now) == .Ok, "owner: a native log");
+
+	// Before an owner is named, a rotation is the recovery key's alone, as it was.
+	_, spub := crypto.blincs_generate();
+	authority.add(*log, authority.rotate2_owned_entry(false, spub, oproof, authority_zero_sig()));
+	check(!authority.sign2(*log, k2.recovery, k2.recovery_pub, .[], .Recovery2, later), "owner: an approval with no owner named is refused");
+
+	// Naming the owner: the recovery key only, and only once.
+	authority.add(*log, authority.owner_entry(owner.root));
+	check(!authority.sign2(*log, k2.signing, k2.signing_pub, k2.cache, .Signing2, later), "owner: the everyday key can't name an owner");
+	authority.add(*log, authority.owner_entry(owner.root));
+	check(authority.sign2(*log, k2.recovery, k2.recovery_pub, .[], .Recovery2, later) && same(log.view.state.owner, owner.root), "owner: the recovery key names the owner");
+	check(authority.accept(*f, authority.update(*log, 1), now) == .Ok && same(f.current.state.owner, owner.root), "owner: a follower takes it");
+	p := authority.state_proof(*f.current.state, "owner");
+	check(authority.verify_state(f.current.checkpoint.state, "owner", owner.root, p), "owner: the owner proves from the state root");
+	authority.add(*log, authority.owner_entry(thief.root));
+	check(!authority.sign2(*log, k2.recovery, k2.recovery_pub, .[], .Recovery2, later), "owner: another owner without the first one's approval is refused");
+
+	// A plain rotation is refused while an owner is named, by the signer and, if one forges it, by the follower.
+	new_priv, new_pub := crypto.blincs_generate();
+	authority.add(*log, authority.rotate2_entry(false, new_pub));
+	check(!authority.sign2(*log, k2.recovery, k2.recovery_pub, .[], .Recovery2, later), "owner: a plain rotation is refused");
+	forged := forge_rotate2(log, k2.recovery, k2.recovery_pub, new_pub);
+	check(forged.count > 0 && authority.accept(*f, forged, now) == .Malformed, "owner: a forged plain rotation is refused by a follower");
+	fresh := authority.follow(k2.root);
+	check(authority.accept(*fresh, forged, now) == .Malformed, "owner: and by a client that never saw the log");
+
+	// Approvals: right, then each way to get it wrong.
+	seq := log.view.checkpoint.sequence + 1;
+	body := authority.owner_body_rotate(false, new_pub);
+	good := approve_v1(owner, k2.root, seq, .Rotate2Owned, body);
+	attempt :: (sig: []u8, proof: []u8, pub: []u8) -> bool #expand {
+		authority.add(*`log, authority.rotate2_owned_entry(false, pub, proof, sig));
+		return authority.sign2(*`log, `k2.recovery, `k2.recovery_pub, .[], .Recovery2, `later);
+	}
+	bad := array_copy(good,, temp);
+	bad[100] ^= 1;
+	check(!attempt(bad, oproof, new_pub), "owner: a damaged signature is refused");
+	check(!attempt(good, tproof, new_pub), "owner: a proof of another identity is refused");
+	check(!attempt(good, .[], new_pub), "owner: no proof is refused");
+	check(!attempt(good, array_view(oproof, 0, oproof.count - 1), new_pub), "owner: a cut proof is refused");
+	check(!attempt(approve_v1(thief, k2.root, seq, .Rotate2Owned, body), oproof, new_pub), "owner: another key's signature is refused");
+	check(!attempt(approve_v1(owner, k2.root, seq + 1, .Rotate2Owned, body), oproof, new_pub), "owner: an approval for another checkpoint is refused");
+	check(!attempt(approve_v1(owner, k2.root, seq, .Owner, body), oproof, new_pub), "owner: an approval of another kind of entry is refused");
+	check(!attempt(approve_v1(owner, keys.generate("Elsewhere").root, seq, .Rotate2Owned, body), oproof, new_pub), "owner: an approval for another server is refused");
+	_, other_pub := crypto.blincs_generate();
+	check(!attempt(good, oproof, other_pub), "owner: an approval of another key is refused");
+	_, proof_ok := authority.load_proof(k2.root, authority.update(*log, 0));
+	check(!proof_ok, "owner: a log with an owner can't be a proof");
+	_, oproof_ok := authority.load_proof(owner.root, oproof);
+	check(oproof_ok, "owner: the owner's log loads as a proof");
+	check(authority.verify_owner_sig(owner.root, oproof, good, authority.owner_message(k2.root, seq, .Rotate2Owned, body)), "owner: the approval verifies alone");
+	check(attempt(good, oproof, new_pub), "owner: the owner's approval rotates the signing key");
+	check(authority.accept(*f, authority.update(*log, 0), now) == .Ok && memcmp(f.current.state.key2[0].data, new_pub.data, 48) == 0 && same(f.current.state.owner, owner.root), "owner: a follower takes the rotation");
+	check(!attempt(good, oproof, new_pub), "owner: the same approval doesn't rotate again");
+
+	// A new owner takes over with the old one's approval; the old one then approves nothing.
+	seq = log.view.checkpoint.sequence + 1;
+	authority.add(*log, authority.owner_change_entry(thief.root, tproof, approve_v1(thief, k2.root, seq, .Owner, thief.root)));
+	check(!authority.sign2(*log, k2.recovery, k2.recovery_pub, .[], .Recovery2, later), "owner: the new owner can't take over by herself");
+	authority.add(*log, authority.owner_change_entry(thief.root, oproof, approve_v1(owner, k2.root, seq, .Owner, thief.root)));
+	check(authority.sign2(*log, k2.recovery, k2.recovery_pub, .[], .Recovery2, later) && same(log.view.state.owner, thief.root), "owner: a transfer the owner approved");
+	check(authority.accept(*f, authority.update(*log, 0), now) == .Ok && same(f.current.state.owner, thief.root), "owner: a follower takes the transfer");
+	seq = log.view.checkpoint.sequence + 1;
+	_, p3 := crypto.blincs_generate();
+	check(!attempt(approve_v1(owner, k2.root, seq, .Rotate2Owned, authority.owner_body_rotate(false, p3)), oproof, p3), "owner: the old owner no longer approves a rotation");
+	check(attempt(approve_v1(thief, k2.root, seq, .Rotate2Owned, authority.owner_body_rotate(false, p3)), tproof, p3), "owner: the new one does");
+
+	// A BLINCS identity owns a server too, and a released server rotates without one.
+	o2 := suite2.identity_generate();
+	o2log, _ := authority.create2(*o2, later);
+	o2proof := array_copy(authority.update(*o2log, 0));
+	seq = log.view.checkpoint.sequence + 1;
+	authority.add(*log, authority.owner_change_entry(o2.root, tproof, approve_v1(thief, k2.root, seq, .Owner, thief.root)));
+	check(!authority.sign2(*log, k2.recovery, k2.recovery_pub, .[], .Recovery2, later), "owner: an approval of another transfer is refused");
+	authority.add(*log, authority.owner_change_entry(o2.root, tproof, approve_v1(thief, k2.root, seq, .Owner, o2.root)));
+	check(authority.sign2(*log, k2.recovery, k2.recovery_pub, .[], .Recovery2, later) && same(log.view.state.owner, o2.root), "owner: a transfer to a BLINCS identity");
+	seq = log.view.checkpoint.sequence + 1;
+	_, p4 := crypto.blincs_generate();
+	m := authority.owner_message(k2.root, seq, .Rotate2Owned, authority.owner_body_rotate(false, p4));
+	bsig, bok := crypto.blincs_sign(o2.signing, o2.signing_pub, m, o2.cache);
+	check(bok && attempt(bsig, o2proof, p4), "owner: a BLINCS owner approves a rotation");
+	seq = log.view.checkpoint.sequence + 1;
+	zero: [32]u8;
+	m = authority.owner_message(k2.root, seq, .Owner, zero);
+	bsig, bok = crypto.blincs_sign(o2.signing, o2.signing_pub, m, o2.cache);
+	authority.add(*log, authority.owner_change_entry(zero, o2proof, bsig));
+	check(bok && authority.sign2(*log, k2.recovery, k2.recovery_pub, .[], .Recovery2, later) && same(log.view.state.owner, zero), "owner: the owner releases the server");
+	_, p5 := crypto.blincs_generate();
+	authority.add(*log, authority.rotate2_entry(false, p5));
+	check(authority.sign2(*log, k2.recovery, k2.recovery_pub, .[], .Recovery2, later), "owner: a released server rotates on the recovery key's word again");
+	check(authority.accept(*f, authority.update(*log, 0), now) == .Ok && memcmp(f.current.state.key2[0].data, p5.data, 48) == 0, "owner: a follower takes all of it");
+
+	// The floor: what the server speaks, which only rises.
+	authority.add(*log, authority.floor_entry(2));
+	check(authority.sign2(*log, k2.recovery, k2.recovery_pub, .[], .Recovery2, later) && log.view.state.floor == 2, "floor: a floor is set");
+	check(authority.accept(*f, authority.update(*log, 0), now) == .Ok && f.current.state.floor == 2, "floor: a follower takes it");
+	fb: [1]u8;
+	fb[0] = 2;
+	check(authority.verify_state(f.current.checkpoint.state, "floor", fb, authority.state_proof(*f.current.state, "floor")), "floor: it proves from the state root");
+	for v: int.[1, 2, 0] {
+		authority.add(*log, authority.floor_entry(v));
+		check(!authority.sign2(*log, k2.recovery, k2.recovery_pub, .[], .Recovery2, later), tprint("floor: % doesn't lower or repeat it", v));
+	}
+
+	// A suite v1 log has no place for an owner.
+	v1 := keys.generate("V1");
+	v1log, _ := authority.create(v1, later);
+	authority.add(*v1log, authority.owner_entry(owner.root));
+	check(!authority.sign(*v1log, v1.recovery, .Recovery, later), "owner: a suite 1 log takes no owner");
+	suite2.free_keys2(*o2);
+	suite2.free_keys2(*k2);
 }
 
 authority_zero_sig :: () -> []u8 { return NewArray(6656, u8,, temp); }

@@ -21,6 +21,9 @@ Server_Root :: struct {
 
 Rotation :: struct {
 	active: bool;
+	kind: auth.Kind;     // Rotate2Owned: a key rotation. Owner: the log's owner follows the server's.
+	sequence: u64;       // The checkpoint it lands in; a log that moved on since refuses it.
+	target: [32]u8;      // For Owner: the root to name.
 	recovery: bool; // Rotates the recovery key, else the signing key.
 	priv: [crypto.BLINCS_PRIVATE_BYTES]u8;
 	pub: [crypto.BLINCS_PUBLIC_BYTES]u8;
@@ -30,7 +33,7 @@ Rotation :: struct {
 
 RECORD_PATH :: "/api/v9/fc/record";
 ROTATE_PATH :: "/api/v9/fc/root/rotate";
-ROTATE_CONTEXT :: "fastcord 2026-12-16 server root rotation v1";
+ROTATE_CONTEXT :: auth.OWNER_CONTEXT; // What an SLH-DSA owner key signs under; the message is auth.owner_message.
 CUR_MAGIC :: "fcsrvcur";
 MAX_RECORD :: 1 << 20; // The most a client reads of a server's record.
 
@@ -96,9 +99,20 @@ ensure_root_locked :: (s: *Server, host: string, port: int, preset: *suite2.Keys
 		}
 		r.host, r.port = copy_string(host), port;
 	}
+	// A member who owns the server is named in the log, by the recovery key's word: from then on only that owner's
+	// approval, which clients check, rotates the root's keys. Taking seconds, so it happens once, at the first start with an owner.
+	zero: [32]u8;
+	owner := owner_root_locked(s);
+	claim := memcmp(owner.data, zero.data, 32) != 0 && memcmp(st.owner.data, zero.data, 32) == 0 && st.has2;
+	if claim { auth.add(*r.log, auth.owner_entry(owner)); grew = true; }
+	// The record says this server speaks fc/2, so a client with suite 2 keys that read it refuses a login below that.
+	if st.floor < 2 && !s.legacy_login { auth.add(*r.log, auth.floor_entry(2)); grew = true; }
 	renew := r.log.view.checkpoint.expiry < now + auth.LOG_RENEW_WITHIN;
 	if (grew && cast(u64) r.log.entries.count > r.log.view.checkpoint.size) || renew {
-		if !auth.sign2(*r.log, r.keys.signing, r.keys.signing_pub, r.keys.cache, .Signing2, now + auth.LOG_LIFETIME) { free(r); return "Couldn't sign the server's authority log."; }
+		signed := false;
+		if claim signed = auth.sign2(*r.log, r.keys.recovery, r.keys.recovery_pub, .[], .Recovery2, now + auth.LOG_LIFETIME);
+		else signed = auth.sign2(*r.log, r.keys.signing, r.keys.signing_pub, r.keys.cache, .Signing2, now + auth.LOG_LIFETIME);
+		if !signed { free(r); return "Couldn't sign the server's authority log."; }
 		grew = true;
 	}
 	r.record = array_copy(auth.update(*r.log, 0));
@@ -170,39 +184,72 @@ encode_current :: (k: suite2.Keys2) -> []u8 {
 	return out;
 }
 
-// has_owner says whether a member owns the server: rotating its root then needs that member's signature. A server
-// whose owner is only named (-owner:<key>, not yet joined) or has none is the file holder's alone.
-has_owner :: (s: *Server) -> bool {
-	locks.guard(*s.db_mu);
-	return owner_id(s) != 0;
+// owner_root_locked is the identity root of the member who owns the server, zeros for none. The caller holds db_mu.
+owner_root_locked :: (s: *Server) -> [32]u8 {
+	root: [32]u8;
+	id := owner_id(s);
+	if !id return root;
+	st := sqlite.prepare(s.db, "SELECT root FROM users WHERE id = ?;");
+	defer sqlite.finalize(st);
+	sqlite.bind(st, 1, id);
+	if sqlite.step(st) == .Row && sqlite.col_blob(st, 0).count == 32 memcpy(root.data, sqlite.col_blob(st, 0).data, 32);
+	return root;
 }
 
-rotation_message :: (root: [32]u8, sequence: u64, recovery: bool, new_pub: []u8) -> []u8 {
-	m := NewArray(ROTATE_CONTEXT.count + 32 + 8 + 1 + new_pub.count, u8,, temp);
-	p := m.data;
-	memcpy(p, ROTATE_CONTEXT.data, ROTATE_CONTEXT.count); p += ROTATE_CONTEXT.count;
-	memcpy(p, root.data, 32); p += 32;
-	for 0..7 { p[0] = xx ((sequence >> (8 * it)) & 0xFF); p += 1; }
-	p[0] = ifx recovery then cast(u8) 1 else cast(u8) 0; p += 1;
-	memcpy(p, new_pub.data, new_pub.count);
-	return m;
+// user_root_locked is a member's identity root, zeros if unknown. The caller holds db_mu.
+user_root_locked :: (s: *Server, user: s64) -> [32]u8 {
+	root: [32]u8;
+	st := sqlite.prepare(s.db, "SELECT root FROM users WHERE id = ?;");
+	defer sqlite.finalize(st);
+	sqlite.bind(st, 1, user);
+	if sqlite.step(st) == .Row && sqlite.col_blob(st, 0).count == 32 memcpy(root.data, sqlite.col_blob(st, 0).data, 32);
+	return root;
+}
+
+is_zero32 :: (a: [32]u8) -> bool {
+	z: [32]u8;
+	return memcmp(a.data, z.data, 32) == 0;
 }
 
 // root_rotate_begin makes a new signing key (or recovery key) and returns what the owner must sign to approve
-// it: the server's root, the checkpoint it will land in, and the new public key. Takes seconds. Only one rotation is
-// pending; a new begin replaces it.
+// it: auth.owner_message over the server's root, the checkpoint it will land in, and the new public key. Takes
+// seconds. Only one rotation (or owner change) is pending; a new begin replaces it.
 root_rotate_begin :: (s: *Server, recovery: bool) -> []u8, string {
 	r := s.root;
 	if !r return .[], "The server has no root.";
 	rot: Rotation;
-	rot.active, rot.recovery = true, recovery;
+	rot.active, rot.recovery, rot.kind = true, recovery, auth.Kind.Rotate2Owned;
 	if recovery {
 		rot.priv, rot.pub = crypto.blincs_generate();
 	} else {
 		rot.cache = NewArray(crypto.BLINCS_CACHE_BYTES, u8, false);
 		rot.priv, rot.pub = crypto.blincs_generate(rot.cache);
 	}
-	rot.message = array_copy(rotation_message(r.keys.root, r.log.view.checkpoint.sequence + 1, recovery, rot.pub));
+	rot.sequence = r.log.view.checkpoint.sequence + 1;
+	rot.message = array_copy(auth.owner_message(r.keys.root, rot.sequence, .Rotate2Owned, auth.owner_body_rotate(recovery, rot.pub)));
+	locks.guard(*r.pending_mu);
+	clear_pending(r);
+	r.pending = rot;
+	return rot.message, "";
+}
+
+// root_owner_begin starts moving the log's owner to the server's current one (an ownership transfer happened in the
+// server, which only the log's owner can ratify): it returns what the log's current owner must sign, which is empty
+// when the log names no owner yet.
+root_owner_begin :: (s: *Server) -> []u8, string {
+	r := s.root;
+	if !r return .[], "The server has no root.";
+	target: [32]u8;
+	{
+		locks.guard(*s.db_mu);
+		target = owner_root_locked(s);
+	}
+	if is_zero32(target) return .[], "The server has no owner.";
+	if memcmp(target.data, r.log.view.state.owner.data, 32) == 0 return .[], "The server's record already names this owner.";
+	rot: Rotation;
+	rot.active, rot.kind, rot.target = true, auth.Kind.Owner, target;
+	rot.sequence = r.log.view.checkpoint.sequence + 1;
+	rot.message = array_copy(auth.owner_message(r.keys.root, rot.sequence, .Owner, target));
 	locks.guard(*r.pending_mu);
 	clear_pending(r);
 	r.pending = rot;
@@ -216,62 +263,74 @@ clear_pending :: (r: *Server_Root) {
 	r.pending = .{};
 }
 
-// root_rotate_finish puts the pending rotation in the log: a recovery-signed checkpoint with a Rotate2 entry. With an
-// owner, owner_sig must be the owner's signature over the message root_rotate_begin returned, made by the key the
-// server holds for them (BLINCS-128 or SLH-DSA); without one the file holder rotates alone, which is also how an owner
-// who lost their keys is replaced (-owner re-owns, then this rotates). Clients that follow the log take the new keys
-// without a warning, since the recovery key signed them. "" or why not.
-root_rotate_finish :: (s: *Server, owner_sig: []u8) -> string {
+// root_rotate_finish puts the pending rotation, or owner change, in the log in a recovery-signed checkpoint. A log that names
+// an owner (or a server that has one, which then gets named in the same checkpoint) takes it only with that owner's
+// approval: owner_sig over the begun message, and owner_proof, the owner's own authority log, which names the key that
+// signed. Clients check the same thing when they follow the log, so a server file alone, which holds the recovery key,
+// rotates nothing they accept. A server with no owner rotates on the file holder's word. "" or why not.
+root_rotate_finish :: (s: *Server, owner_sig: []u8, owner_proof: []u8) -> string {
 	r := s.root;
 	if !r return "The server has no root.";
 	locks.guard(*r.pending_mu);
 	if !r.pending.active return "No rotation is waiting.";
-	if has_owner(s) {
-		pub: []u8;
-		{
-			locks.guard(*s.db_mu);
-			st := sqlite.prepare(s.db, "SELECT signing_pub FROM users WHERE id = ?;");
-			defer sqlite.finalize(st);
-			sqlite.bind(st, 1, owner_id(s));
-			if sqlite.step(st) == .Row pub = array_copy(sqlite.col_blob(st, 0),, temp);
-		}
-		ok := false;
-		if pub.count == crypto.BLINCS_PUBLIC_BYTES {
-			ok = crypto.blincs_verify(pub, r.pending.message, owner_sig);
-		} else if pub.count == 32 {
-			pub32: [32]u8;
-			memcpy(pub32.data, pub.data, 32);
-			ok = crypto.slhdsa_verify(pub32, ROTATE_CONTEXT, r.pending.message, owner_sig);
-		}
-		if !ok return "The owner hasn't approved this rotation.";
+	rot := r.pending;
+	if rot.sequence != r.log.view.checkpoint.sequence + 1 {
+		clear_pending(r);
+		return "The server's record changed since this began. Begin again.";
+	}
+	db_owner: [32]u8;
+	{
+		locks.guard(*s.db_mu);
+		db_owner = owner_root_locked(s);
+	}
+	log_owner := r.log.view.state.owner;
+	claim := is_zero32(log_owner) && !is_zero32(db_owner);
+	approver := ifx is_zero32(log_owner) then db_owner else log_owner;
+	approved := false;
+	if !is_zero32(approver) && (rot.kind == .Rotate2Owned || !is_zero32(log_owner)) {
+		approved = auth.verify_owner_sig(approver, owner_proof, owner_sig, rot.message);
+		if !approved return "The owner hasn't approved this.";
 	}
 	now := unix_ms();
-	rot := r.pending;
 	k := r.keys;
-	auth.add(*r.log, auth.rotate2_entry(rot.recovery, rot.pub));
+	if claim auth.add(*r.log, auth.owner_entry(db_owner));
+	if rot.kind == .Owner {
+		if !claim auth.add(*r.log, auth.owner_change_entry(rot.target, owner_proof, owner_sig));
+	} else if approved || claim {
+		auth.add(*r.log, auth.rotate2_owned_entry(rot.recovery, rot.pub, owner_proof, owner_sig));
+	} else {
+		auth.add(*r.log, auth.rotate2_entry(rot.recovery, rot.pub));
+	}
 	if !auth.sign2(*r.log, k.recovery, k.recovery_pub, .[], .Recovery2, now + auth.LOG_LIFETIME) {
 		clear_pending(r);
-		return "Couldn't sign the rotation.";
+		return "Couldn't sign the change.";
 	}
-	if rot.recovery {
-		r.keys.recovery, r.keys.recovery_pub = rot.priv, rot.pub;
-	} else {
-		r.keys.signing, r.keys.signing_pub = rot.priv, rot.pub;
-		array_free(r.keys.cache);
-		r.keys.cache = array_copy(rot.cache);
+	ok := true;
+	if rot.kind == .Rotate2Owned {
+		if rot.recovery {
+			r.keys.recovery, r.keys.recovery_pub = rot.priv, rot.pub;
+		} else {
+			r.keys.signing, r.keys.signing_pub = rot.priv, rot.pub;
+			array_free(r.keys.cache);
+			r.keys.cache = array_copy(rot.cache);
+		}
+		// The new keys reach the file before the log that names them, so a crash between leaves keys that are not yet
+		// used rather than a log nobody can extend.
+		locks.guard(*s.db_mu);
+		ok = meta_put(s, "root_cur", encode_current(r.keys));
 	}
-	// The new keys reach the file before the log that names them, so a crash between leaves keys that are not yet
-	// used rather than a log nobody can extend.
-	ok := meta_put(s, "root_cur", encode_current(r.keys));
 	record := array_copy(auth.update(*r.log, 0));
-	ok = ok && meta_put(s, "root_log", record);
+	{
+		locks.guard(*s.db_mu);
+		ok = ok && meta_put(s, "root_log", record);
+	}
 	{
 		locks.guard(*r.mu);
 		array_free(r.record);
 		r.record = record;
 	}
 	clear_pending(r);
-	return ifx ok then "" else "Couldn't save the rotation.";
+	return ifx ok then "" else "Couldn't save the change.";
 }
 
 // record_get answers GET RECORD_PATH: the server's authority log as one update, which anyone may read, and which
@@ -285,28 +344,41 @@ record_get :: (c: *Conn) -> bool {
 	return respond(c, 200, body);
 }
 
-// root_route answers ROTATE_PATH for the server's owner: a POST with no body begins a rotation (field "recovery":
-// true rotates the recovery key) and returns the hex message to sign, one with "sig" (base64) finishes it.
+// root_route answers ROTATE_PATH for the server's owner, or the owner its record names (after a transfer inside the
+// server, the old owner must still ratify it): a POST with no "sig" begins a rotation (field "recovery": true rotates the
+// recovery key; "owner": true instead moves the record's owner to the server's) and returns the hex message to sign; one
+// with "sig" and "proof" (base64: the signature, and the owner's own authority log) finishes it.
 root_route :: (c: *Conn, req: http.Request) -> bool {
 	s := c.server;
 	token, _ := http.header_get(req.headers, "authorization");
 	user := session_user(c, token);
 	if !user || !s.root return json_error(c, 401, 0, "401: Unauthorized");
-	locks.lock(*s.db_mu);
-	owner := owner_id(s);
-	locks.unlock(*s.db_mu);
-	if user != owner return json_error(c, 403, 50013, "Missing Permissions");
+	allowed := false;
+	{
+		locks.guard(*s.db_mu);
+		root := user_root_locked(s, user);
+		allowed = owner_id(s) == user || (!is_zero32(root) && memcmp(root.data, s.root.log.view.state.owner.data, 32) == 0);
+	}
+	if !allowed return json_error(c, 403, 50013, "Missing Permissions");
 	v, err := etf.from_json(cast(string) req.body,, temp);
 	if err != .None || v.kind != .Map return json_error(c, 400, 50035, "Invalid Form Body");
 	sig, _ := etf.map_get(v.map, "sig");
 	if sig.kind == .String {
 		b, ok := base64_decode(sig.s,, temp);
-		why := ifx ok then root_rotate_finish(s, cast([]u8) b) else "Invalid Form Body";
+		proof_v, _ := etf.map_get(v.map, "proof");
+		p: string;
+		pok := true;
+		if proof_v.kind == .String p, pok = base64_decode(proof_v.s,, temp);
+		why := ifx ok && pok then root_rotate_finish(s, cast([]u8) b, cast([]u8) p) else "Invalid Form Body";
 		if why return json_error(c, 400, 50035, why);
 		return respond(c, 200, "{}");
 	}
 	rec, _ := etf.map_get(v.map, "recovery");
-	message, why := root_rotate_begin(s, rec.kind == .Bool && rec.b);
+	own, _ := etf.map_get(v.map, "owner");
+	message: []u8;
+	why: string;
+	if own.kind == .Bool && own.b message, why = root_owner_begin(s);
+	else message, why = root_rotate_begin(s, rec.kind == .Bool && rec.b);
 	if why return json_error(c, 400, 50035, why);
 	return respond(c, 200, tprint("{\"message\": \"%\"}", hex(message,, temp)));
 }
@@ -420,6 +492,7 @@ Resolved :: struct {
 	forked: bool;        // The server shows two histories: blocked until its recovery key signs a continuation.
 	observation: witness.Observation;
 	pin: [32]u8;         // The certificate hash its record names.
+	floor: u8;           // The login floor its record states: 2 means it speaks fc/2.
 	address: string;     // The record's address ("host:port"), "" when it has none, in temp.
 	update: []u8;        // The history held after this, in temp.
 }
@@ -452,6 +525,17 @@ record_signing_key :: (recs: *Records, root: [32]u8) -> [crypto.BLINCS_PUBLIC_BY
 	if !l.view.state.has2 return k, false;
 	memcpy(k.data, l.view.state.key2[0].data, k.count);
 	return k, true;
+}
+
+// record_floor is the login floor the newest history held for root states, 0 for none (or none held).
+record_floor :: (recs: *Records, root: [32]u8) -> u8 {
+	locks.guard(*recs.mu);
+	e := witness.find(*recs.w, root);
+	if !e || !e.update.count return 0;
+	l, ok := auth.load(root, e.update);
+	if !ok return 0;
+	defer auth.free_log(*l);
+	return l.view.state.floor;
 }
 
 // fetch_record dials host:port and reads the server's record. It doesn't check the server's certificate: the record
@@ -511,6 +595,7 @@ resolve_record :: (inv: Invite, recs: *Records) -> Resolved {
 	z: [32]u8;
 	if memcmp(pin2.data, z.data, 32) == 0 { res.message = "The server's record names no certificate."; return res; }
 	res.ok, res.pin, res.address = true, pin2, address;
+	res.floor = record_floor(recs, inv.root);
 	return res;
 }
 

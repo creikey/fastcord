@@ -41,6 +41,46 @@ unhex :: (s: string, out: []u8) -> bool {
 	return true;
 }
 
+node :: (a: [32]u8, b: [32]u8) -> [32]u8 {
+	ab: [64]u8;
+	memcpy(ab.data, a.data, 32);
+	memcpy(ab.data + 32, b.data, 32);
+	return crypto.blake3_derive(auth.NODE_CONTEXT, ab);
+}
+
+// forge_rotate2 is what a server that accepted a plain rotation would publish: record plus a checkpoint the recovery key
+// signs, adding a Rotate2 entry the way auth.sign2 would if it didn't refuse. Its roots are worked out here as a follower would.
+forge_rotate2 :: (record: []u8, root: [32]u8, recovery: [crypto.BLINCS_PRIVATE_BYTES]u8, recovery_pub: []u8, new_pub: []u8) -> []u8 {
+	l, ok := auth.load(root, record);
+	if !ok return .[];
+	entry := auth.rotate2_entry(false, new_pub);
+	v := l.view;
+	c := auth.Checkpoint.{root = root, sequence = v.checkpoint.sequence + 1, previous = v.hash, expiry = v.checkpoint.expiry, signer = .Recovery2};
+	state := v.state;
+	memcpy(state.key2[0].data, new_pub.data, auth.BLINCS_KEY);
+	peaks := v.peaks;
+	size := v.checkpoint.size;
+	cur := crypto.blake3_derive(auth.LEAF_CONTEXT, entry);
+	n := 0;
+	for 0..63 if size & (cast(u64) 1 << it) n += 1;
+	sz := size;
+	while sz & 1 { n -= 1; cur = node(peaks[n], cur); sz >>= 1; }
+	peaks[n] = cur;
+	c.size = size + 1;
+	c.history, c.state = auth.history_root(peaks, c.size), auth.state_root(*state);
+	sig, sok := crypto.blincs_sign(recovery, recovery_pub, auth.checkpoint_message(c), .[]);
+	if !sok return .[];
+	b := auth.encode_checkpoint(c);
+	bytes := NewArray(auth.CHECKPOINT_BYTES + auth.BLINCS_SIG, u8);
+	memcpy(bytes.data, b.data, auth.CHECKPOINT_BYTES);
+	memcpy(bytes.data + auth.CHECKPOINT_BYTES, sig.data, auth.BLINCS_SIG);
+	auth.add(*l, entry);
+	array_add(*l.signed, bytes);
+	out := array_copy(auth.update(*l, 0));
+	auth.free_log(*l);
+	return out;
+}
+
 main :: () {
 	failed := 0;
 	check :: (ok: bool, what: string) #expand {
@@ -115,6 +155,7 @@ main :: () {
 	check(why == "", tprint("ensure_root again: %", why));
 	check(!same32(s.pin, old_pin) && same32(s.root.keys.root, root), "a new certificate, the same root");
 	check(same32(s.root.log.view.state.certificate, s.pin) && s.root.log.view.checkpoint.sequence >= 2, "the log names it");
+	check(same32(s.root.log.view.state.owner, alice.root) && s.root.log.view.checkpoint.signer == .Recovery2, "the log names the owner, in a recovery-signed checkpoint");
 	_, status, message = serve.member_login(old_inv, keys.generate("Bob"), "Bob");
 	check(status == 0, "the old pin breaks");
 	token, status, message, info = serve.member_login(inv, alice, "Alice", recs = *recs);
@@ -171,13 +212,12 @@ main :: () {
 	// From the genesis alone: only a history the recovery key signs from the anchor replaces a branch it didn't see.
 	full, fok := auth.load(root, good);
 	check(fok, "load the record");
-	cont, cok := auth.load(root, auth.update_to(*full, 0, 1));
+	// The anchor is the last recovery-signed checkpoint the client saw: the one that named the owner.
+	cont, cok := auth.load(root, auth.update_to(*full, 0, cast(int) full.view.checkpoint.sequence));
 	auth.free_log(*full);
-	check(cok, "load the genesis");
-	_, new_pub := crypto.blincs_generate();
+	check(cok, "load the anchor");
 	auth.add(*cont, auth.certificate_entry(s.pin));
 	auth.add(*cont, auth.address_entry(4, tprint("127.0.0.1:%", port)));
-	auth.add(*cont, auth.rotate2_entry(false, new_pub));
 	check(auth.sign2(*cont, s.root.keys.recovery, s.root.keys.recovery_pub, .[], .Recovery2, now + auth.LOG_LIFETIME), "the recovery key signs");
 	s.root.record = array_copy(auth.update(*cont, 0));
 	auth.free_log(*cont);
@@ -185,21 +225,29 @@ main :: () {
 	check(r.ok && r.observation == .Resolved && !serve.records_forked(*recs, root), tprint("the recovery key settles it: %", r.message));
 	s.root.record = good;
 
-	// Rotating the root's keys takes the recovery key and the owner (Alice, who joined first). Followers take the
-	// new key from the recovery-signed checkpoint, and the old key signs nothing they accept.
+	// Rotating the root's keys takes the recovery key and the owner (Alice, who joined first), who signs with her
+	// identity's key and hands over her own log, which names that key. Followers take the new key from the
+	// recovery-signed checkpoint, and check the owner's approval themselves.
 	old_keys := s.root.keys;
 	old_keys.cache = array_copy(s.root.keys.cache);
+	alog, alok := auth.create(alice, now + auth.LOG_LIFETIME);
+	check(alok, "the owner's own log");
+	aproof := array_copy(auth.update(*alog, 0));
 	msg, rwhy := serve.root_rotate_begin(s, false);
 	check(rwhy == "" && msg.count > 0, "a rotation begins");
-	rwhy = serve.root_rotate_finish(s, .[]);
+	rwhy = serve.root_rotate_finish(s, .[], .[]);
 	check(rwhy != "", "no owner signature: refused");
-	_, _ = serve.root_rotate_begin(s, false);
+	msg, rwhy = serve.root_rotate_begin(s, false);
 	bob := keys.generate("Bob");
-	rwhy = serve.root_rotate_finish(s, crypto.slhdsa_sign(bob.signing, serve.ROTATE_CONTEXT, msg));
-	check(rwhy != "", "a signature by another member: refused");
+	blog, _ := auth.create(bob, now + auth.LOG_LIFETIME);
+	rwhy = serve.root_rotate_finish(s, crypto.slhdsa_sign(bob.signing, serve.ROTATE_CONTEXT, msg), array_copy(auth.update(*blog, 0)));
+	check(rwhy != "", "a signature by another member, with his own log: refused");
+	msg, rwhy = serve.root_rotate_begin(s, false);
+	rwhy = serve.root_rotate_finish(s, crypto.slhdsa_sign(bob.signing, serve.ROTATE_CONTEXT, msg), aproof);
+	check(rwhy != "", "a signature by another member, with the owner's log: refused");
 	check(same(s.root.record, good), "a refused rotation changes nothing");
 	msg, rwhy = serve.root_rotate_begin(s, false);
-	rwhy = serve.root_rotate_finish(s, crypto.slhdsa_sign(alice.signing, serve.ROTATE_CONTEXT, msg));
+	rwhy = serve.root_rotate_finish(s, crypto.slhdsa_sign(alice.signing, serve.ROTATE_CONTEXT, msg), aproof);
 	check(rwhy == "", tprint("the owner approves: %", rwhy));
 	check(!same(s.root.keys.signing_pub, old_keys.signing_pub) && same32(s.root.keys.root, root), "new signing key, same root");
 	recs2: serve.Records;
@@ -207,8 +255,24 @@ main :: () {
 	token, status, message, info = serve.member_login(inv, alice, "Alice", recs = *recs2);
 	check(token != "" && status == 200, tprint("a client holding the old record follows the rotation: % %", status, message));
 	held_log, hok := auth.load(root, s.root.record);
-	check(hok && held_log.view.checkpoint.signer == .Recovery2, "the recovery key signed it");
+	check(hok && held_log.view.checkpoint.signer == .Recovery2 && same32(held_log.view.state.owner, alice.root), "the recovery key signed it, and the log still names the owner");
 	auth.free_log(*held_log);
+	// A thief with the server file holds the recovery key but not the owner's: the server software would refuse, but
+	// a rotation signed without the owner's approval, put in the record by hand, is refused by the client too.
+	{
+		_, thief_pub := crypto.blincs_generate();
+		forged := forge_rotate2(s.root.record, root, s.root.keys.recovery, s.root.keys.recovery_pub, thief_pub);
+		check(forged.count > 0, "a forged rotation");
+		kept := s.root.record;
+		s.root.record = forged;
+		r = serve.resolve_record(inv, *recs2);
+		check(!r.ok && r.observation == .Invalid && !r.forked, tprint("a client refuses a rotation without the owner's signature: %", r.message));
+		fresh: serve.Records;
+		check(witness.observe(*fresh.w, root, kept) == .New && witness.observe(*fresh.w, root, forged) == .Invalid, "so does a client that held only the honest record");
+		f := auth.follow(root);
+		check(auth.accept(*f, kept, now) == .Ok && auth.accept(*f, forged, now) == .Malformed, "and so does a follower");
+		s.root.record = kept;
+	}
 	// The new key signs on; the old one doesn't.
 	next := branch(s, s.root.record, "192.0.2.3:7000");
 	check(next.count > 0, "the new signing key signs");
@@ -242,18 +306,51 @@ main :: () {
 			hexs := etf.map_get(v.map, "message").s;
 			for 0..hexs.count / 2 - 1 { b: [1]u8; unhex(slice(hexs, 2 * it, 2), b); array_add(*m, b[0]); }
 			sig := crypto.slhdsa_sign(alice.signing, serve.ROTATE_CONTEXT, m);
-			st, body = post(tprint("{\"sig\": \"%\"}", base64_encode(cast(string) sig,, temp)), token);
+			st, body = post(tprint("{\"sig\": \"%\", \"proof\": \"%\"}", base64_encode(cast(string) sig,, temp), base64_encode(cast(string) aproof,, temp)), token);
 			check(st == 200, tprint("the owner finishes: % %", st, body));
 			tls.close(session);
 		}
 	}
+
+	// The server's owner changes hands inside the server (Carol is made the owner on the file, as -owner:<key> does).
+	// The record still names Alice, so only Alice's approval rotates the root, and ratifying the transfer takes it too.
+	carol := keys.generate("Carol");
+	carol_inv, _ := serve.parse_invite(serve.invite_url(s, "127.0.0.1", s.listener.port, serve.first_invite(s)));
+	token, status, message = serve.member_login(carol_inv, carol, "Carol", recs = *recs2);
+	check(token != "" && status == 200, tprint("Carol joins: % %", status, message));
+	okc, cmsg := serve.set_owner_key(s, keys.root_hex(carol.root));
+	check(okc, tprint("Carol owns the server on the file: %", cmsg));
+	clog, _ := auth.create(carol, now + auth.LOG_LIFETIME);
+	cproof := array_copy(auth.update(*clog, 0));
+	msg, rwhy = serve.root_rotate_begin(s, false);
+	rwhy = serve.root_rotate_finish(s, crypto.slhdsa_sign(carol.signing, serve.ROTATE_CONTEXT, msg), cproof);
+	check(rwhy != "", "the new owner can't rotate while the record names the old one");
+	msg, rwhy = serve.root_owner_begin(s);
+	check(rwhy == "" && msg.count > 0, tprint("an owner change begins: %", rwhy));
+	rwhy = serve.root_rotate_finish(s, crypto.slhdsa_sign(carol.signing, serve.ROTATE_CONTEXT, msg), cproof);
+	check(rwhy != "" && same32(s.root.log.view.state.owner, alice.root), "the new owner can't ratify her own transfer");
+	msg, rwhy = serve.root_owner_begin(s);
+	rwhy = serve.root_rotate_finish(s, crypto.slhdsa_sign(alice.signing, serve.ROTATE_CONTEXT, msg), aproof);
+	check(rwhy == "" && same32(s.root.log.view.state.owner, carol.root), tprint("the old owner ratifies the transfer: %", rwhy));
+	_, rwhy = serve.root_owner_begin(s);
+	check(rwhy != "", "nothing more to ratify");
+	{
+		f := auth.follow(root);
+		check(auth.accept(*f, s.root.record, now) == .Ok && same32(f.current.state.owner, carol.root), "a follower takes the transfer");
+	}
+	msg, rwhy = serve.root_rotate_begin(s, true);
+	rwhy = serve.root_rotate_finish(s, crypto.slhdsa_sign(alice.signing, serve.ROTATE_CONTEXT, msg), aproof);
+	check(rwhy != "", "the old owner no longer approves a rotation");
+	msg, rwhy = serve.root_rotate_begin(s, true);
+	rwhy = serve.root_rotate_finish(s, crypto.slhdsa_sign(carol.signing, serve.ROTATE_CONTEXT, msg), cproof);
+	check(rwhy == "", tprint("the new owner does: %", rwhy));
 
 	// A server with no owner rotates on the file holder's word alone: the way back when the owner lost their keys.
 	path2 := tprint("%/server2.db", DIR);
 	s2, ok2 := serve.open(path2);
 	check(ok2 && serve.ensure_root(s2, "", 0, *preset) == "", "a second server");
 	msg, rwhy = serve.root_rotate_begin(s2, true);
-	rwhy = serve.root_rotate_finish(s2, .[]);
+	rwhy = serve.root_rotate_finish(s2, .[], .[]);
 	check(rwhy == "", tprint("no owner: the recovery key alone rotates: %", rwhy));
 	serve.stop(s2);
 
