@@ -60,6 +60,7 @@
 % wants to encrypt this DM with a new key. Compare safety numbers after accepting.
 % wants to encrypt this DM.
 % year ago|% years ago
+% · %
 % · End-to-end encrypted
 %'s Group
 %'s encryption key changed. Compare safety numbers before trusting new messages.##text
@@ -201,12 +202,14 @@ A change applies the next time fastcord logs in to that server.
 A key with Ctrl, Alt, Shift or Cmd, a modifier alone, or a middle or side mouse button.
 A key with Ctrl, Alt, Shift or Cmd, a modifier alone, or a middle or side mouse button. Works in every app.
 A keypair is your account on self-hosted servers. Keep a passphrase-protected export somewhere safe: it is the only backup that survives losing this computer.
+A line shown to people who browse public servers.
 A name only you see
 A name, such as my-server
 A new channel will be created with the same permissions, user limit and bitrate as 
 A new file's path, or an export to import
 A new version of fastcord is out. Click the pill to open the download page; fastcord never updates itself.
 A role needs a name.
+A topic, like chess
 A webhook needs a name.
 A wild % appeared.
 ACTION
@@ -220,6 +223,7 @@ APP
 AUDIENCE — %
 AUTHENTICATOR APP
 About Me
+About the listing
 Accept
 Accept Friend Request
 Accept Invite
@@ -445,6 +449,7 @@ Bold / italic / underline
 Bots and Apps
 Bottle It
 Browse Channels
+Browse Public Servers##browse
 Browse##browse
 Browse##sbbrowse
 Built-In
@@ -1083,7 +1088,9 @@ Join Thread
 Join Voice
 Join a Server
 Join a Server##join
+Join a fastcord server first: the search goes through it.
 Join the call
+Joined
 Joined Threads
 Joining…
 Joining…##joinsrv
@@ -1352,6 +1359,7 @@ No reason given
 No results
 No results found
 No servers in common
+No servers listed under that topic.
 No sounds found
 No sounds yet.
 No spam. Nice.
@@ -1402,6 +1410,7 @@ On servers I moderate
 On##sound_on
 Onboarding
 One rule per line, for example: Be respectful
+One to four lower-case words, separated by commas, under which people can find this server in Browse Public Servers. Empty: the server isn't listed.
 Ongoing call
 Online
 Only @mentions
@@ -1528,7 +1537,9 @@ Prompt members to reply to welcome messages with a sticker.
 Pronouns
 Protect your Discord account with an extra layer of security. Once configured, you'll be required to enter your password and complete one additional step in order to sign in.
 Protip:
+Public Servers
 Public address
+Public listing topics
 Publish
 Publish Name##namepublish
 Publish a name for this server under your identity. People who trust your identity can then find the server by it, and invites you copy carry it.
@@ -1701,7 +1712,9 @@ Search for friends
 Search members to add (press Enter)
 Search or create a post...
 Search sounds
+Search##search
 Searching...
+Searching…##search
 Select Friends
 Select Members
 Select a Language
@@ -1755,6 +1768,7 @@ Server members can only send you friend requests from servers where you also all
 Server name
 Server name must be between 2 and 100 characters.
 Server unmuted
+Servers that listed themselves publicly, by topic. Each listing is signed by its server.
 Serving on
 Sessions
 Set Custom Status
