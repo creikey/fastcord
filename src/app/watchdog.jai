@@ -49,6 +49,9 @@ watchdog_gfx :: () {
 // text. main installs it as context.logger, so every thread started after it inherits it.
 log_to_file :: (message: string, data: *void, info: Log_Info) {
 	runtime_support_default_logger(message, data, info); // stderr, as before
+	// Flat_Pool's failed commit returns null to its caller, which would crash somewhere unrelated.
+	if begins_with(message, "In Flat_Pool, VirtualAlloc MEM_COMMIT failed") out_of_memory(0);
+	if atomic_load(*lg.mu.owner) == locks.current_thread_id() return; // logged while logging (a failed allocation)
 	locks.guard(*lg.mu);
 	lg.pending.allocator = context.default_allocator; // never a caller's pushed temp
 	if builder_string_length(*lg.pending) + message.count > LOG_PENDING_MAX return; // a flood within one second

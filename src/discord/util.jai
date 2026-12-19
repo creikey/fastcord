@@ -5,10 +5,18 @@ spawn :: (data: $D, proc: (D)) -> *Thread {
 	Spawned :: struct { #as thread: Thread; arg: D; run: (D); }
 	s := New(Spawned);
 	s.arg, s.run = data, proc;
-	thread_init(s, (t: *Thread) -> s64 { s := cast(*Spawned) t; s.run(s.arg); return 0; });
+	thread_init(s, (t: *Thread) -> s64 {
+		(cast(*Temporary_Storage_Paged_Alloc) context.temporary_storage).overflow_allocator = temp_overflow;
+		s := cast(*Spawned) t;
+		s.run(s.arg);
+		return 0;
+	});
 	thread_start(s);
 	return s;
 }
+
+// The allocator for spawned threads' temp overflow pages: the app's checks for running out of memory.
+temp_overflow: Allocator;
 
 // pool_allocator: a Flat_Pool owned by one thread at a time (a job's strings, a result's or a gateway
 // payload's tree); fini frees it.

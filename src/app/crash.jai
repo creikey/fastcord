@@ -13,6 +13,8 @@ crash_start :: () {
 		toast_show(L("fastcord quit unexpectedly last time. The report is in the logs folder (Settings, under Log Out)."), false);
 	}
 	crash_path = to_c_string(path); // heap, for the handler
+	set_temp_overflow(); // the main thread's
+	dc.temp_overflow = OOM_CHECKED; // threads dc.spawn starts
 	#if OS == .WINDOWS {
 		SetUnhandledExceptionFilter(on_exception);
 		guarantee: u32 = ALT_STACK;
@@ -28,11 +30,35 @@ crash_start :: () {
 		#if OS == .ANDROID FLAGS :: 0x8000_0000 | 0x0800_0000; // Jai's bindings lack them: the kernel's values
 		else FLAGS :: posix.SA_RESETHAND | posix.SA_ONSTACK;
 		sa.sa_flags = cast,no_check(type_of(sa.sa_flags)) FLAGS;
-		for s32.[posix.SIGSEGV, posix.SIGBUS, posix.SIGILL, posix.SIGFPE, posix.SIGABRT] posix.sigaction(it, *sa, null);
+		for s32.[posix.SIGSEGV, posix.SIGBUS, posix.SIGILL, posix.SIGFPE, posix.SIGABRT, posix.SIGTRAP] posix.sigaction(it, *sa, null);
 	}
 }
 
+// Running out of memory (the system's commit limit: RAM and page file full, usually because of other
+// programs) ends in a crash report that says so, with the stack of the allocation that failed. Without it
+// a failed temp page logs, the log needs a temp page, and so on until something else breaks.
+out_of_memory :: (bytes: s64) {
+	oom_bytes = max(bytes, 1);
+	debug_break();
+}
+
+OOM_CHECKED :: Allocator.{oom_checked, null};
+
+// The temporary storage's overflow pages, which come from the default allocator, go through oom_checked.
+set_temp_overflow :: () {
+	(cast(*Temporary_Storage_Paged_Alloc) context.temporary_storage).overflow_allocator = OOM_CHECKED;
+}
+
 #scope_file
+
+oom_checked :: (mode: Allocator_Mode, size: s64, old_size: s64, old: *void, data: *void) -> *void {
+	d := Context_Base.default_allocator;
+	r := d.proc(mode, size, old_size, old, d.data);
+	if !r && size > 0 && (mode == .ALLOCATE || mode == .RESIZE) out_of_memory(size);
+	return r;
+}
+
+oom_bytes: s64; // set just before out_of_memory's break, for the handler
 
 crash_path: *u8;
 ALT_STACK :: 64 * 1024; // the handler's own stack: its buffers plus backtrace's
@@ -57,6 +83,13 @@ put_str :: (b: []u8, n: *int, s: string) #no_context {
 	n.* += c;
 }
 
+put_oom :: (b: []u8, n: *int) #no_context {
+	if !oom_bytes return;
+	put_str(b, n, "out of memory (the system could not commit ");
+	put_num(b, n, cast(u64) oom_bytes);
+	put_str(b, n, " more bytes), ");
+}
+
 HEADER :: #run tprint("fastcord % crashed: ", FASTCORD_VERSION);
 
 #if OS == .WINDOWS {
@@ -66,6 +99,7 @@ HEADER :: #run tprint("fastcord % crashed: ", FASTCORD_VERSION);
 		b: [4096]u8;
 		n := 0;
 		put_str(b, *n, HEADER);
+		put_oom(b, *n);
 		put_str(b, *n, "exception 0x");
 		put_num(b, *n, info.record.code, 16);
 		put_str(b, *n, " at 0x");
@@ -105,6 +139,7 @@ HEADER :: #run tprint("fastcord % crashed: ", FASTCORD_VERSION);
 		b: [256]u8;
 		n := 0;
 		put_str(b, *n, HEADER);
+		put_oom(b, *n);
 		put_str(b, *n, "signal ");
 		put_num(b, *n, cast(u64) sig);
 		put_str(b, *n, "\nstack:\n");
