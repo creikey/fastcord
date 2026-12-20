@@ -643,6 +643,26 @@ overlay_at :: (p: Vec2, through := false) -> bool {
 	return false;
 }
 
+// overlay_at for a click on b's text: inside a popup or modal, its own overlays (the scrim under
+// it, the card itself) don't cover b; only an overlay declared over its outermost one does.
+overlay_over :: (b: *Box, p: Vec2) -> bool {
+	top: *Box;
+	x := b;
+	while x {
+		if x.flags & .Overlay top = x;
+		x = x.parent;
+	}
+	seen := top == null;
+	for context.ui.order {
+		if it == top { seen = true; continue; }
+		if !seen || !(it.flags & .Overlay) || !contains(it.rect, p) continue;
+		a := b;
+		while a && a != it a = a.parent;
+		if !a return true;
+	}
+	return false;
+}
+
 in_overlay :: (b: *Box) -> bool {
 	x := b;
 	while x {

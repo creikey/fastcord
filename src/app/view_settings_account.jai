@@ -902,7 +902,7 @@ profile_preview_card :: (u: *dc.User) {
 		b.style.line_height = 18;
 		b.style.text_color = T("--text-default");
 		blocks := md_parse(bio);
-		if blocks.count > 0 { ui.set_spans(b, tokens_to_spans(blocks[0].tokens, .Normal, 14, null)); }
+		if blocks.count > 0 { ui.set_spans(b, tokens_to_spans(blocks[0].tokens, .Normal, 14, null)); handle_span_clicks(b, blocks[0].tokens); }
 	}
 	inset_end(16, 16);
 }

@@ -466,6 +466,7 @@ profile_about :: (uid: dc.Snowflake, u: *dc.User, prof: Pf_Profile) {
 				b.style.text_color = T("--text-default");
 				b.sel_order = 10 + cast(u64)(bi);
 				ui.set_spans(b, tokens_to_spans(blk.tokens, .Normal, 14, null));
+				handle_span_clicks(b, blk.tokens);
 				spacer(.X, PF_PAD + 8);
 			}
 		}

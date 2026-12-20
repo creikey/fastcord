@@ -1055,7 +1055,7 @@ embeds_view :: (m: *dc.Message, max_w: float32 = 400) {
 					t.sel_order = cast(u64) m.id * 8 + 7;
 					t.sel_sub = cast(u32) (i << 16); // each embed its own selection slots, in reading order
 					// a linked title: the hand and an underline on hover, a click follows it
-					over := e.url != "" && ui.mouse_over(t) && ui.span_at(t.prev_layout, app.ui.mouse) >= 0 && !ui.overlay_at(app.ui.mouse);
+					over := e.url != "" && ui.mouse_over(t) && ui.span_at(t.prev_layout, app.ui.mouse) >= 0 && !ui.overlay_over(t, app.ui.mouse);
 					ui.set_spans(t, ui.Span.[.{text = e.title, font = F(.Semibold), size = 16, color = ifx e.url != "" then T("--text-link") else T("--text-strong"), underline = over}]);
 					if over {
 						app.ui.span_cursor = .Pointer;
@@ -1241,7 +1241,7 @@ embed_link_text :: (id: string, text: string, url: string, weight: Font_Id, size
 	t := ui.box(id, .Wrap_Text | .Selectable_Text);
 	t.semantic_size = .[ui.fill(), ui.text_size()];
 	t.style.line_height = size + 4;
-	over := url != "" && ui.mouse_over(t) && ui.span_at(t.prev_layout, app.ui.mouse) >= 0 && !ui.overlay_at(app.ui.mouse);
+	over := url != "" && ui.mouse_over(t) && ui.span_at(t.prev_layout, app.ui.mouse) >= 0 && !ui.overlay_over(t, app.ui.mouse);
 	ui.set_spans(t, ui.Span.[.{text = text, font = F(weight), size = size, color = color, underline = over}]);
 	if !over return;
 	app.ui.span_cursor = .Pointer;

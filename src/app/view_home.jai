@@ -1187,7 +1187,7 @@ dm_profile_panel :: (uid: dc.Snowflake) {
 						b.style.line_height = 18;
 						b.style.text_color = T("--text-default");
 						blocks := md_parse(u.bio);
-						if blocks.count ui.set_spans(b, tokens_to_spans(blocks[0].tokens, .Normal, 14, null));
+						if blocks.count { ui.set_spans(b, tokens_to_spans(blocks[0].tokens, .Normal, 14, null)); handle_span_clicks(b, blocks[0].tokens); }
 						spacer(.X, DMP_PAD);
 					}
 					spacer(.Y, 16);

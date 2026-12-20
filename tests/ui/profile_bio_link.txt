@@ -1,0 +1,9 @@
+# Runs on profile_bio_link.jsonl. A link in a bio opens like one in a message: the popout's
+# bio sits inside an overlay, and span clicks used to skip any point an overlay covered.
+wait 10
+click 410 456
+wait 20
+expect_visible "Message @Robin"
+click 590 632
+wait 2
+expect_opened_url "https://example.com/robin"

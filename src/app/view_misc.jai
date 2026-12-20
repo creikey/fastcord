@@ -405,7 +405,7 @@ profile_popout :: () {
 				bio.style.text_color = T("--text-default");
 				bio.sel_order = 4;
 				blocks := md_parse(about);
-				if blocks.count > 0 { ui.set_spans(bio, tokens_to_spans(blocks[0].tokens, .Normal, 14, null)); }
+				if blocks.count > 0 { ui.set_spans(bio, tokens_to_spans(blocks[0].tokens, .Normal, 14, null)); handle_span_clicks(bio, blocks[0].tokens); }
 			}
 			spacer(.Y, 16);
 			if uid == s.me {

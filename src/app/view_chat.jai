@@ -722,7 +722,7 @@ handle_span_clicks :: (b: *ui.Box, toks: []Token, message_id: dc.Snowflake = 0, 
 		} else if id < cast(u64) toks.count && toks[id].kind == .Timestamp {
 			tooltip_below(full_timestamp(cast(s64) toks[id].id * 1000), r);
 		}
-		if id < cast(u64) toks.count && !ui.overlay_at(p) {
+		if id < cast(u64) toks.count && !ui.overlay_over(b, p) {
 			tk := toks[id];
 			if tk.kind == .Link && !((tk.styles & .Spoiler) && !spoiler_revealed(toks, cast(int) id)) {
 				free(ma.hover_link);
@@ -733,7 +733,7 @@ handle_span_clicks :: (b: *ui.Box, toks: []Token, message_id: dc.Snowflake = 0, 
 		}
 	}
 	for e: app.ui.events {
-		if e.kind != .Mouse_Up || e.button != .Left || e.consumed || ui.has_selection() || ui.overlay_at(e.pos) continue;
+		if e.kind != .Mouse_Up || e.button != .Left || e.consumed || ui.has_selection() || ui.overlay_over(b, e.pos) continue;
 		si := ui.span_at(tl, e.pos);
 		if si < 0 || si >= tl.spans.count continue;
 		ti := cast(int) tl.spans[si].id;
@@ -2013,12 +2013,12 @@ system_notice :: (m: *dc.Message) {
 		ui.set_spans(b, spans);
 		b.sel_order = m.id * 8 + 2;
 		tl := b.prev_layout;
-		if tl && ui.mouse_over(b) && !ui.overlay_at(app.ui.mouse) {
+		if tl && ui.mouse_over(b) && !ui.overlay_over(b, app.ui.mouse) {
 			si := ui.span_at(tl, app.ui.mouse);
 			if si >= 0 && si < tl.spans.count && (tl.spans[si].user || tl.spans[si].id) app.ui.span_cursor = .Pointer;
 		}
 		if tl for e: app.ui.events {
-			if e.kind != .Mouse_Up || e.button != .Left || e.consumed || ui.has_selection() || ui.overlay_at(e.pos) continue;
+			if e.kind != .Mouse_Up || e.button != .Left || e.consumed || ui.has_selection() || ui.overlay_over(b, e.pos) continue;
 			si := ui.span_at(tl, e.pos);
 			if si < 0 || si >= tl.spans.count continue;
 			if tl.spans[si].id == {
@@ -2622,7 +2622,7 @@ compact_name_clicks :: (b: *ui.Box, m: *dc.Message) {
 	if !tl return;
 	on_name :: (p: ui.Vec2) -> bool #expand {
 		si := ui.span_at(`tl, p);
-		return si >= 0 && si < `tl.spans.count && `tl.spans[si].id == NAME_SPAN && !ui.overlay_at(p);
+		return si >= 0 && si < `tl.spans.count && `tl.spans[si].id == NAME_SPAN && !ui.overlay_over(`b, p);
 	}
 	if ui.mouse_over(b) && on_name(app.ui.mouse) app.ui.span_cursor = .Pointer;
 	for e: app.ui.events {
