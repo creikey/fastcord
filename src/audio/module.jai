@@ -104,6 +104,8 @@ set_volume :: (v: float32) { atomic_store(*st.master_bits, f32_bits(max(v, 0)));
 // prebuffer_frames: live voice needs slack between its 20 ms writer and the device's clock.
 // Other sources keep immediate playback (0).
 source_create :: (prebuffer_frames: int = 0) -> Source {
+	// The UI thread (sounds, players) and each call's audio thread all take and free slots.
+	locks.guard(*st.slots_mu);
 	for * sl: st.slots {
 		if sl.in_use continue;
 		sl.in_use = true;
@@ -122,6 +124,7 @@ source_create :: (prebuffer_frames: int = 0) -> Source {
 }
 
 source_destroy :: (s: Source) {
+	locks.guard(*st.slots_mu);
 	sl := slot(s);
 	if !sl return;
 	atomic_store(*sl.active, 0);
@@ -356,6 +359,7 @@ State :: struct {
 	ctx: #Context;
 	latency: float64;
 	device_mu: locks.Mutex; // start/stop
+	slots_mu: locks.Mutex;  // which slots are in use (source_create, source_destroy)
 	watchdog: Thread;
 	watchdog_started: bool; // watchdog was initialised (needs thread_deinit)
 	watchdog_live: bool; // under device_mu

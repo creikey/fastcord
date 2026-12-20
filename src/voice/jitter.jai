@@ -31,6 +31,7 @@ Pop_Kind :: enum u8 {
 
 Jitter_Stats :: struct {
     received, late, lost, concealed, fec_recovered, dropped: u64;
+    resyncs: u64;  // playout jumped over a gap too long to conceal
     jitter_ms: float64;
     target_frames: int;
     buffered: int;
@@ -131,6 +132,23 @@ jb_pop :: (jb: *Jitter_Buffer, trimmed: *[]u8) -> kind: Pop_Kind, data: []u8 {
         // If that packet is missing, let the normal FEC/PLC path advance decoder history.
     }
     s := *jb.slots[jb.next_seq % JB_SLOTS];
+    if !(s.valid && s.seq == jb.next_seq) {
+        // The SFU stops forwarding a stream for a while (we were deafened, or the path dropped), and the
+        // sender's sequence numbers run on meanwhile. Concealing such a gap one frame per tick mutes that
+        // one speaker for as long as the gap was, so past what the buffer could ever hold, jump to the
+        // oldest packet here. Every buffered packet is at or after next_seq: the late ones went above.
+        lo: u16;
+        found := false;
+        for jb.slots if it.valid && (!found || seq_before(it.seq, lo)) {
+            lo = it.seq;
+            found = true;
+        }
+        if found && cast,no_check(u16) (lo - jb.next_seq) > JB_MAX {
+            jb.next_seq = lo;
+            jb.stats.resyncs += 1;
+            s = *jb.slots[lo % JB_SLOTS];
+        }
+    }
     cur := jb.next_seq;
     jb.next_seq += 1;
     if s.valid && s.seq == cur {

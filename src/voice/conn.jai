@@ -133,6 +133,16 @@ Remote_User :: struct {
     source: audio.Source;
     rx: Rx_Stats;
     bytes: u64;          // RTP bytes of audio we attributed to this user
+    dg, dg_seen: Rx_Diag;
+}
+
+// Rx_Diag: where one user's received audio went, for rx_report's log line (under mu).
+Rx_Diag :: struct {
+    dave_failed: u64;    // packets DAVE refused
+    decode_failed: u64;  // frames the decoder refused
+    played: u64;         // frames handed to the output
+    unwritten: u64;      // frames the output had no room or no source for
+    jb: Jitter_Stats;    // dg_seen only: the buffer's totals at the last report
 }
 
 Conn :: struct {
@@ -228,6 +238,13 @@ Conn :: struct {
     ptt_until_ms: s64;  // release delay end
     debug: bool;        // FASTCORD_VOICE_DEBUG=1: protocol trace on stderr (no secrets)
     dbg_video_refused: int; // video frames DAVE refused, for that trace
+    rxd: struct {           // rx_report's state: the totals at the last report (audio thread; under mu where noted)
+        at_ms: s64;
+        stats: Stats;
+        last_unknown: u32;  // the last SSRC no op 5 mapped (under mu)
+        why: [200]u8;       // the first DAVE refusal since the last report, explained (under mu)
+        why_n: int;
+    };
 
     // video: our stream's SSRCs from READY, the codec SESSION_DESCRIPTION chose
     video_ssrc, rtx_ssrc: u32;
@@ -1127,6 +1144,7 @@ map_user :: (c: *Conn, uid: u64, ssrc: u32) -> *Remote_User {
     u.ssrc = ssrc;
     u.decoder = c.codec.decoder_create();
     table_set(*c.users, ssrc, u);
+    log("voice: user % is ssrc %, % users", uid % 1_000_000, ssrc, c.users.count);
     return u;
 }
 
@@ -1309,11 +1327,31 @@ udp_thread_proc :: (t: *Thread) -> s64 {
             if known uid = u.user_id;
             c.stats.packets_received += 1;
             c.stats.bytes_received += xx n;
-            if !uid c.stats.unknown_ssrc += 1;
+            if !uid {
+                c.stats.unknown_ssrc += 1;
+                c.rxd.last_unknown = h.ssrc;
+            }
         }
         if !uid continue;  // no op 5 yet: can't attribute (DAVE needs the sender)
         fl, res := DAVE.session_decrypt(*c.dave, uid, payload, frame);
-        if res == .Failed continue;
+        if res == .Failed {
+            explain: bool;
+            {
+                locks.guard(*c.mu);
+                known, u := table_find(*c.users, h.ssrc);
+                if known u.dg.dave_failed += 1;
+                explain = c.rxd.why_n == 0;
+            }
+            if explain {
+                mark := get_temporary_storage_mark();
+                why := DAVE.session_decrypt_why(*c.dave, uid, payload);
+                locks.guard(*c.mu);
+                c.rxd.why_n = min(why.count, c.rxd.why.count);
+                memcpy(c.rxd.why.data, why.data, c.rxd.why_n);
+                set_temporary_storage_mark(mark);
+            }
+            continue;
+        }
         opus := array_view(frame, 0, fl);
         silent := fl == 3 && opus[0] == 0xF8 && opus[1] == 0xFF && opus[2] == 0xFE;
         level, voice, lok := ext_audio_level(array_view(plain, 0, m), h);
@@ -1427,6 +1465,7 @@ audio_thread_proc :: (t: *Thread) -> s64 {
         rx_tick(c, out);
         if now_ms() >= c.next_rtcp_ms send_rtcp(c);
         if c.debug diag_trace(c);
+        rx_report(c);
         reset_temporary_storage();
         left := to_nanoseconds(next - current_time_monotonic());
         if left > 0 accurate_sleep_until(next);
@@ -1650,6 +1689,7 @@ rx_tick :: (c: *Conn, out: []float32) {
             has, flags := table_find(*c.voice_flags, u.user_id);
             c.opts.listen(c.opts.callback_data, u.user_id, array_view(out, 0, n * 2), 2, has && (flags & VOICE_FLAG_ALLOW_RECORDING) != 0);
         }
+        if n <= 0 u.dg.decode_failed += 1;
         if n <= 0 || c.self_deaf continue;
         found, st := table_find(*c.settings, u.user_id);
         if !found st = .{};
@@ -1658,11 +1698,65 @@ rx_tick :: (c: *Conn, out: []float32) {
         if st.volume != 1 for * frames it.* *= st.volume;
         if c.opts.no_audio_devices {
             if c.opts.playback c.opts.playback(c.opts.callback_data, u.user_id, frames);
+            if kind != .Plc u.dg.played += 1;
         } else {
             if !u.source u.source = audio.source_create(prebuffer_frames = 2 * SAMPLES_PER_FRAME);
-            if u.source audio.source_write(u.source, frames);
+            wrote := ifx u.source then audio.source_write(u.source, frames) else 0;
+            if wrote != n u.dg.unwritten += 1;
+            else if kind != .Plc u.dg.played += 1;
         }
     }
+}
+
+RX_REPORT_MS :: 10_000;
+RX_REPORT_USERS :: 12;  // named in one line at most
+
+// rx_report: every RX_REPORT_MS, one log line when received audio went missing since the last one: an
+// SSRC no op 5 mapped, a packet the transport or DAVE refused, a frame the decoder or the output refused,
+// a jump over a gap, or a user whose packets arrive while nothing of theirs plays. Silent when all is
+// well. A user is named by their ID's last six digits. (Audio thread.)
+rx_report :: (c: *Conn) {
+    now := now_ms();
+    if !c.rxd.at_ms c.rxd.at_ms = now;
+    if now - c.rxd.at_ms < RX_REPORT_MS return;
+    c.rxd.at_ms = now;
+    dave := DAVE.session_status(*c.dave,, temp);
+    sb: String_Builder;
+    sb.allocator = temp;
+    bad := false;
+    {
+        locks.guard(*c.mu);
+        s, o := c.stats, c.rxd.stats;
+        c.rxd.stats = s;
+        bad = s.unknown_ssrc != o.unknown_ssrc || s.transport_failures != o.transport_failures || s.other_pt != o.other_pt;
+        print_to_builder(*sb, "voice rx, last % s: % users, unmapped ssrc +% (last %), transport refused +%, other payload types +%, DAVE v% epoch % members %, deaf %",
+            RX_REPORT_MS / 1000, c.users.count, s.unknown_ssrc - o.unknown_ssrc, c.rxd.last_unknown, s.transport_failures - o.transport_failures,
+            s.other_pt - o.other_pt, dave.protocol_version, dave.epoch, dave.members, c.self_deaf);
+        if c.rxd.why_n > 0 print_to_builder(*sb, ", DAVE refused: %", cast(string) array_view(c.rxd.why, 0, c.rxd.why_n));
+        c.rxd.why_n = 0;
+        named := 0;
+        for u: c.users {
+            d, od, js, oj := u.dg, u.dg_seen, u.jb.stats, u.dg_seen.jb;
+            u.dg_seen = d;
+            u.dg_seen.jb = js;
+            found, st := table_find(*c.settings, u.user_id);
+            quiet := c.self_deaf || (found && st.muted);
+            rx := js.received - oj.received;
+            // Fifty packets are a second of speech: more than any buffer holds back before it plays.
+            unheard := !quiet && rx >= 50 && d.played == od.played;
+            wrong := unheard || d.dave_failed != od.dave_failed || d.decode_failed != od.decode_failed || d.unwritten != od.unwritten || js.resyncs != oj.resyncs;
+            if !wrong continue;
+            bad = true;
+            named += 1;
+            if named > RX_REPORT_USERS continue;
+            print_to_builder(*sb, " | user % ssrc %: packets +%, played +%, DAVE refused +%, decoder refused +%, output refused +%, gap jumps +%, late +%, lost +%, concealed +%, buffered % of %, source %, muted %, volume %",
+                u.user_id % 1_000_000, u.ssrc, rx, d.played - od.played, d.dave_failed - od.dave_failed, d.decode_failed - od.decode_failed,
+                d.unwritten - od.unwritten, js.resyncs - oj.resyncs, js.late - oj.late, js.lost - oj.lost, js.concealed - oj.concealed,
+                js.buffered, js.target_frames, u.source, found && st.muted, ifx found then st.volume else 1.0);
+        }
+        if named > RX_REPORT_USERS print_to_builder(*sb, " | and % more", named - RX_REPORT_USERS);
+    }
+    if bad log("%", builder_to_string(*sb,, temp));
 }
 
 // send_rtcp: SR (when we have sent since the last report) or RR, with one

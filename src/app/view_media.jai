@@ -1364,8 +1364,21 @@ media_loading :: (b: *ui.Box, w: float32, h: float32) {
 
 // Start of a frame: GIFVs not drawn last frame stop, so nothing decodes offscreen and the app can sleep.
 gifv_frame :: () {
-	for * gifvs if it.player && it.seen + 1 < app.frame && media.player_is_playing(it.player) media.player_pause(it.player);
+	freed := false;
+	for * gifvs {
+		if !it.player || it.seen + 1 >= app.frame continue;
+		if media.player_is_playing(it.player) media.player_pause(it.player);
+		// A player is a thread, a decoder and its frames: one long offscreen is freed (one a frame, since
+		// that joins its thread) and opens again from the cached file when it scrolls back.
+		if freed || it.seen + GIFV_KEEP_FRAMES >= app.frame continue;
+		media.player_destroy(it.player);
+		it.player = null;
+		it.img = .{}; // the player's textures
+		freed = true;
+	}
 }
+
+GIFV_KEEP_FRAMES :: 600;
 
 open_viewer :: (url: string, size: Int2, video := "", link := "", msg: dc.Snowflake = 0, preview := "") {
 	viewer_msg = msg;

@@ -116,7 +116,9 @@ player_open :: (src: Byte_Source, autoplay := false, looping := false, muted := 
 	p.playing = autoplay;
 	p.state = .Opening;
 	p.anchor_wall = now_s();
-	p.asrc = audio.source_create();
+	// A muted player never writes audio, so it takes no mixer source: the mixer has audio.MAX_SOURCES in
+	// all, and a chat's muted GIFs once held every one, which left a call's speakers with none.
+	if !muted p.asrc = audio.source_create();
 	audio.source_set_paused(p.asrc, !autoplay);
 	thread_init(*p.thread, worker);
 	p.thread.data = p;
@@ -226,6 +228,11 @@ player_set_volume :: (p: *Player, v: float32) {
 player_set_muted :: (p: *Player, m: bool) {
 	if p.muted == m return;
 	t := player_clock(p, now_s());
+	if !m && !p.asrc {
+		p.asrc = audio.source_create();
+		audio.source_set_volume(p.asrc, p.volume);
+		audio.source_set_paused(p.asrc, !p.playing);
+	}
 	p.muted = m;
 	player_seek(p, t);
 }

@@ -60,6 +60,25 @@ main :: () {
     if kind != .Fec || trimmed.count != 0 || data.count != 1 || data[0] != 101 exit(3);
     if jb.stats.dropped != 0 || jb.stats.lost != 1 || jb.next_seq != 101 exit(4);
 
+    // A gap no buffer could hold (the SFU held the stream back while its sender talked on) is jumped
+    // at once. Two packets wait unplayed below the target, then the stream returns 3000 packets on.
+    gap: voice.Jitter_Buffer;
+    gap.target = 5;
+    for i: 0..1 {
+        payload := u8.[cast(u8) i];
+        voice.jb_push(*gap, cast(u16) i, cast(u32) (i * 960), payload, cast(float64) (i * 20));
+    }
+    heard := 0;
+    for i: 0..49 {
+        payload := u8.[cast(u8) (100 + i)];
+        voice.jb_push(*gap, cast(u16) (3000 + i), cast(u32) ((3000 + i) * 960), payload, cast(float64) (60_000 + i * 20));
+        kind, data = voice.jb_pop(*gap, *trimmed);
+        if trimmed.count && trimmed[0] >= 100 heard += 1;
+        if kind == .Packet && data[0] >= 100 heard += 1;
+    }
+    print("gap: resyncs=% heard=% of 50 concealed=%\n", gap.stats.resyncs, heard, gap.stats.concealed);
+    if gap.stats.resyncs != 1 || heard < 40 exit(12);
+
     // Empty/unprimed calls clear the discard view so a caller cannot decode it twice.
     empty: voice.Jitter_Buffer;
     trimmed = data;
