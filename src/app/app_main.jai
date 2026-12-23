@@ -536,7 +536,7 @@ frame :: () {
 		tc := platform.Tray_Call.None;
 		if !app.voice_channel {}
 		else if app.self_deaf || sdeaf tc = .Deafened;
-		else if app.self_mute || smute tc = .Muted;
+		else if app.self_mute || smute || recording_voice() tc = .Muted;
 		else tc = ifx voice_is_speaking(call_store().me) then .Speaking else .Connected;
 		platform.set_tray_call(tc);
 	}

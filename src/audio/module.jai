@@ -71,6 +71,7 @@ init_null :: () {
 	for * st.slots ring_init(*it.ring, SAMPLE_RATE * CHANNELS * SOURCE_SECONDS);
 	ring_init(*st.capture, SAMPLE_RATE * CAPTURE_SECONDS);
 	ring_init(*st.render, SAMPLE_RATE / 4);
+	ring_init(*st.tap, SAMPLE_RATE * CAPTURE_SECONDS);
 	st.initialized = true;
 }
 
@@ -93,6 +94,7 @@ shutdown :: () {
 	for * st.slots ring_destroy(*it.ring);
 	ring_destroy(*st.capture);
 	ring_destroy(*st.render);
+	ring_destroy(*st.tap);
 	st = .{};
 }
 
@@ -304,6 +306,18 @@ capture_available :: () -> int { return ring_readable(*st.capture); }
 // Read captured mono samples. Use 480 (10 ms) / 960 (20 ms) frames for Opus.
 capture_read :: (out: []float32) -> int { return ring_read(*st.capture, out); }
 
+// The tap: a call owns the capture, so it copies the microphone here (processed) for a voice message being
+// recorded. One reader and one call at a time.
+tap_start :: () {
+	atomic_store(*st.tap.r, atomic_load(*st.tap.w));
+	atomic_store(*st.tap_on, true);
+}
+tap_stop :: () { atomic_store(*st.tap_on, false); }
+tap_wanted :: () -> bool { return atomic_load(*st.tap_on); }
+tap_write :: (pcm: []float32) { ring_write(*st.tap, pcm); }
+tap_available :: () -> int { return ring_readable(*st.tap); }
+tap_read :: (out: []float32) -> int { return ring_read(*st.tap, out); }
+
 // Convert interleaved PCM with `ch` channels to stereo, appending to out.
 to_stereo :: (out: *[..]float32, src: []float32, ch: int) {
 	if ch == {
@@ -355,6 +369,8 @@ State :: struct {
 	capturing: bool;
 	render: Ring; // the speaker mix, mono, while render_on
 	render_on: bool; // a call is capturing
+	tap: Ring; // the call's microphone, for the recorder
+	tap_on: bool; // atomic
 	rate_changed: bool; // atomic: set by the device's sample-rate listener, handled by update
 	ctx: #Context;
 	latency: float64;

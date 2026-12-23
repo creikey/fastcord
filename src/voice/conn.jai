@@ -1569,6 +1569,12 @@ tx_tick :: (c: *Conn, pcm: []float32) {
         for * pcm it.* *= gain;
         audio.limit(*c.input_limiter, pcm, 1);
     }
+    // A voice message being recorded takes the microphone, muted or not: the call hears silence meanwhile.
+    tapped := !share && (c.capture_on || c.opts.capture) && audio.tap_wanted();
+    if tapped {
+        audio.tap_write(pcm);
+        for * pcm it.* = 0;
+    }
     mixing := false;
     {
         locks.guard(*c.mu);
@@ -1588,6 +1594,7 @@ tx_tick :: (c: *Conn, pcm: []float32) {
         if c.ptt_mode && !share active = c.ptt_pressed || now_ms() < c.ptt_until_ms;
     }
     if share active = db > SOUNDSHARE_SILENT_DB;
+    if tapped active = false;  // push to talk held: still no ring
     if mixing active = true;
     if muted active = false;
     c.diag.voiced += xx active;

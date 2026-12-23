@@ -1,4 +1,4 @@
-# Record a voice message (headless records a made-up tone): the bar, Stop, the preview, Escape and Delete.
+# Record a voice message (headless records a made-up tone): the warning, the bar, Stop, the preview, Send, Delete.
 wait 10
 shot build/ui-voice_message_idle.png
 # the first one on Discord asks for the phrase: nothing else gets past it
@@ -16,7 +16,7 @@ expect_visible "This could get you banned"
 key escape
 wait 5
 expect_not_visible "This could get you banned"
-expect_not_visible "Send"
+expect_not_visible "0:03"
 record_voice
 wait 5
 type I may get banned
@@ -28,29 +28,64 @@ expect_not_visible "This could get you banned"
 record_voice
 wait 10
 expect_visible "0:03"
-expect_visible "Send"
+expect_not_visible "Send"
 shot build/ui-voice_message_recording.png
-# Escape stops it first and keeps it, then deletes it
-key escape
+# the mute button is off, and says why
+move 224 683
+wait 5
+expect_visible "You're recording a voice message. Click to go to it."
+click 224 683
+key m shift cmd
+wait 5
+expect_flag mute off
+# joining a call keeps it recording, and the call hears nothing
+in_voice 1564227670806364345
+wait 5
+expect_visible "The call can't hear you"
+expect_not_visible "Send"
+shot build/ui-voice_message_call.png
+in_voice 0
+wait 5
+expect_not_visible "The call can't hear you"
+expect_not_visible "Send"
+# Enter only stops it
+key enter
 wait 10
+expect_visible "Send"
 expect_visible "0:03"
 shot build/ui-voice_message_preview.png
+key m shift cmd
+wait 5
+expect_flag mute on
+key m shift cmd
 # offline it can't go: Send keeps it
 click_text "Send"
 wait 5
 expect_visible "0:03"
+# deleting asks first
 key escape
+wait 5
+expect_visible "Delete this recording? You can't get it back."
+shot build/ui-voice_message_delete.png
+key escape
+wait 5
+expect_visible "0:03"
+key escape
+wait 5
+click_text "Delete"
 wait 5
 expect_not_visible "0:03"
 expect_not_visible "Send"
-# asked once a run
+# the warning is asked once a run
 record_voice
 wait 5
 expect_not_visible "This could get you banned"
-expect_visible "Send"
+expect_visible "0:03"
 key escape
 wait 10
 key escape
+wait 5
+click_text "Delete"
 wait 5
 type hello
 wait 3

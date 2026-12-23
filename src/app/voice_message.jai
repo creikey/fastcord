@@ -1,10 +1,11 @@
 // Recording a voice message from the composer (the official client only does this on mobile): the mic button
-// records, the composer becomes a bar with the live waveform and time, Stop plays it back first, Send
+// records, the composer becomes a bar with the live waveform and time, Stop ends it for a listen, Send then
 // uploads it as voice-message.ogg and posts it with IS_VOICE_MESSAGE. One recording at a time; the mic,
 // the encoder and the file are the worker's, and the UI only polls.
 
 VOICE_MESSAGE_NAME :: "voice-message.ogg";
 VOICE_MESSAGE_MAX_SECONDS :: 1200;
+BITRATE :: 64000;
 LEVELS_PER_SECOND :: 10; // Discord's waveform takes at most one point per 100 ms
 WAVEFORM_POINTS :: 256;  // and 256 in all
 
@@ -12,8 +13,12 @@ Take_End :: enum u8 { None; Preview; Send; Discard; }
 
 Voice_Take :: struct {
 	channel: dc.Snowflake;
+	in_call: bool; // atomic: a call has the microphone, and hands its sound over (audio.tap_read)
+	holding: bool; // atomic: the worker has the microphone itself
+	limit: int;   // seconds: VOICE_MESSAGE_MAX_SECONDS, or what fits the upload limit
 	thread: *Thread;
 	quit: bool;   // atomic: stop recording
+	discarding: bool; // the Delete dialog is open
 	ending: Take_End; // what to do once the worker is done
 	ready: bool;  // recorded: the fields below are the UI's
 	// the worker's until it is done, except `count` and `samples`, which it publishes
@@ -45,28 +50,12 @@ risk_ask :: (ch: *dc.Channel) -> bool {
 	return true;
 }
 
-voice_message_risk_open :: () -> bool { return risk.channel != 0; }
-
 voice_message_risk_modal :: () {
 	if !risk.channel return;
 	close, go := false, false;
 	if !adm_modal_begin("vrisk", 440, L("This could get you banned")) {
 		close = true;
 	} else {
-		para :: (id: string, text: string, color: ui.Color) {
-			r := row(id);
-			r.semantic_size = .[ui.pct(1), ui.children()];
-			ui.parent(r); defer ui.pop_parent();
-			spacer(.X, 25);
-			b := ui.box("text", .Draw_Text | .Wrap_Text);
-			b.semantic_size = .[ui.fill(), ui.text_size()];
-			b.text = text;
-			b.style.font = F(.Normal);
-			b.style.font_size = 16;
-			b.style.line_height = 20;
-			b.style.text_color = color;
-			spacer(.X, 25);
-		}
 		spacer(.Y, 12);
 		para("why", L("Discord's desktop app can't send voice messages. Sending one can show Discord that you use an unofficial client, and they may ban your account. We don't know whether they check."), T("--text-default"));
 		spacer(.Y, 16);
@@ -119,20 +108,64 @@ can_record :: (ch: *dc.Channel) -> bool {
 	return !g || !g.roles.count || on_hosted() || dc.has_permission(dc.channel_permissions(store(), ch.id), dc.PERM_SEND_VOICE_MESSAGES);
 }
 
-// The recorder has the microphone: a call or the settings page's meter waits for it to let go.
-recording_mic :: () -> bool { return take && take.thread; }
+// The recorder has the microphone itself: a call or the settings page's meter waits for it to let go.
+recording_mic :: () -> bool { return take && take.thread && atomic_load(*take.holding); }
+
+// While this is true a call hears silence from us, whatever the mute button says.
+recording_voice :: () -> bool { return take && take.thread; }
+
+// Back to the conversation the recording is for.
+voice_message_return :: () {
+	ch := ifx take then dc.channel_get(store(), take.channel);
+	if ch select_channel(ch.guild_id, ch.id);
+}
+
+voice_message_modal_open :: () -> bool { return risk.channel != 0 || (take && take.discarding); }
+
+voice_message_discard_modal :: () {
+	if !take || !take.discarding return;
+	if !adm_modal_begin("vdiscard", 440, L("Delete Voice Message")) { take.discarding = false; return; }
+	spacer(.Y, 12);
+	para("why", L("Delete this recording? You can't get it back."), T("--text-default"));
+	spacer(.Y, 24);
+	{ r := row("btns"); r.semantic_size = .[ui.pct(1), ui.px(40)]; ui.parent(r); defer ui.pop_parent();
+		filler(.X);
+		if adm_button("vkeep", L("Cancel"), .Secondary) take.discarding = false;
+		spacer(.X, 8);
+		if adm_button("vdelete", L("Delete"), .Danger) { take.discarding = false; record_stop(.Discard); }
+		spacer(.X, 25);
+	}
+	spacer(.Y, 24);
+	adm_modal_end();
+	if adm_escape() take.discarding = false;
+}
 
 record_start :: (ch: *dc.Channel) {
-	if take { toast_show(L("Send or delete your other voice message first."), false); return; }
-	if app.voice_channel || teardown_busy() { toast_show(L("You can't record a voice message during a call."), false); return; }
+	if take {
+		toast_show(L("Send or delete your other voice message first."), false);
+		if dc.channel_get(store(), take.channel) voice_message_return();
+		else discard_ask(); // its conversation is gone, or on another account
+		return;
+	}
 	if risk_ask(ch) return;
 	ensure_audio();
 	take = New(Voice_Take);
 	take.channel = ch.id;
+	take.in_call = call_has_mic();
 	take.max_bytes = channel_upload_limit(ch.id) - 64 * 1024; // Ogg's framing, and encryption's, on top of the packets
+	take.limit = clamp(take.max_bytes / (BITRATE / 8) * 97 / 100, 1, VOICE_MESSAGE_MAX_SECONDS); // 3% for frames over the average
 	take.gain, take.denoise, take.agc = vs.input_volume / 100, vs.noise, vs.agc;
 	take.fake = platform.is_headless();
 	take.thread = dc.spawn(take, record_work);
+}
+
+// In a call, connecting to one, or still leaving one (voice_frame drops it next).
+call_has_mic :: () -> bool { return app.voice_channel != 0 || voice_conn() != null; }
+
+// Asks before deleting; a recording in progress stops first.
+discard_ask :: () {
+	take.discarding = true;
+	if !take.ready record_stop(.Preview);
 }
 
 record_stop :: (ending: Take_End) {
@@ -144,8 +177,8 @@ record_stop :: (ending: Take_End) {
 voice_message_frame :: () {
 	if !take return;
 	if take.thread {
-		// a call, the settings page's meter or another channel ends the recording, kept to send later
-		if !take.ending && (app.voice_channel || app.settings_open || app.view.channel != take.channel) record_stop(.Preview);
+		// It goes on in other channels, in the settings, and across joining and leaving calls.
+		atomic_store(*take.in_call, call_has_mic());
 		if !thread_is_done(take.thread, ifx take.fake && take.ending then cast(s32) -1 else 0) { app.ui.animating = true; return; }
 		thread_deinit(take.thread);
 		free(take.thread);
@@ -153,7 +186,7 @@ voice_message_frame :: () {
 		if take.no_mic toast_show(L("Couldn't record from your microphone."), false);
 		if !take.ogg { take_free(); return; }
 		take.ready = true;
-		if !take.ending take.ending = .Preview; // it reached the longest it can be
+		if !take.ending && !take.no_mic toast_show(L("That's the longest a voice message can be. It's ready to send."), true);
 	}
 	if take.ending == {
 	case .Discard; take_free(); return;
@@ -168,18 +201,19 @@ voice_message_bar :: (ch: *dc.Channel, focused: bool) -> bool {
 	if !take || take.channel != ch.id return false;
 	if focused for * e: app.ui.events {
 		if e.consumed || e.kind != .Key_Down || e.mods != 0 continue;
-		if e.key == .Enter { e.consumed = true; record_stop(.Send); }
-		// Escape never loses a recording in progress: it stops it, and only then deletes it
-		if e.key == .Escape { e.consumed = true; record_stop(ifx take.ready then .Discard else .Preview); }
+		// Neither sends nor deletes a recording in progress: they stop it, for a listen first.
+		if e.key == .Enter { e.consumed = true; record_stop(ifx take.ready then .Send else .Preview); }
+		if e.key == .Escape { e.consumed = true; if take.ready discard_ask(); else record_stop(.Preview); }
 	}
 	bar := row("vbar");
 	bar.semantic_size = .[ui.fill(), ui.px(COMPOSER_H)];
 	ui.parent(bar); defer ui.pop_parent();
 	spacer(.X, 8);
-	if bar_icon("vtrash", "trash", L("Delete"), T("--text-feedback-critical")) record_stop(.Discard);
+	if bar_icon("vtrash", "trash", L("Delete"), T("--text-feedback-critical")) discard_ask();
 	spacer(.X, 4);
 	seconds := cast(float64) atomic_load(*take.samples) / 48000;
-	bars := clamp(cast(int) (bar.rect.x1 - bar.rect.x0 - 260) / 5, 12, 48); // what the buttons and the time leave
+	in_call := !take.ready && call_has_mic();
+	bars := clamp(cast(int) (bar.rect.x1 - bar.rect.x0 - ifx in_call then 420 else 260) / 5, 12, 48); // what the rest leaves
 	if take.ready {
 		playing := take.player && media.player_is_playing(take.player);
 		if bar_icon("vplay", ifx playing then "pause" else "play", ifx playing then L("Pause") else L("Play"), T("--interactive-icon-default")) {
@@ -204,10 +238,15 @@ voice_message_bar :: (ch: *dc.Channel, focused: bool) -> bool {
 		}
 		voice_waveform(cast(string) wave, 1, null, 0, bars);
 		spacer(.X, 12);
-		label(tprint("%##vtime", fmt_clock(seconds)), .Mono, 14, T("--text-feedback-critical"), 18);
+		left := take.limit - seconds;
+		label(tprint("%##vtime", ifx left < 60 then tprint(L("% left"), fmt_clock(max(left, 0))) else fmt_clock(seconds)), .Mono, 14, T("--text-feedback-critical"), 18);
+		if in_call {
+			spacer(.X, 12);
+			label(L("The call can't hear you"), .Normal, 14, T("--text-muted"), 18);
+		}
 	}
 	filler(.X);
-	if adm_button("vsend", L("Send"), .Primary) record_stop(.Send);
+	if take.ready && adm_button("vsend", L("Send"), .Primary) record_stop(.Send);
 	spacer(.X, 10);
 	return true;
 }
@@ -218,6 +257,22 @@ voice_message_button :: (ch: *dc.Channel) {
 }
 
 #scope_file
+
+// A dialog's wrapped paragraph.
+para :: (id: string, text: string, color: ui.Color) {
+	r := row(id);
+	r.semantic_size = .[ui.pct(1), ui.children()];
+	ui.parent(r); defer ui.pop_parent();
+	spacer(.X, 25);
+	b := ui.box("text", .Draw_Text | .Wrap_Text);
+	b.semantic_size = .[ui.fill(), ui.text_size()];
+	b.text = text;
+	b.style.font = F(.Normal);
+	b.style.font_size = 16;
+	b.style.line_height = 20;
+	b.style.text_color = color;
+	spacer(.X, 25);
+}
 
 bar_icon :: (id: string, name: string, tip: string, color: ui.Color) -> bool {
 	b := ui.box(id, .Clickable);
@@ -269,12 +324,16 @@ take_free :: () {
 record_work :: (t: *Voice_Take) {
 	FRAME :: voice.SAMPLES_PER_FRAME;
 	defer { reset_temporary_storage(); platform.request_frame(); }
-	if !t.fake && !audio.capture_start(false) { t.no_mic = true; return; }
-	defer if !t.fake audio.capture_stop();
+	tapping := false; // reading the call's microphone; else `holding` our own
+	defer {
+		if t.holding audio.capture_stop();
+		if tapping audio.tap_stop();
+		atomic_store(*t.holding, false);
+	}
 	enc, err := opus.encoder_create(48000, 1, .VOIP);
 	if err != .None { t.no_mic = true; return; }
 	defer opus.encoder_destroy(enc);
-	opus.encoder_set_bitrate(enc, 64000);
+	opus.encoder_set_bitrate(enc, BITRATE);
 	proc: voice.Mic_Processing;
 	defer voice.mic_processing_free(*proc);
 	limiter: audio.Limiter;
@@ -290,12 +349,33 @@ record_work :: (t: *Voice_Take) {
 	pcm: [FRAME]float32;
 	total := 0;
 	power: float32;
-	while total < VOICE_MESSAGE_MAX_SECONDS * 48000 && packets.count < t.max_bytes {
+	waited := 0; // ms without sound from the call, which may still be connecting
+	while total < t.limit * 48000 && packets.count < t.max_bytes {
 		if t.fake {
 			if total == 3 * 48000 { while !atomic_load(*t.quit) sleep_milliseconds(1); break; }
 			loud := 0.3 * sin(cast(float32) total / 48000 * PI / 3);
 			for * pcm it.* = loud * sin(cast(float32) (total + it_index) * 440 * TAU / 48000);
+		} else if atomic_load(*t.in_call) {
+			if t.holding { audio.capture_stop(); atomic_store(*t.holding, false); } // voice_frame waits for this to connect
+			if !tapping { audio.tap_start(); tapping = true; }
+			if audio.tap_available() < FRAME {
+				if atomic_load(*t.quit) break;
+				if !total && waited >= 10_000 { t.no_mic = true; break; }
+				sleep_milliseconds(5);
+				waited += 5;
+				continue;
+			}
+			audio.tap_read(pcm);
 		} else {
+			if tapping { audio.tap_stop(); tapping = false; }
+			if !t.holding {
+				if atomic_load(*t.quit) break;
+				if teardown_busy() { sleep_milliseconds(5); continue; } // a call just left still has the microphone
+				// Claim it, then look again: a call that starts now sees the claim, or we see the call.
+				atomic_store(*t.holding, true);
+				if atomic_load(*t.in_call) { atomic_store(*t.holding, false); continue; }
+				if !audio.capture_start(false) { atomic_store(*t.holding, false); t.no_mic = true; break; }
+			}
 			if audio.capture_available() < FRAME {
 				if atomic_load(*t.quit) break;
 				sleep_milliseconds(5);

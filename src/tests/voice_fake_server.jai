@@ -21,6 +21,7 @@ voice :: #import "voice";
 dave :: #import "voice_dave";
 mls :: #import "voice_mls";
 http :: #import "http";
+audio :: #import "audio";
 netio :: #import "netio";
 locks :: #import "locks";
 
@@ -451,6 +452,7 @@ udp_thread :: (t: *Thread) -> s64 {
 
 g_capture_phase: float64;
 g_playback_b: int;
+g_sent_loud: int; // our own frames sent that aren't silence
 g_video_b: int;
 BIG_TS :: 99_000;
 
@@ -492,6 +494,7 @@ run_threads :: (data: *void, procs: ..Thread_Proc) -> []Thread {
 join_threads :: (threads: []Thread) { for * threads { thread_is_done(it, -1); thread_deinit(it); } }
 
 test_fake_voice_server :: () {
+    audio.init_null();
     f := New(Fake);
     for * f.key it.* = xx (it_index + 1);
     pub: [mls.NPK]u8;
@@ -519,6 +522,10 @@ test_fake_voice_server :: () {
             }
             return out.count;
         },
+        listen = (data: *void, user_id: u64, pcm: []float32, channels: int, voice: bool) {
+            if user_id != FAKE_USER_A return;
+            for pcm if abs(it) > 0.1 { atomic_add(*g_sent_loud, 1); break; }
+        },
         playback = (data: *void, user_id: u64, pcm: []float32) { if user_id == FAKE_USER_B atomic_add(*g_playback_b, 1); },
         video = (data: *void, user_id: u64, codec: voice.Video_Codec, au: []u8, keyframe: bool, rotation: s64) {
             want, _ := voice.with_long_start_codes(fake_video_au());
@@ -539,6 +546,32 @@ test_fake_voice_server :: () {
     }
     speakers := voice.speaking_users(c,, temp);
     expect(array_find(speakers, FAKE_USER_A) && array_find(speakers, FAKE_USER_B), "speaking indicators for self and peer");
+    // a voice message recorded in the call gets the microphone, muted or not, and the call gets silence
+    expect(atomic_load(*g_sent_loud) > 20, "the call hears the microphone");
+    for muted: bool.[false, true] {
+        voice.set_self_mute(c, muted);
+        audio.tap_start();
+        sleep_milliseconds(100);
+        sent := atomic_load(*g_sent_loud);
+        got, loud := 0, 0;
+        for 1..50 {
+            sleep_milliseconds(10);
+            pcm: [voice.SAMPLES_PER_FRAME]float32;
+            while audio.tap_available() >= pcm.count {
+                audio.tap_read(pcm);
+                got += 1;
+                for pcm if abs(it) > 0.01 { loud += 1; break; }
+            }
+        }
+        expect(got >= 15 && loud >= got * 9 / 10, "muted %: the recorder got % frames, % with sound", muted, got, loud);
+        expect(atomic_load(*g_sent_loud) == sent, "muted %: the call heard % frames of the recording", muted, atomic_load(*g_sent_loud) - sent);
+        expect(!voice.is_speaking(c, FAKE_USER_A), "muted %: no speaking ring while recording", muted);
+        audio.tap_stop();
+    }
+    voice.set_self_mute(c, false);
+    sent := atomic_load(*g_sent_loud);
+    sleep_milliseconds(500);
+    expect(atomic_load(*g_sent_loud) > sent + 10, "the call hears the microphone again");
     stats := voice.get_stats(c);
     expect(stats.ws_ping_ms >= 0 && stats.packets_sent > 20 && stats.packets_received > 20, "media stats %", stats);
     vc, vok := voice.verification_code(c, FAKE_USER_B,, temp);

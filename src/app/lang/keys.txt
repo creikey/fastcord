@@ -39,6 +39,7 @@
 % just landed.
 % just showed up!
 % just slid into the server.
+% left
 % left the group.
 % member|% members
 % min
@@ -731,9 +732,11 @@ Delete Sticker
 Delete Template
 Delete Template##deltpl
 Delete Thread
+Delete Voice Message
 Delete Webhook
 Delete Webhook##del
 Delete these % files from the server? Their messages lose them. This cannot be undone.
+Delete this recording? You can't get it back.
 Delete##sbdel
 Deleted message
 Describe your sticker
@@ -1948,11 +1951,13 @@ That isn't a name fastcord can keep: use letters, digits and dashes, up to 63 by
 That isn't a valid fastcord invite.
 That name leads to a different server. Don't join.
 That picture can't be opened.
+That's the longest a voice message can be. It's ready to send.
 That's too long for a bottle.
 That's too long to send encrypted.
 The Pin Is Stuck!
 The Update pill comes back after that.
 The badge chosen in the official client stays as it is.
+The call can't hear you
 The download failed.
 The invite is invalid or has expired.
 The keys folder
@@ -2268,7 +2273,7 @@ You can only edit roles below your highest role.
 You can only upload % files at a time!
 You can use markdown and links if you'd like.
 You can't join this server because of your age group.
-You can't record a voice message during a call.
+You can't mute or unmute while you record a voice message.
 You can't unblock the Wumpus.
 You cannot friend yourself
 You can’t react and super react with the same emoji. There’s a lot of emoji to choose from, so maybe try another one.
@@ -2302,6 +2307,8 @@ You're already in that server.
 You're doing that too fast. Try again in a moment.
 You're not in any servers yet.
 You're offline: no invite link.
+You're recording a voice message, so the call can't hear you. Click to go to it.
+You're recording a voice message. Click to go to it.
 You're timed out until %.
 You've been invited to a self-hosted server
 You've been invited to join

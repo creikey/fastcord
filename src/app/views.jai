@@ -1402,10 +1402,13 @@ user_panel :: () {
 				server := (name == "microphone" && smute) || (name == "headphones" && sdeaf);
 				muted := server || (name == "microphone" && (app.self_mute || app.self_deaf)) || (name == "headphones" && app.self_deaf);
 				if muted { ic = tprint("%-slash", name); }
-				if server && sig.hovering tooltip_below(ifx name == "microphone" then L("Server Muted") else L("Server Deafened"), b.rect, above = true);
+				recording := name == "microphone" && recording_voice(); // the button is off until the recording stops
+				if recording && sig.hovering tooltip_below(ifx app.voice_channel then L("You're recording a voice message, so the call can't hear you. Click to go to it.") else L("You're recording a voice message. Click to go to it."), b.rect, above = true);
+				if server && !recording && sig.hovering tooltip_below(ifx name == "microphone" then L("Server Muted") else L("Server Deafened"), b.rect, above = true);
 				{ ui.parent(b); defer ui.pop_parent();
 					spacer(.X, 6);
 					color := ifx muted then T("--status-danger") else (ifx sig.hovering then T("--interactive-icon-hover") else T("--interactive-icon-default"));
+					if recording ic, color = "microphone", T("--status-warning");
 					icon("i", ic, 20, color);
 					if has_chev {
 						// the chevron is its own button: input / output device settings
@@ -1429,7 +1432,7 @@ user_panel :: () {
 				if sig.clicked {
 					if name == {
 					case "microphone";
-						toggle_self_mute();
+						if recording voice_message_return(); else toggle_self_mute();
 					case "headphones";
 						app.self_deaf = !app.self_deaf;
 					case "settings";
@@ -1444,7 +1447,9 @@ user_panel :: () {
 }
 
 // Deafened implies muted: the mic shows muted, and clicking it undeafens and unmutes, as in the client.
+// Off while a voice message records: the call hears nothing from us then, and unmuting would seem to do nothing.
 toggle_self_mute :: () {
+	if recording_voice() { toast_show(L("You can't mute or unmute while you record a voice message."), false); return; }
 	if app.self_deaf {
 		app.self_deaf = false;
 		app.self_mute = false;
@@ -1887,6 +1892,7 @@ overlays :: () {
 	ownership_prompt(); // view_server_settings.jai: a hosted server offered to us
 	ratify_prompt(); // root_key_app.jai: a hosted server we handed on, whose record still names us
 	voice_message_risk_modal();
+	voice_message_discard_modal();
 	leaving_modal(); // view_chat.jai: a masked link to an untrusted host
 	undo_toast(); // undo.jai: a held destructive action
 	req_toast(); // requests.jai: a failed request, on top

@@ -731,7 +731,7 @@ call_controls :: (cid: dc.Snowflake) {
 	can_video := voice_conn() != null && voice.state(voice_conn()) == .Connected;
 	smute, sdeaf := server_muted();
 	mic_off := app.self_mute || app.self_deaf || smute || sdeaf;
-	if control("mic", ifx mic_off then "microphone-slash" else "microphone", mic_off, false, true) toggle_self_mute();
+	if control("mic", ifx mic_off then "microphone-slash" else "microphone", mic_off, false, !recording_voice()) toggle_self_mute();
 	stage_controls(cid);
 	spacer(.X, gap);
 	// video.camera_supported asks AVFoundation, which TCC may kill us for: only on click
