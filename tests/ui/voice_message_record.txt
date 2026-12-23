@@ -1,0 +1,57 @@
+# Record a voice message (headless records a made-up tone): the bar, Stop, the preview, Escape and Delete.
+wait 10
+shot build/ui-voice_message_idle.png
+# the first one on Discord asks for the phrase: nothing else gets past it
+record_voice
+wait 5
+expect_visible "This could get you banned"
+key enter
+type yes
+key enter
+wait 5
+expect_visible "This could get you banned"
+click_text "Continue"
+wait 5
+expect_visible "This could get you banned"
+key escape
+wait 5
+expect_not_visible "This could get you banned"
+expect_not_visible "Send"
+record_voice
+wait 5
+type I may get banned
+wait 5
+shot build/ui-voice_message_risk.png
+key enter
+wait 5
+expect_not_visible "This could get you banned"
+record_voice
+wait 10
+expect_visible "0:03"
+expect_visible "Send"
+shot build/ui-voice_message_recording.png
+# Escape stops it first and keeps it, then deletes it
+key escape
+wait 10
+expect_visible "0:03"
+shot build/ui-voice_message_preview.png
+# offline it can't go: Send keeps it
+click_text "Send"
+wait 5
+expect_visible "0:03"
+key escape
+wait 5
+expect_not_visible "0:03"
+expect_not_visible "Send"
+# asked once a run
+record_voice
+wait 5
+expect_not_visible "This could get you banned"
+expect_visible "Send"
+key escape
+wait 10
+key escape
+wait 5
+type hello
+wait 3
+expect_input "hello"

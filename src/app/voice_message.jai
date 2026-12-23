@@ -1,0 +1,342 @@
+// Recording a voice message from the composer (the official client only does this on mobile): the mic button
+// records, the composer becomes a bar with the live waveform and time, Stop plays it back first, Send
+// uploads it as voice-message.ogg and posts it with IS_VOICE_MESSAGE. One recording at a time; the mic,
+// the encoder and the file are the worker's, and the UI only polls.
+
+VOICE_MESSAGE_NAME :: "voice-message.ogg";
+VOICE_MESSAGE_MAX_SECONDS :: 1200;
+LEVELS_PER_SECOND :: 10; // Discord's waveform takes at most one point per 100 ms
+WAVEFORM_POINTS :: 256;  // and 256 in all
+
+Take_End :: enum u8 { None; Preview; Send; Discard; }
+
+Voice_Take :: struct {
+	channel: dc.Snowflake;
+	thread: *Thread;
+	quit: bool;   // atomic: stop recording
+	ending: Take_End; // what to do once the worker is done
+	ready: bool;  // recorded: the fields below are the UI's
+	// the worker's until it is done, except `count` and `samples`, which it publishes
+	levels: [VOICE_MESSAGE_MAX_SECONDS * LEVELS_PER_SECOND]float32; // RMS
+	count: s64;   // atomic: levels written
+	samples: s64; // atomic
+	max_bytes: s64;
+	gain: float32;
+	denoise, agc: bool;
+	fake: bool;   // headless: three seconds of a made-up tone
+	no_mic: bool;
+	ogg: []u8;
+	waveform: string; // base64
+	player: *media.Player;
+}
+
+take: *Voice_Take;
+
+// The official desktop client, which fastcord says it is, can't send voice messages, so one sent to Discord can
+// mark the account. Each run asks once, before the first, for a typed phrase: a button alone is clicked unread.
+RISK_PHRASE :: "i may get banned"; // the same in every language
+risk: struct { accepted: bool; channel: dc.Snowflake; ed: ui.Editor; }; // channel: the open dialog's, 0 closed
+
+// An encrypted message goes as a plain file, and a self-hosted server is no concern of Discord's.
+risk_ask :: (ch: *dc.Channel) -> bool {
+	if risk.accepted || on_hosted() || encrypting(ch) return false;
+	risk.channel = ch.id;
+	ui.editor_set_text(*risk.ed, "");
+	return true;
+}
+
+voice_message_risk_open :: () -> bool { return risk.channel != 0; }
+
+voice_message_risk_modal :: () {
+	if !risk.channel return;
+	close, go := false, false;
+	if !adm_modal_begin("vrisk", 440, L("This could get you banned")) {
+		close = true;
+	} else {
+		para :: (id: string, text: string, color: ui.Color) {
+			r := row(id);
+			r.semantic_size = .[ui.pct(1), ui.children()];
+			ui.parent(r); defer ui.pop_parent();
+			spacer(.X, 25);
+			b := ui.box("text", .Draw_Text | .Wrap_Text);
+			b.semantic_size = .[ui.fill(), ui.text_size()];
+			b.text = text;
+			b.style.font = F(.Normal);
+			b.style.font_size = 16;
+			b.style.line_height = 20;
+			b.style.text_color = color;
+			spacer(.X, 25);
+		}
+		spacer(.Y, 12);
+		para("why", L("Discord's desktop app can't send voice messages. Sending one can show Discord that you use an unofficial client, and it may ban your account. We don't know whether it checks."), T("--text-default"));
+		spacer(.Y, 16);
+		para("how", tprint(L("To record anyway, type: %"), RISK_PHRASE), T("--text-strong"));
+		spacer(.Y, 8);
+		typed := false;
+		{ r := row("inrow"); r.semantic_size = .[ui.pct(1), ui.px(40)]; ui.parent(r); defer ui.pop_parent();
+			spacer(.X, 25);
+			field := row("input", .Draw_Background | .Draw_Border | .Clickable);
+			field.semantic_size = .[ui.fill(), ui.px(40)];
+			field.style.bg = T("--input-background-default");
+			field.style.border_color = T("--input-border-active");
+			field.style.border = 1;
+			field.style.radius = all4(8);
+			field.hover_cursor = .IBeam;
+			{ ui.parent(field); defer ui.pop_parent();
+				spacer(.X, 12);
+				res := text_field("field", *risk.ed, "", true, 16, 20, 10);
+				typed = equal_nocase(trim(ui.editor_text(*risk.ed)), RISK_PHRASE);
+				if res == .Submit go = typed;
+				if res == .Escape close = true;
+				spacer(.X, 12);
+			}
+			spacer(.X, 25);
+		}
+		spacer(.Y, 24);
+		{ r := row("btns"); r.semantic_size = .[ui.pct(1), ui.px(40)]; ui.parent(r); defer ui.pop_parent();
+			filler(.X);
+			if adm_button("vcancel", L("Cancel"), .Secondary) close = true;
+			spacer(.X, 8);
+			if adm_button("vgo", L("Continue"), .Danger, typed) && typed go = true;
+			spacer(.X, 25);
+		}
+		spacer(.Y, 24);
+		adm_modal_end();
+		if adm_escape() close = true;
+	}
+	if go {
+		risk.accepted = true;
+		ch := dc.channel_get(store(), risk.channel);
+		if ch && !take && can_record(ch) record_start(ch);
+	}
+	if go || close risk.channel = 0;
+}
+
+// Needs Send Voice Messages in a Discord server; serve has no such permission.
+can_record :: (ch: *dc.Channel) -> bool {
+	if !can_attach(ch) return false;
+	g := dc.guild_get(store(), ch.guild_id);
+	return !g || !g.roles.count || on_hosted() || dc.has_permission(dc.channel_permissions(store(), ch.id), dc.PERM_SEND_VOICE_MESSAGES);
+}
+
+// The recorder has the microphone: a call or the settings page's meter waits for it to let go.
+recording_mic :: () -> bool { return take && take.thread; }
+
+record_start :: (ch: *dc.Channel) {
+	if take { toast_show(L("Send or delete your other voice message first."), false); return; }
+	if app.voice_channel || teardown_busy() { toast_show(L("You can't record a voice message during a call."), false); return; }
+	if risk_ask(ch) return;
+	ensure_audio();
+	take = New(Voice_Take);
+	take.channel = ch.id;
+	take.max_bytes = channel_upload_limit(ch.id) - 64 * 1024; // Ogg's framing, and encryption's, on top of the packets
+	take.gain, take.denoise, take.agc = vs.input_volume / 100, vs.noise, vs.agc;
+	take.fake = platform.is_headless();
+	take.thread = dc.spawn(take, record_work);
+}
+
+record_stop :: (ending: Take_End) {
+	take.ending = ending;
+	atomic_store(*take.quit, true);
+}
+
+// Per frame, before the call and the settings page take the microphone.
+voice_message_frame :: () {
+	if !take return;
+	if take.thread {
+		// a call, the settings page's meter or another channel ends the recording, kept to send later
+		if !take.ending && (app.voice_channel || app.settings_open || app.view.channel != take.channel) record_stop(.Preview);
+		if !thread_is_done(take.thread, ifx take.fake && take.ending then cast(s32) -1 else 0) { app.ui.animating = true; return; }
+		thread_deinit(take.thread);
+		free(take.thread);
+		take.thread = null;
+		if take.no_mic toast_show(L("Couldn't record from your microphone."), false);
+		if !take.ogg { take_free(); return; }
+		take.ready = true;
+		if !take.ending take.ending = .Preview; // it reached the longest it can be
+	}
+	if take.ending == {
+	case .Discard; take_free(); return;
+	case .Send;    if take_send() return;
+	}
+	take.ending = .None;
+	if take.player && media.player_is_playing(take.player) app.ui.animating = true;
+}
+
+// The composer's bar for ch's recording; false when it has none and the text area shows.
+voice_message_bar :: (ch: *dc.Channel, focused: bool) -> bool {
+	if !take || take.channel != ch.id return false;
+	if focused for * e: app.ui.events {
+		if e.consumed || e.kind != .Key_Down || e.mods != 0 continue;
+		if e.key == .Enter { e.consumed = true; record_stop(.Send); }
+		// Escape never loses a recording in progress: it stops it, and only then deletes it
+		if e.key == .Escape { e.consumed = true; record_stop(ifx take.ready then .Discard else .Preview); }
+	}
+	bar := row("vbar");
+	bar.semantic_size = .[ui.fill(), ui.px(COMPOSER_H)];
+	ui.parent(bar); defer ui.pop_parent();
+	spacer(.X, 8);
+	if bar_icon("vtrash", "trash", L("Delete"), T("--text-feedback-critical")) record_stop(.Discard);
+	spacer(.X, 4);
+	seconds := cast(float64) atomic_load(*take.samples) / 48000;
+	bars := clamp(cast(int) (bar.rect.x1 - bar.rect.x0 - 260) / 5, 12, 48); // what the buttons and the time leave
+	if take.ready {
+		playing := take.player && media.player_is_playing(take.player);
+		if bar_icon("vplay", ifx playing then "pause" else "play", ifx playing then L("Pause") else L("Play"), T("--interactive-icon-default")) {
+			if take.player media.player_toggle(take.player);
+			else take.player = media.player_open(media.source_from_memory(take.ogg), autoplay = true);
+		}
+		spacer(.X, 8);
+		pos := ifx take.player then media.player_position(take.player) else 0.0;
+		wave := base64_decode(take.waveform,, temp);
+		ip := Inline_Player.{player = take.player};
+		voice_waveform(wave, cast(float32) (pos / max(seconds, 0.001)), *ip, seconds, bars);
+		spacer(.X, 12);
+		label(tprint("%##vtime", fmt_clock(ifx pos > 0 then max(seconds - pos, 0) else seconds)), .Mono, 14, T("--text-muted"), 18);
+	} else {
+		if bar_icon("vstop", "stop", L("Stop"), T("--interactive-icon-default")) record_stop(.Preview);
+		spacer(.X, 8);
+		wave := NewArray(bars, u8,, temp); // the last few seconds, newest at the right
+		n := atomic_load(*take.count);
+		for * wave {
+			i := n - bars + it_index;
+			if i >= 0 it.* = cast(u8) (clamp((20 / log(10.0) * log(max(take.levels[i], 0.00001)) + 55) / 45, 0, 1) * 255);
+		}
+		voice_waveform(cast(string) wave, 1, null, 0, bars);
+		spacer(.X, 12);
+		label(tprint("%##vtime", fmt_clock(seconds)), .Mono, 14, T("--text-feedback-critical"), 18);
+	}
+	filler(.X);
+	if adm_button("vsend", L("Send"), .Primary) record_stop(.Send);
+	spacer(.X, 10);
+	return true;
+}
+
+// The composer's microphone button.
+voice_message_button :: (ch: *dc.Channel) {
+	if can_record(ch) && bar_icon("vmic", "microphone", L("Record a Voice Message"), T("--interactive-icon-default")) record_start(ch);
+}
+
+#scope_file
+
+bar_icon :: (id: string, name: string, tip: string, color: ui.Color) -> bool {
+	b := ui.box(id, .Clickable);
+	b.semantic_size = .[ui.px(40), ui.px(COMPOSER_H)];
+	b.layout_axis = .Y;
+	b.cross_align = .Center;
+	sig := ui.signal(b);
+	ui.parent(b); defer ui.pop_parent();
+	if sig.hovering tooltip_below(tip, b.rect, above = true);
+	spacer(.Y, (COMPOSER_H - 24) / 2);
+	icon("i", name, 24, ifx sig.hovering then T("--interactive-icon-hover") else color);
+	return sig.clicked;
+}
+
+// take_send posts the recording; false when it can't go yet, which keeps it.
+take_send :: () -> bool {
+	ch := dc.channel_get(store(), take.channel);
+	if !ch || !net_action() || !can_record(ch) || slowmode_left_ms(ch) > 0 return false;
+	if encrypting(ch) {
+		// An encrypted message has no field for a waveform yet: it goes as an audio file, from the composer's cards.
+		if !stage_data(ch.id, VOICE_MESSAGE_NAME, "audio/ogg", take.ogg) return false;
+		take.ogg = .[]; // the card's worker owns it now
+		take_free();
+		return true;
+	}
+	if risk_ask(ch) return false; // recorded while the conversation was encrypted
+	file := dc.Draft_Attachment.{
+		handle = dc.upload_draft(app.client, ch.id, VOICE_MESSAGE_NAME, "audio/ogg", take.ogg),
+		filename = VOICE_MESSAGE_NAME, waveform = take.waveform, duration_secs = cast(float64) take.samples / 48000
+	};
+	opts := reply_options(ch);
+	opts.attachments = .[file];
+	jump_to_present(ch.id);
+	nonce := dc.send_message(app.client, ch.id, "", opts);
+	if slowmode_secs(ch) table_set(*slow_until, ch.id, wall_ms() + slowmode_secs(ch) * 1000);
+	attachment_sent(ch.id, nonce, file, take.ogg.count);
+	take_free();
+	return true;
+}
+
+take_free :: () {
+	if take.player media.player_destroy(take.player);
+	free(take.ogg.data);
+	free(take.waveform);
+	free(take);
+	take = null;
+}
+
+record_work :: (t: *Voice_Take) {
+	FRAME :: voice.SAMPLES_PER_FRAME;
+	defer { reset_temporary_storage(); platform.request_frame(); }
+	if !t.fake && !audio.capture_start(false) { t.no_mic = true; return; }
+	defer if !t.fake audio.capture_stop();
+	enc, err := opus.encoder_create(48000, 1, .VOIP);
+	if err != .None { t.no_mic = true; return; }
+	defer opus.encoder_destroy(enc);
+	opus.encoder_set_bitrate(enc, 64000);
+	proc: voice.Mic_Processing;
+	defer voice.mic_processing_free(*proc);
+	limiter: audio.Limiter;
+	packets: [..]u8;
+	sizes: [..]u16;
+	defer { array_free(packets); array_free(sizes); }
+	encode :: () #expand {
+		out: [voice.MAX_OPUS_PACKET]u8;
+		n, e := opus.encode(enc, pcm, out);
+		if e == .None { array_add(*packets, ..array_view(out, 0, n)); array_add(*sizes, xx n); }
+	}
+
+	pcm: [FRAME]float32;
+	total := 0;
+	power: float32;
+	while total < VOICE_MESSAGE_MAX_SECONDS * 48000 && packets.count < t.max_bytes {
+		if t.fake {
+			if total == 3 * 48000 { while !atomic_load(*t.quit) sleep_milliseconds(1); break; }
+			loud := 0.3 * sin(cast(float32) total / 48000 * PI / 3);
+			for * pcm it.* = loud * sin(cast(float32) (total + it_index) * 440 * TAU / 48000);
+		} else {
+			if audio.capture_available() < FRAME {
+				if atomic_load(*t.quit) break;
+				sleep_milliseconds(5);
+				continue;
+			}
+			audio.capture_read(pcm);
+			voice.mic_process(*proc, pcm, false, t.denoise, t.agc);
+			for * pcm it.* *= t.gain;
+			audio.limit(*limiter, pcm, 1);
+		}
+		encode();
+		for pcm power += it * it;
+		total += FRAME;
+		if total % (48000 / LEVELS_PER_SECOND) == 0 {
+			i := t.count;
+			t.levels[i] = sqrt(power / (48000 / LEVELS_PER_SECOND));
+			power = 0;
+			atomic_store(*t.count, i + 1);
+		}
+		atomic_store(*t.samples, total);
+	}
+	if !total || sizes.count * FRAME != total return;
+	for * pcm it.* = 0;
+	encode(); // the encoder's delay: its last OPUS_PRE_SKIP samples come out with one more frame
+	if sizes.count * FRAME == total return;
+	t.ogg = media.ogg_opus_write(packets, sizes, total, xx,trunc random_get());
+	t.waveform = waveform_base64(array_view(t.levels, 0, t.count));
+}
+
+// waveform_base64: the levels as bytes, the loudest 255, each point the loudest of those it covers.
+waveform_base64 :: (levels: []float32) -> string {
+	n := clamp(levels.count, 1, WAVEFORM_POINTS);
+	points: [WAVEFORM_POINTS]u8;
+	top: float32 = 0.0001;
+	for levels top = max(top, it);
+	if levels.count for i: 0..n - 1 {
+		peak: float32;
+		for i * levels.count / n..(i + 1) * levels.count / n - 1 peak = max(peak, levels[it]);
+		points[i] = cast(u8) (peak / top * 255);
+	}
+	return base64_encode(cast(string) array_view(points, 0, n));
+}
+
+opus :: #import "opus";

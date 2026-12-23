@@ -564,6 +564,7 @@ Connection Info
 Connection lost. Messages may be out of date.
 Connections
 Content Filters
+Continue
 Continue##nsfwyes
 Control who can see your profile info, like your bio and connected accounts.
 Copied##copy
@@ -628,6 +629,7 @@ Couldn't reach the server's host pages.
 Couldn't reach the server.
 Couldn't reach the server. Check your connection and try again.
 Couldn't read %.
+Couldn't record from your microphone.
 Couldn't save the file.
 Couldn't save the image.
 Couldn't save the token.
@@ -767,6 +769,7 @@ Discord can filter out some messages that contain spam. These messages go to you
 Discord didn't accept the saved login. Log in again.
 Discord failed to unpin that message for some reason. Sorry about that.
 Discord will prioritize this server in search to users who speak the selected language.
+Discord's desktop app can't send voice messages. Sending one can show Discord that you use an unofficial client, and it may ban your account. We don't know whether it checks.
 Discord's terms don't allow third-party clients, so using one can get an account flagged.
 Discoverable
 Dismiss
@@ -1581,6 +1584,7 @@ Received
 Recently Active
 Reconnect
 Record Keybind
+Record a Voice Message
 Reduce the saturation of colors within the application, for those with color sensitivities.
 Reduces the amount of animation and motion effects. On whenever your device asks for reduced motion.
 Refresh##lrefresh
@@ -1750,6 +1754,7 @@ Send a server invite link to a friend
 Send an alert
 Send helpful tips for server setup.
 Send messages, images, GIFs, emoji, opinions, and puns
+Send or delete your other voice message first.
 Sending...
 Sent
 Sent a file
@@ -1870,6 +1875,7 @@ State
 Stickers
 Stickers can be used by anyone in this server. Upload a PNG, APNG, GIF or Lottie JSON file of up to 512 KB; it shows at 320x320.
 Stickers must be PNG, APNG, GIF or Lottie JSON files.
+Stop
 Stop Recording
 Stop Streaming
 Stop Testing##mictest
@@ -1984,6 +1990,7 @@ This bottle is damaged.
 This channel contains adult content that may not be suitable for all audiences. You must be 18 or older to view it.
 This channel doesn't have any pinned messages... yet.
 This computer's processor can't run the speech model (it needs AVX2).
+This could get you banned
 This device can't open this message.
 This device doesn't have its key.
 This device's encryption keys couldn't be unlocked, so earlier encrypted DMs can't be opened here.
@@ -2037,6 +2044,7 @@ Timeout##confirm
 Times show as %.
 To log them out, please change your password
 To protect your members, Community servers need these, and enabling sets them:
+To record anyway, type: %
 Today
 Today at %
 Toggle Deafen
@@ -2260,6 +2268,7 @@ You can only edit roles below your highest role.
 You can only upload % files at a time!
 You can use markdown and links if you'd like.
 You can't join this server because of your age group.
+You can't record a voice message during a call.
 You can't unblock the Wumpus.
 You cannot friend yourself
 You can’t react and super react with the same emoji. There’s a lot of emoji to choose from, so maybe try another one.

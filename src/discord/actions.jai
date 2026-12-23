@@ -404,6 +404,8 @@ fetch_messages :: (c: *Client, channel_id: Snowflake, before: Snowflake = 0, lim
 	job_submit(c, j);
 }
 
+IS_VOICE_MESSAGE :: 1 << 13; // a message flag
+
 Send_Options :: struct {
 	reply_to: Snowflake; // message id
 	// A forward (message_reference type 1) of this message from forward_channel; content must be empty.
@@ -494,6 +496,7 @@ send_message :: (c: *Client, channel_id: Snowflake, content: string, opts_ := Se
 	nonce := nonce_next(*c.id.nonces);
 	opts := opts_;
 	if c.cfg.hosted.has_root && hosted_signer && content opts.fc_sig = hosted_signer(c, channel_id, 0, nonce, opts.reply_to, content);
+	for opts.attachments if it.waveform opts.flags |= IS_VOICE_MESSAGE;
 	s := *c.store;
 	msg := new_message(s);
 	msg.id = nonce;
@@ -536,7 +539,7 @@ send_message :: (c: *Client, channel_id: Snowflake, content: string, opts_ := Se
 		o2.fc_sig = copy_string(opts.fc_sig,, a);
 		if opts.attachments {
 			j.drafts = NewArray(opts.attachments.count, Draft_Attachment,, a);
-			for opts.attachments j.drafts[it_index] = .{it.handle, copy_string(it.filename,, a), copy_string(it.description,, a), it.spoiler};
+			for opts.attachments j.drafts[it_index] = .{it.handle, copy_string(it.filename,, a), copy_string(it.description,, a), it.spoiler, copy_string(it.waveform,, a), it.duration_secs};
 		} else {
 			j.files = NewArray(opts.files.count, Upload_File,, a);
 			for opts.files j.files[it_index] = .{copy_string(it.filename,, a), copy_string(it.mime,, a), array_copy(it.data,, a)};

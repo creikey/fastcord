@@ -472,6 +472,7 @@ frame :: () {
 	}
 	hosted_frame();
 	encrypted_frame();
+	voice_message_frame();
 	if app.client != null {
 		analytics_env_sync();
 		dc.client_poll(app.client);
@@ -1035,6 +1036,11 @@ script_command :: (path: string, f: []string, t: *float64, depth := 0) {
 		// paste_files <path>...: files copied in Finder / Explorer, then Cmd/Ctrl+V
 		platform.set_headless_clipboard_files(array_view(f, 1));
 		platform.inject_event(.{kind = .Key_Down, key = .V, mods = platform.PRIMARY_MOD});
+	case "record_voice";
+		// record_voice: the composer's microphone button, or the recording it started; returns once the made-up
+		// three seconds are recorded
+		if !take record_start(dc.channel_get(store(), app.view.channel));
+		while take && atomic_load(*take.samples) < 3 * 48000 sleep_milliseconds(1);
 	case "wait_attachments";
 		// frames until every staged file has been read and thumbnailed (at most 10 s)
 		start := current_time_monotonic();

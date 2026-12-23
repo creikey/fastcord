@@ -1851,7 +1851,9 @@ video_draw :: (b: *ui.Box, user: *void) {
 	gfx.video(.{x0, y0, x0 + w, y0 + h}, ip.img.y, ip.img.cbcr, ip.img.yuv, b.style.radius[0], rotation = ip.img.rotation);
 }
 
+#scope_export
 fmt_clock :: (t: float64) -> string {
 	s := cast(int) t;
 	return tprint("%:%", s / 60, formatInt(s % 60, minimum_digits = 2));
 }
+#scope_file

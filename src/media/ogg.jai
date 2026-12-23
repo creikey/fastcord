@@ -23,6 +23,72 @@ opus_packet_samples :: (p: []u8) -> int {
 	return frame * count;
 }
 
+OPUS_PRE_SKIP :: 312; // libopus's encoder delay at 48 kHz (all but its low-delay mode)
+
+// ogg_opus_write: an Ogg Opus file (RFC 7845) of mono 48 kHz packets stored end to end, `samples` long after
+// the pre-skip, in context.allocator. The packets must cover OPUS_PRE_SKIP + samples.
+ogg_opus_write :: (packets: []u8, sizes: []u16, samples: s64, serial: u32) -> []u8 {
+	PAGE_PACKETS :: 50; // 1 s of 20 ms packets
+	out: [..]u8;
+	array_reserve(*out, packets.count + sizes.count * 2 + 512);
+	head := u8.[#char "O", #char "p", #char "u", #char "s", #char "H", #char "e", #char "a", #char "d", 1, 1,
+		OPUS_PRE_SKIP & 0xff, OPUS_PRE_SKIP >> 8, 0x80, 0xbb, 0, 0, 0, 0, 0]; // version, channels, pre-skip, rate, gain, mapping
+	ogg_page(*out, 2, 0, serial, 0, .[cast(u8) head.count], head);
+	tags := "OpusTags\x08\0\0\0fastcord\0\0\0\0";
+	ogg_page(*out, 0, 0, serial, 1, .[cast(u8) tags.count], cast([]u8) tags);
+	seq: u32 = 2;
+	granule, at, start: s64;
+	lacing: [255]u8;
+	segments, on_page := 0, 0;
+	for size, i: sizes {
+		need := cast(int) size / 255 + 1;
+		assert(need <= lacing.count);
+		if segments + need > lacing.count || on_page == PAGE_PACKETS {
+			ogg_page(*out, 0, granule, serial, seq, array_view(lacing, 0, segments), array_view(packets, start, at - start));
+			seq += 1;
+			start = at;
+			segments, on_page = 0, 0;
+		}
+		for 1..need - 1 { lacing[segments] = 255; segments += 1; }
+		lacing[segments] = xx (size % 255);
+		segments += 1;
+		on_page += 1;
+		granule += opus_packet_samples(array_view(packets, at, size));
+		at += size;
+	}
+	ogg_page(*out, 4, OPUS_PRE_SKIP + samples, serial, seq, array_view(lacing, 0, segments), array_view(packets, start, at - start));
+	return out;
+}
+
+#scope_file
+
+OGG_CRC :: #run -> [256]u32 {
+	t: [256]u32;
+	for * t {
+		r := cast(u32) it_index << 24;
+		for 0..7 r = ifx r & 0x8000_0000 then (r << 1) ^ 0x04c1_1db7 else r << 1;
+		it.* = r;
+	}
+	return t;
+}
+
+ogg_page :: (out: *[..]u8, flags: u8, granule: s64, serial: u32, seq: u32, lacing: []u8, body: []u8) {
+	start := out.count;
+	array_add(out, #char "O", #char "g", #char "g", #char "S", 0, flags);
+	put :: (out: *[..]u8, v: u64, bytes: int) { for 0..bytes - 1 array_add(out, cast,trunc(u8) (v >> (it * 8))); }
+	put(out, cast,no_check(u64) granule, 8);
+	put(out, serial, 4);
+	put(out, seq, 4);
+	put(out, 0, 4); // the checksum, over the page with this zero
+	array_add(out, cast(u8) lacing.count);
+	array_add(out, ..lacing);
+	array_add(out, ..body);
+	table := OGG_CRC;
+	crc: u32;
+	for start..out.count - 1 crc = (crc << 8) ^ table[(crc >> 24) ^ out.data[it]];
+	for 0..3 out.data[start + 22 + it] = cast,trunc(u8) (crc >> (it * 8));
+}
+
 #scope_module
 
 ogg_init :: (d: *Demuxer) {

@@ -164,6 +164,7 @@ Att_Job_Kind :: enum u8 {
 	File;
 	Paste_Image;
 	Paste_Files;
+	Data;
 }
 
 Att_Error :: enum u8 {
@@ -221,6 +222,16 @@ stage_paths :: (channel_id: dc.Snowflake, paths: []string, origin: string) {
 		array_add(l, .{key = att.next_key, loading = true, path = copy_string(p), filename = copy_string(name), mime = copy_string(mime), kind = att_kind_of(mime), origin = origin});
 		att_spawn(.{kind = .File, key = att.next_key, channel = channel_id, path = p, mime = mime, limit = limit});
 	}
+}
+
+// stage_data stages bytes made here (a recording) as a file, taking data over; false (not taken) when no more fit.
+stage_data :: (channel_id: dc.Snowflake, name: string, mime: string, data: []u8) -> bool {
+	l := staged_list(channel_id);
+	if too_many_files(l.count, 1) { att.notice = .Too_Many; return false; }
+	att.next_key += 1;
+	array_add(l, .{key = att.next_key, loading = true, filename = copy_string(name), mime = copy_string(mime), kind = att_kind_of(mime), origin = "file_picker"});
+	att_spawn(.{kind = .Data, key = att.next_key, channel = channel_id, mime = mime, data = data, limit = channel_upload_limit(channel_id)});
+	return true;
 }
 
 // Cmd/Ctrl+V in the composer: files or a bitmap on the clipboard are staged (true: handled);
@@ -346,7 +357,7 @@ attachments_frame :: () {
 			// the name Chromium gives a pasted bitmap
 			array_add(l, .{key = att.next_key, loading = true, filename = copy_string("image.png"), mime = copy_string("image/png"), kind = .Image, origin = "clipboard"});
 			r.key = att.next_key;
-		case .File;
+		case .File; #through; case .Data;
 		}
 		u := staged_find(r.channel, r.key);
 		if u == null {
@@ -398,6 +409,7 @@ attachments_frame :: () {
 			if app.client dc.upload_draft_release(app.client, it.handle);
 			free(it.filename);
 			free(it.description);
+			free(it.waveform);
 		}
 		free(r.files.data);
 		remove r;
@@ -467,6 +479,17 @@ attachments_sent :: (channel_id: dc.Snowflake, nonce: dc.Snowflake) {
 	}
 	for * l.* staged_free(it);
 	l.count = 0;
+}
+
+// attachment_sent: the same for one uploaded file that never had a card (a voice message).
+attachment_sent :: (channel_id: dc.Snowflake, nonce: dc.Snowflake, file: dc.Draft_Attachment, size: s64) {
+	drafts := NewArray(1, u64);
+	names := NewArray(1, string);
+	files := NewArray(1, dc.Draft_Attachment);
+	drafts[0], names[0], files[0] = file.handle, copy_string(file.filename), file;
+	files[0].filename, files[0].waveform = copy_string(file.filename), copy_string(file.waveform);
+	table_set(*att.sending, nonce, .{channel_id, drafts, names, size});
+	table_set(*att.retry, nonce, .{channel_id, files});
 }
 
 // A failed message's files for Retry, if all are still uploaded (temp view; empty: none).
@@ -773,7 +796,7 @@ attachments_reset_for_test :: () {
 	for att.sending sending_free(it);
 	deinit(*att.sending);
 	for att.retry {
-		for f: it.files { free(f.filename); free(f.description); }
+		for f: it.files { free(f.filename); free(f.description); free(f.waveform); }
 		free(it.files.data);
 	}
 	deinit(*att.retry);
@@ -793,6 +816,7 @@ Att_Job :: struct {
 	channel: dc.Snowflake;
 	path: string;
 	mime: string;
+	data: []u8; // Data: the bytes, which the worker owns
 	limit: s64;
 	seal: bool; // staged in an encrypted DM
 }
@@ -819,6 +843,8 @@ att_work :: (j: Att_Job) {
 		if ok res.data = png; else res.err = .Empty;
 	case .File;
 		res.err = read_file(j.path, j.limit, *res);
+	case .Data;
+		res.data = j.data;
 	}
 	if j.kind != .Paste_Files && res.err == .None {
 		res.size = res.data.count;

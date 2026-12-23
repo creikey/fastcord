@@ -1886,6 +1886,7 @@ overlays :: () {
 	attachments_overlays(); // attachments.jai: Modify modal, drag target, limit notices
 	ownership_prompt(); // view_server_settings.jai: a hosted server offered to us
 	ratify_prompt(); // root_key_app.jai: a hosted server we handed on, whose record still names us
+	voice_message_risk_modal();
 	leaving_modal(); // view_chat.jai: a masked link to an untrusted host
 	undo_toast(); // undo.jai: a held destructive action
 	req_toast(); // requests.jai: a failed request, on top

@@ -2571,6 +2571,8 @@ draft_attachments_body :: (t: *T) {
 	atts := Draft_Attachment.[.{handle = 1, filename = "fc_renamed.png", description = "a small test image", spoiler = true}, .{handle = 2, filename = "image.png"}];
 	got := attachments_json(atts, string.["u1/test.png", "u2/image.png"], string.["image/png", "image/png"]);
 	expect_value(t, got, "[{\"id\":\"0\",\"description\":\"a small test image\",\"filename\":\"fc_renamed.png\",\"uploaded_filename\":\"u1/test.png\",\"is_spoiler\":true,\"original_content_type\":\"image/png\"},{\"id\":\"1\",\"filename\":\"image.png\",\"uploaded_filename\":\"u2/image.png\",\"original_content_type\":\"image/png\"}]");
+	got = attachments_json(Draft_Attachment.[.{handle = 1, filename = "voice-message.ogg", waveform = "AP8=", duration_secs = 3.02}], string.["u1/voice-message.ogg"], string.["audio/ogg"]);
+	expect_value(t, got, "[{\"id\":\"0\",\"filename\":\"voice-message.ogg\",\"uploaded_filename\":\"u1/voice-message.ogg\",\"duration_secs\":3.020,\"waveform\":\"AP8=\",\"original_content_type\":\"audio/ogg\"}]");
 }
 
 // ---- inbox, threads browser, back/forward (traffic/FEATURES_NEW.md) ----

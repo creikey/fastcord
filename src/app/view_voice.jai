@@ -202,7 +202,7 @@ voice_frame :: () {
 	info, ver, ok := dc.voice_server_info(cl);
 	// Channel move or server migration: drop the old connection, then connect once its teardown is done.
 	if ok && vc.conn != null && ver != vc.version && cast(dc.Snowflake)(info.channel_id) == app.voice_channel { voice_drop(); }
-	if ok && vc.conn == null && !teardown_busy() && cast(dc.Snowflake)(info.channel_id) == app.voice_channel && dc.now_ms() >= vc.retry_at {
+	if ok && vc.conn == null && !teardown_busy() && !recording_mic() && cast(dc.Snowflake)(info.channel_id) == app.voice_channel && dc.now_ms() >= vc.retry_at {
 		if !vc.headless {
 			// opening the microphone asks the OS for it (permissions_requested)
 			dc.analytics_permissions_requested(cl, "audio");

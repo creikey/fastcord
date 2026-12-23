@@ -1091,7 +1091,7 @@ channel_escape :: (ch: *dc.Channel) {
 }
 
 modal_open :: () -> bool {
-	return sw.open || leaving.url != "" || attachments_modal_open() || ma.confirming != 0 || app.settings_open || viewer_url != "" || invite_modal_open() || invite_accept_open() || add_server_is_open() || events_modal_open() || guild_admin_modal_open() || server_settings_is_open() || fnick.user != 0 || modr.user != 0 || tsg.channel != 0 || cstatus.open || folder_modal_open() || shortcuts_open || view_reactions.msg != 0 || npoll.channel != 0 || md_full.id != 0;
+	return sw.open || leaving.url != "" || attachments_modal_open() || ma.confirming != 0 || app.settings_open || viewer_url != "" || invite_modal_open() || invite_accept_open() || add_server_is_open() || events_modal_open() || guild_admin_modal_open() || server_settings_is_open() || fnick.user != 0 || modr.user != 0 || tsg.channel != 0 || cstatus.open || folder_modal_open() || shortcuts_open || view_reactions.msg != 0 || npoll.channel != 0 || md_full.id != 0 || voice_message_risk_open();
 }
 
 // The hover toolbar drawn this pass, and the one from the pass before (rows test the
@@ -1470,6 +1470,7 @@ jump_to_present_bar :: (lw: float32) -> bool {
 	return ui.signal(bar).clicked;
 }
 
+#scope_export
 // Back to the newest messages from a jumped-to stretch: the stored present side, else the newest page.
 jump_to_present :: (channel_id: dc.Snowflake) {
 	s := store();
@@ -1484,6 +1485,7 @@ jump_to_present :: (channel_id: dc.Snowflake) {
 	cs.scroll_target, cs.scroll_from_bottom, cs.shown_newest = 0, 0, 0;
 	s.changed += 1;
 }
+#scope_file
 
 // "3 blocked messages — Show messages" in place of the run of hidden messages starting at msgs[i].
 hidden_row :: (msgs: []dc.Message, i: int, kind: string, new_day: bool, show_new: bool, unread_after: dc.Snowflake) -> *ui.Box {
@@ -2380,7 +2382,7 @@ failed_send_note :: (m: *dc.Message) {
 		return ui.signal(b).clicked;
 	}
 	files := attachments_retry(m.id); // a message with files retries with the ones it uploaded
-	retry := ifx m.attachments then files.count > 0 else m.content != "";
+	retry := files.count > 0 || (!m.attachments && m.content != "");
 	retry = retry && link(L("Retry"));
 	discard := link(L("Delete"));
 	if discard dc.drop_message(store(), m.channel_id, m.id);
@@ -3089,7 +3091,10 @@ composer :: (ch: *dc.Channel, cs: *Chat_State) {
 		box.cross_align = .Start;
 		box.hover_cursor = .IBeam;
 		if ui.signal(box).pressed app.ui.focus = box.key;
-		{ ui.parent(box); defer ui.pop_parent();
+		ui.push_parent(box);
+		recording := voice_message_bar(ch, (app.ui.focus == box.key || app.ui.focus == 0) && ma.editing == 0 && !modal_open());
+		ui.pop_parent();
+		if !recording { ui.parent(box); defer ui.pop_parent();
 			spacer(.X, 16);
 			plus := ui.box("plus", .Clickable);
 			psig := ui.signal(plus);
@@ -3198,6 +3203,7 @@ composer :: (ch: *dc.Channel, cs: *Chat_State) {
 				label(tprint("%##charcount", left), .Medium, 14, ifx left < 0 then T("--text-feedback-critical") else T("--text-muted"), 18);
 				spacer(.X, 4);
 			}
+			voice_message_button(ch);
 			clk := ui.box("clock", .Clickable);
 			clk.semantic_size = .[ui.px(40), ui.px(COMPOSER_H)];
 			clk.layout_axis = .Y;

@@ -42,6 +42,8 @@ Draft_Attachment :: struct {
 	filename: string; // display name (may be renamed)
 	description: string; // alt text ("" = none)
 	spoiler: bool;
+	waveform: string; // a voice message's (base64), which makes the message one
+	duration_secs: float64;
 }
 
 // The drafts are shared by the UI thread and the upload workers (under mu): everything is on the heap.
@@ -195,6 +197,11 @@ attachments_json :: (atts: []Draft_Attachment, uploaded: []string, mimes: []stri
 		json_kstr(*w, "filename", a.filename);
 		json_kstr(*w, "uploaded_filename", uploaded[i]);
 		if a.spoiler json_kbool(*w, "is_spoiler", true);
+		if a.waveform {
+			json_key(*w, "duration_secs");
+			json_raw(*w, tprint("%", formatFloat(a.duration_secs, trailing_width = 3, zero_removal = .NO)));
+			json_kstr(*w, "waveform", a.waveform);
+		}
 		if mimes[i] json_kstr(*w, "original_content_type", mimes[i]);
 		json_obj_end(*w);
 	}
