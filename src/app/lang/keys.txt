@@ -769,7 +769,7 @@ Discord can filter out some messages that contain spam. These messages go to you
 Discord didn't accept the saved login. Log in again.
 Discord failed to unpin that message for some reason. Sorry about that.
 Discord will prioritize this server in search to users who speak the selected language.
-Discord's desktop app can't send voice messages. Sending one can show Discord that you use an unofficial client, and it may ban your account. We don't know whether it checks.
+Discord's desktop app can't send voice messages. Sending one can show Discord that you use an unofficial client, and they may ban your account. We don't know whether they check.
 Discord's terms don't allow third-party clients, so using one can get an account flagged.
 Discoverable
 Dismiss

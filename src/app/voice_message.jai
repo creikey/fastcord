@@ -68,7 +68,7 @@ voice_message_risk_modal :: () {
 			spacer(.X, 25);
 		}
 		spacer(.Y, 12);
-		para("why", L("Discord's desktop app can't send voice messages. Sending one can show Discord that you use an unofficial client, and it may ban your account. We don't know whether it checks."), T("--text-default"));
+		para("why", L("Discord's desktop app can't send voice messages. Sending one can show Discord that you use an unofficial client, and they may ban your account. We don't know whether they check."), T("--text-default"));
 		spacer(.Y, 16);
 		para("how", tprint(L("To record anyway, type: %"), RISK_PHRASE), T("--text-strong"));
 		spacer(.Y, 8);
