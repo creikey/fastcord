@@ -21,17 +21,17 @@ AT :: #import "Android/Toolchain";
 
 build :: () {
     set_build_options_dc(.{do_output = false});
-    // "notify" anywhere in the arguments: a desktop notification with a sound when the build finishes or fails
+    // "--notify" (or "notify") anywhere in the arguments: a desktop notification with a sound when the build finishes or fails
     notify := false;
     args: [..]string;
-    for get_build_options().compile_time_command_line { if it == "notify" notify = true; else array_add(*args, it); }
+    for get_build_options().compile_time_command_line { if it == "--notify" || it == "notify" notify = true; else array_add(*args, it); }
     start := current_time_monotonic();
     ok := build_target(args);
     if !ok compiler_set_workspace_status(.FAILED);
     if notify {
         seconds := to_float64_seconds(current_time_monotonic() - start);
         name := ifx args.count then args[0] else "app";
-        notify_desktop(ok, ifx ok then tprint("% complete (%s)", name, formatFloat(seconds, trailing_width = 1)) else tprint("% failed", name));
+        notify_desktop(ok, ifx ok then tprint("% complete (%s)", name, formatFloat(seconds, trailing_width = 2, zero_removal = .NO)) else tprint("% failed", name));
     }
 }
 
@@ -150,7 +150,7 @@ usage: jai build.jai - <target>
   og                          site/og.jpg (link preview) from tools/og/card.html
   c                           only the vendored C libraries
   <target> linux              any target cross-compiled for x86_64 Linux (from Windows or macOS)
-  <target> notify             a desktop notification with a sound when the build finishes or fails
+  <target> --notify           a desktop notification with a sound when the build finishes or fails
 END
 
 // A trailing "linux" argument (implied on a Linux host) builds everything for x86_64 Linux: the C with `cross_cc cc` against

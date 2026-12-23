@@ -64,7 +64,7 @@ includes its headers and runtime sources. Per OS it also needs:
 jai build.jai - dev       # build/fastcord-dev: optimised with symbols, for daily use
 jai build.jai             # build/fastcord: very optimised
 jai build.jai - debug     # build/fastcord-debug: unoptimised, frames take ~5x longer
-jai build.jai - dev notify  # the same, with a desktop notification and sound when it finishes or fails
+jai build.jai - dev --notify  # the same, with a desktop notification and sound when it finishes or fails
 jai build.jai - help      # every target
 ./build/fastcord-dev      # logs in with $FASTCORD_TOKEN or <state>/token
 ```
