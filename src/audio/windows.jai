@@ -56,6 +56,7 @@ device_init :: () -> bool {
 	if CoCreateInstance(*CLSID_MMDeviceEnumerator, null, CLSCTX_ALL, *IID_IMMDeviceEnumerator, *wa.enumerator) < 0 return false;
 	notify_ctx = context;
 	notify_ctx.stack_trace = null; // on the caller's stack (st.ctx)
+	notify_ctx.temporary_storage = null; // the caller's: used or reset on MMDevAPI's thread, it corrupts the UI's frame
 	com(wa.enumerator, 6, #type (*void, *void) -> HRESULT #c_call)(wa.enumerator, *notify_client); // RegisterEndpointNotificationCallback
 	return open_stream(*wa.out, false);
 }
@@ -82,6 +83,7 @@ device_stop :: () {
 }
 
 device_capture_start :: () -> bool {
+	atomic_store(*wa.inp.reopen, false);
 	if !open_stream(*wa.inp, true) return false;
 	start_stream(*wa.inp);
 	return true;
@@ -276,12 +278,19 @@ notify_vtbl := Notify_Vtbl.{
 };
 notify_client := *notify_vtbl;
 
+// same_id: endpoint IDs are ASCII, so one UTF-16 unit is one byte.
+same_id :: (id: *u16, uid: string) -> bool {
+	for 0..uid.count - 1 if id[it] != uid[it] return false;
+	return id[uid.count] == 0;
+}
+
 device_came :: (id: *u16) #c_call {
+	atomic_store(*dl.stale, true);
+	if !id return;
 	c := notify_ctx; push_context c {
-		atomic_store(*dl.stale, true);
-		uid := wide_to_utf8(id,, temp);
-		for s: (*Stream).[*wa.out, *wa.inp] if selected_uid(s == *wa.inp) == uid atomic_store(*s.reopen, true);
-		reset_temporary_storage();
+		locks.guard(*dl.mu);
+		if dl.sel[0] && same_id(id, dl.uids[dl.sel[0] - 1]) atomic_store(*wa.out.reopen, true);
+		if dl.sel[1] && same_id(id, dl.uids[dl.sel[1] - 1]) atomic_store(*wa.inp.reopen, true);
 	}
 }
 
@@ -374,8 +383,7 @@ stream_thread :: (th: *Thread) -> s64 {
 
 start_stream :: (s: *Stream) {
 	com(s.client, 10, #type (*void) -> HRESULT #c_call)(s.client); // Start
-	atomic_store(*s.quit, false);
-	atomic_store(*s.reopen, false);
+	atomic_store(*s.quit, false); // reopen stays: the device may have changed while the stream was stopped
 	thread_init(*s.thread, stream_thread);
 	s.thread.data = s;
 	thread_start(*s.thread);
