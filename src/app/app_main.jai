@@ -473,6 +473,7 @@ frame :: () {
 	hosted_frame();
 	encrypted_frame();
 	voice_message_frame();
+	dictation_frame();
 	if app.client != null {
 		analytics_env_sync();
 		dc.client_poll(app.client);
@@ -1042,6 +1043,15 @@ script_command :: (path: string, f: []string, t: *float64, depth := 0) {
 		if !take record_start(dc.channel_get(store(), app.view.channel));
 		while take && atomic_load(*take.samples) < 3 * 48000 sleep_milliseconds(1);
 	case "wait_attachments";
+	case "dictate";
+		// dictate start: the composer's microphone button; dictate model: its download dialog;
+		// dictate draft|final <text>: what the speech model makes of the voice
+		ch := dc.channel_get(store(), app.view.channel);
+		if f[1] == {
+		case "start"; dictation_start(ch);
+		case "model"; dictation.asking = ch.id;
+		case; stt.dictate_inject(join_args(array_view(f, 1)), f[1] == "final");
+		}
 		// frames until every staged file has been read and thumbnailed (at most 10 s)
 		start := current_time_monotonic();
 		while attachments_busy() && to_float64_seconds(current_time_monotonic() - start) < 10 {

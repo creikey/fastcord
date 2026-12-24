@@ -888,6 +888,8 @@ transcribe_settings :: () {
 	if transcript.active stt.configure_everyone(transcript.everyone);
 	spacer(.Y, 16);
 	label(L("Model"), .Medium, 14, T("--text-default"), 18);
+	spacer(.Y, 4);
+	label(L("Dictation, the microphone in the message box, uses it too."), .Normal, 14, T("--text-muted"), 18);
 	spacer(.Y, 8);
 	for * STT_MODELS {
 		if voice_radio(tprint("trm_%", it.id), it.name, stt_model().id == it.id) && stt_model().id != it.id {

@@ -1,4 +1,4 @@
-/// Call transcription: each speaker's audio in, timestamped lines out, run through a local model on one worker thread.
+/// Speech to text on one worker thread with a local model: a call's speakers into timestamped lines, and dictation.
 #import "Basic";
 #import "Math";
 #import "String";
@@ -18,6 +18,12 @@ MAX_UTTERANCE_MS :: 28_000;  // Whisper's window is 30 s
 MIN_VOICED_MS :: 300;
 MAX_SPEAKERS :: 64;
 MAX_BACKLOG_MS :: 10 * 60 * 1000;  // queued audio past this is dropped and reported, not kept
+
+// Dictation shows its words early, so it waits out a longer pause: whole sentences punctuate better.
+DICTATE_QUIET_MS :: 1500;
+DICTATE_LONG_MS :: 8000;    // an utterance past this is cut at CUT_QUIET_MS, as redoing it gets slow
+DRAFT_EVERY_MS :: 500;      // new audio before the next draft
+DICTATE_WARM_MS :: 60_000;  // the model stays loaded this long after dictation
 
 RATE :: 16000;
 FRAME_MS :: 20;
@@ -80,11 +86,7 @@ set_active :: (on: bool) {
     atomic_store(*S.active, on);
     if !on for * S.speakers flush(it);
     if on for * S.speakers it.told_not_recordable = false;
-    if on && !S.thread {
-        S.thread = New(Thread);
-        thread_init(S.thread, worker);
-        thread_start(S.thread);
-    }
+    if on start_worker();
     locks.cond_signal(*S.cond);
 }
 
@@ -120,6 +122,71 @@ take :: (out: *[..]Line) {
     locks.guard(*S.mu);
     for S.lines array_add(out, it);
     S.lines.count = 0;
+}
+
+// Dictation: the user's own microphone, turned into text while they talk. An utterance (id) is sent as
+// drafts, each replacing the last, then once with final set (its text can be ""). Utterances come in order.
+Dictated :: struct {
+    id: s64;
+    text: string;  // heap
+    final: bool;
+}
+
+// dictate_start: after configure. Returns the first id: earlier ones are from before (UI thread).
+dictate_start :: () -> s64 {
+    push_allocator(context.default_allocator);
+    locks.guard(*S.mu);
+    flush_dictation();
+    S.dict.on = true;
+    if S.state == .Failed S.state = .Off;
+    start_worker();
+    locks.cond_signal(*S.cond);
+    return S.dict.id;
+}
+
+// dictate_feed: 48 kHz mono, on any one thread. Only copies.
+dictate_feed :: (pcm: []float32) {
+    push_allocator(context.default_allocator);
+    locks.guard(*S.mu);
+    if !S.dict.on return;
+    segment_push(*S.dict.sp, pcm, 1, now_ms());
+    if S.dict.sp.cut flush_dictation();
+}
+
+// dictate_cut: what is said from now on is another utterance.
+dictate_cut :: () {
+    push_allocator(context.default_allocator);
+    locks.guard(*S.mu);
+    flush_dictation();
+}
+
+// dictate_stop: no more audio; the last utterance still comes, until dictate_busy is false.
+dictate_stop :: () {
+    push_allocator(context.default_allocator);
+    locks.guard(*S.mu);
+    flush_dictation();
+    S.dict.on = false;
+    S.dict.warm_until_ms = now_ms() + DICTATE_WARM_MS;
+}
+
+dictate_busy :: () -> bool {
+    locks.guard(*S.mu);
+    return S.dict.queue.count || S.dict.finishing || S.dict.out.count;
+}
+
+// For tests: words as if the worker had heard them.
+dictate_inject :: (text: string, final: bool) {
+    push_allocator(context.default_allocator);
+    locks.guard(*S.mu);
+    array_add(*S.dict.out, .{id = S.dict.id, text = copy_string(text), final = final});
+    if final S.dict.id += 1;
+}
+
+// dictate_take: what's new since the last call, moved into out (UI thread). Free each text.
+dictate_take :: (out: *[..]Dictated) {
+    locks.guard(*S.mu);
+    for S.dict.out array_add(out, it);
+    S.dict.out.count = 0;
 }
 
 // append_file: text appended to path in order with the other writes, on the worker (UI thread).
@@ -167,10 +234,11 @@ Speaker :: struct {
     voiced_ms, quiet_ms: s64;
     cut: bool;
     told_not_recordable: bool;
+    dictation: bool;
 }
 
 Utterance :: struct {
-    user_id: u64;
+    user_id: u64;             // a dictated one's id
     start_ms, end_ms: s64;
     pcm: []float32;  // heap
 }
@@ -195,8 +263,31 @@ Shared :: struct {
     dropped_ms: s64;
     lines: [..]Line;
     writes: [..]Write;
+    dict: struct {
+        on: bool;
+        sp: Speaker;
+        sp.dictation = true;
+        id: s64 = 1;          // sp's utterance
+        queue: [..]Utterance; // finished, to run before any call's
+        finishing: bool;      // the worker has one of them
+        out: [..]Dictated;
+        // the last draft: how much of its utterance it covers, and when the next may run
+        draft_id: s64;
+        draft_samples: int;
+        draft_text: string;   // heap
+        next_draft_ms: s64;
+        warm_until_ms: s64;
+    }
 }
 S: Shared;
+
+// Under S.mu.
+start_worker :: () {
+    if S.thread return;
+    S.thread = New(Thread);
+    thread_init(S.thread, worker);
+    thread_start(S.thread);
+}
 
 now_ms :: () -> s64 { return to_milliseconds(current_time_consensus() - APOLLO_TIME_FOR_JAN_1_1970); }
 
@@ -261,7 +352,8 @@ segment_push :: (sp: *Speaker, pcm: []float32, channels: int, now: s64) {
     ms := cast(s64) frames * 1000 / 48000;
     if frame_db(pcm) > SPEECH_DB { sp.voiced_ms += ms; sp.quiet_ms = 0; }
     else sp.quiet_ms += ms;
-    if (sp.voiced_ms && sp.quiet_ms >= CUT_QUIET_MS) || sp.buf.count >= MAX_UTTERANCE_MS * RATE / 1000 sp.cut = true;
+    pause := ifx sp.dictation && sp.buf.count < DICTATE_LONG_MS * RATE / 1000 then DICTATE_QUIET_MS else CUT_QUIET_MS;
+    if (sp.voiced_ms && sp.quiet_ms >= pause) || sp.buf.count >= MAX_UTTERANCE_MS * RATE / 1000 sp.cut = true;
     if !sp.voiced_ms && sp.quiet_ms >= CUT_QUIET_MS { sp.buf.count = 0; sp.quiet_ms = 0; }  // silence alone: nothing to keep
 }
 
@@ -269,14 +361,37 @@ segment_push :: (sp: *Speaker, pcm: []float32, channels: int, now: s64) {
 flush :: (sp: *Speaker) {
     defer { sp.buf.count = 0; sp.voiced_ms = 0; sp.quiet_ms = 0; sp.cut = false; }
     if sp.voiced_ms < MIN_VOICED_MS || !sp.buf.count return;
-    keep := sp.buf.count - (min(sp.quiet_ms, CUT_QUIET_MS) - 200) * RATE / 1000;  // trailing quiet, less 200 ms
-    keep = clamp(keep, 1, sp.buf.count);
+    keep := heard(sp);
     ms := cast(s64) keep * 1000 / RATE;
     if S.queued_ms + ms > MAX_BACKLOG_MS { S.dropped_ms += ms; return; }
     u := array_add(*S.queue);
     u.* = .{user_id = sp.user_id, start_ms = sp.start_ms, end_ms = sp.start_ms + ms, pcm = array_copy(array_view(sp.buf, 0, keep))};
     S.queued_ms += ms;
     locks.cond_signal(*S.cond);
+}
+
+// heard: the samples of the utterance worth transcribing: all but its trailing quiet, less 200 ms.
+heard :: (sp: *Speaker) -> int { return clamp(sp.buf.count - (sp.quiet_ms - 200) * RATE / 1000, 1, sp.buf.count); }
+
+// flush_dictation: as flush, onto dictation's own queue (under S.mu).
+flush_dictation :: () {
+    sp := *S.dict.sp;
+    if sp.voiced_ms >= MIN_VOICED_MS && sp.buf.count {
+        array_add(*S.dict.queue, .{user_id = xx S.dict.id, pcm = array_copy(array_view(sp.buf, 0, heard(sp)))});
+        S.dict.id += 1;
+        locks.cond_signal(*S.cond);
+    }
+    sp.buf.count = 0; sp.voiced_ms = 0; sp.quiet_ms = 0; sp.cut = false;
+}
+
+// draft_due: the utterance being dictated has words no draft has covered (under S.mu). Drafts take at most
+// half the worker's time, and wait for DRAFT_EVERY_MS of new audio unless the speaker paused.
+draft_due :: (now: s64) -> bool {
+    sp := *S.dict.sp;
+    if !S.dict.on || sp.voiced_ms < MIN_VOICED_MS || !sp.buf.count || now < S.dict.next_draft_ms return false;
+    done := ifx S.dict.draft_id == S.dict.id then S.dict.draft_samples else 0;
+    fresh := heard(sp) - done;
+    return fresh >= DRAFT_EVERY_MS * RATE / 1000 || (fresh > 0 && sp.quiet_ms >= 200);
 }
 
 utf8_len :: (s: string, i: int) -> int {
@@ -303,6 +418,7 @@ worker :: (th: *Thread) -> s64 {
     loaded_kind: Model_Kind;
     out: [..]u8;
     array_resize(*out, 64 * 1024);
+    drafted := false; // the last run was a draft: a call's turn, if one waits
     while true {
         reset_temporary_storage();
         locks.lock(*S.mu);
@@ -313,15 +429,37 @@ worker :: (th: *Thread) -> s64 {
             S.dropped_ms = 0;
             if S.wake S.wake();
         }
+        // Its last draft covered all of it: that is its text, with no second run.
+        while S.dict.queue.count && S.dict.draft_id == xx S.dict.queue[0].user_id && S.dict.draft_samples >= S.dict.queue[0].pcm.count {
+            array_add(*S.dict.out, .{id = S.dict.draft_id, text = copy_string(S.dict.draft_text), final = true});
+            array_free(S.dict.queue[0].pcm);
+            array_ordered_remove_by_index(*S.dict.queue, 0);
+            if S.wake S.wake();
+        }
         writes := S.writes;
         S.writes = ([..]Write).{};
-        has_job := S.queue.count > 0;
+        Kind :: enum { None; Call; Final; Draft; }
+        kind := Kind.None;
         job: Utterance;
-        if has_job { job = S.queue[0]; array_ordered_remove_by_index(*S.queue, 0); }
+        if S.dict.queue.count {
+            kind = .Final;
+            job = S.dict.queue[0];
+            array_ordered_remove_by_index(*S.dict.queue, 0);
+            S.dict.finishing = true;
+        } else if draft_due(now) && !(drafted && S.queue.count) {
+            kind = .Draft;
+            job = .{user_id = xx S.dict.id, pcm = array_copy(array_view(S.dict.sp.buf, 0, heard(*S.dict.sp)))};
+        } else if S.queue.count {
+            kind = .Call;
+            job = S.queue[0];
+            array_ordered_remove_by_index(*S.queue, 0);
+        }
+        drafted = kind == .Draft;
+        has_job := kind != .None;
         want_path, want_kind, threads := copy_string(S.want_path,, temp), S.want_kind, S.threads;
         lang := ifx S.english_only then "en" else "auto";
         idle := !has_job && !writes.count;
-        if idle && !S.active && ctx {
+        if idle && !S.active && !S.dict.on && now >= S.dict.warm_until_ms && ctx {
             fc_stt_free(ctx, loaded_kind);
             ctx = null;
             free(loaded_path);
@@ -357,14 +495,25 @@ worker :: (th: *Thread) -> s64 {
             set_state(ifx ctx then State.Ready else .Failed);
         }
         text := "";
+        ran := current_time_monotonic();
         if ctx {
             n := fc_stt_run(ctx, loaded_kind, job.pcm.data, xx job.pcm.count, xx threads, temp_c_string(lang), out.data, xx out.count);
             if n > 0 text = clean_text(to_string(out.data, min(cast(s64) n, out.count)));
         }
         locks.lock(*S.mu);
-        S.queued_ms -= job.end_ms - job.start_ms;
-        if text array_add(*S.lines, .{user_id = job.user_id, start_ms = job.start_ms, end_ms = job.end_ms, text = copy_string(text)});
-        if text && S.wake S.wake();
+        if kind == .Call {
+            S.queued_ms -= job.end_ms - job.start_ms;
+            if text array_add(*S.lines, .{user_id = job.user_id, start_ms = job.start_ms, end_ms = job.end_ms, text = copy_string(text)});
+        } else {
+            if kind == .Draft {
+                S.dict.draft_id, S.dict.draft_samples = xx job.user_id, job.pcm.count;
+                free(S.dict.draft_text);
+                S.dict.draft_text = copy_string(text);
+                S.dict.next_draft_ms = now_ms() + to_milliseconds(current_time_monotonic() - ran);
+            } else S.dict.finishing = false;
+            array_add(*S.dict.out, .{id = xx job.user_id, text = copy_string(text), final = kind == .Final});
+        }
+        if (text || kind != .Call) && S.wake S.wake();
         locks.unlock(*S.mu);
         array_free(job.pcm);
     }

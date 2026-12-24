@@ -748,6 +748,10 @@ Developer
 Developer Mode
 Developer Mode exposes context menu items helpful for people writing apps using the Discord API.
 Devices
+Dictate
+Dictation
+Dictation stopped: it heard nothing for a while.
+Dictation, the microphone in the message box, uses it too.
 Direct Message (DM) Permissions
 Direct Messages
 Direct messages from friends
@@ -1080,6 +1084,7 @@ Invites are currently paused for this server. Please try again later.
 Invites are paused: nobody can join with an invite link until they're enabled again.
 Invites carry the address members connect to. Behind a home router, forward the port (TCP and UDP) to this machine and put your public address or a DNS name here; a dynamic DNS name keeps working when your address changes.
 It isn't for you, or its key hasn't reached you yet.
+It needs a speech model first, a one-time download of % MB. Settings > Voice & Video has another that knows more languages.
 It's quiet for now...##t
 Italian
 Its name isn't plain ASCII but looks like it. Check that it is the name you meant.
@@ -1151,6 +1156,7 @@ Limits
 Limits the number of users that can connect to this voice channel. Users with the Move Members permission ignore this limit and can move other users into the channel.
 Linked Roles
 List view
+Listening…
 Lithuanian
 Live Now
 Loading full size
@@ -1864,6 +1870,7 @@ Spanish
 Spanish, LATAM
 Speak
 Speak Message
+Speak, and your words appear in the message box. This computer does the work: your voice isn't sent anywhere.
 Speech becomes text on this computer. Nothing is sent anywhere.
 Spoiler Attachment
 Spoiler Content
@@ -1879,6 +1886,7 @@ Stickers
 Stickers can be used by anyone in this server. Upload a PNG, APNG, GIF or Lottie JSON file of up to 512 KB; it shows at 320x320.
 Stickers must be PNG, APNG, GIF or Lottie JSON files.
 Stop
+Stop Dictating (Enter sends)
 Stop Recording
 Stop Streaming
 Stop Testing##mictest
@@ -1979,6 +1987,7 @@ The server didn't take the name. It needs a DHT node, and room for your identity
 The server signs its listing and its logins with a key. Rotating it makes a new one and records the change in the server's history, with your approval signed by your identity.
 The server's answer wasn't what was expected.
 The server's record names a different owner, who must approve your ownership first.
+The speech model didn't load.
 The start time must be in the future.
 The thread stops showing in the channel list after being inactive for this long.
 Theme
@@ -2273,6 +2282,7 @@ You can only edit roles below your highest role.
 You can only upload % files at a time!
 You can use markdown and links if you'd like.
 You can't join this server because of your age group.
+You can't mute or unmute while you dictate.
 You can't mute or unmute while you record a voice message.
 You can't unblock the Wumpus.
 You cannot friend yourself
@@ -2304,6 +2314,8 @@ You'll have to log back in on all logged out devices.
 You're Viewing Older Messages
 You're all caught up!
 You're already in that server.
+You're dictating, so the call can't hear you. Click to stop.
+You're dictating. Click to stop.
 You're doing that too fast. Try again in a moment.
 You're not in any servers yet.
 You're offline: no invite link.

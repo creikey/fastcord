@@ -1403,7 +1403,8 @@ user_panel :: () {
 				muted := server || (name == "microphone" && (app.self_mute || app.self_deaf)) || (name == "headphones" && app.self_deaf);
 				if muted { ic = tprint("%-slash", name); }
 				recording := name == "microphone" && recording_voice(); // the button is off until the recording stops
-				if recording && sig.hovering tooltip_below(ifx app.voice_channel then L("You're recording a voice message, so the call can't hear you. Click to go to it.") else L("You're recording a voice message. Click to go to it."), b.rect, above = true);
+				if recording && dictation.thread && sig.hovering tooltip_below(ifx app.voice_channel then L("You're dictating, so the call can't hear you. Click to stop.") else L("You're dictating. Click to stop."), b.rect, above = true);
+				else if recording && sig.hovering tooltip_below(ifx app.voice_channel then L("You're recording a voice message, so the call can't hear you. Click to go to it.") else L("You're recording a voice message. Click to go to it."), b.rect, above = true);
 				if server && !recording && sig.hovering tooltip_below(ifx name == "microphone" then L("Server Muted") else L("Server Deafened"), b.rect, above = true);
 				{ ui.parent(b); defer ui.pop_parent();
 					spacer(.X, 6);
@@ -1432,7 +1433,7 @@ user_panel :: () {
 				if sig.clicked {
 					if name == {
 					case "microphone";
-						if recording voice_message_return(); else toggle_self_mute();
+						if recording && dictation.thread dictation_stop(); else if recording voice_message_return(); else toggle_self_mute();
 					case "headphones";
 						app.self_deaf = !app.self_deaf;
 					case "settings";
@@ -1447,8 +1448,9 @@ user_panel :: () {
 }
 
 // Deafened implies muted: the mic shows muted, and clicking it undeafens and unmutes, as in the client.
-// Off while a voice message records: the call hears nothing from us then, and unmuting would seem to do nothing.
+// Off while a voice message records or you dictate: the call hears nothing from us then, and unmuting would seem to do nothing.
 toggle_self_mute :: () {
+	if dictation.thread { toast_show(L("You can't mute or unmute while you dictate."), false); return; }
 	if recording_voice() { toast_show(L("You can't mute or unmute while you record a voice message."), false); return; }
 	if app.self_deaf {
 		app.self_deaf = false;
@@ -1893,6 +1895,7 @@ overlays :: () {
 	ratify_prompt(); // root_key_app.jai: a hosted server we handed on, whose record still names us
 	voice_message_risk_modal();
 	voice_message_discard_modal();
+	dictation_model_modal();
 	leaving_modal(); // view_chat.jai: a masked link to an untrusted host
 	undo_toast(); // undo.jai: a held destructive action
 	req_toast(); // requests.jai: a failed request, on top

@@ -1,0 +1,75 @@
+# Dictation: the composer's one microphone button (the words are scripted; headless has no microphone or model).
+wait 10
+shot build/ui-dictation_idle.png
+# the model's download is offered on the first use
+dictate model
+wait 5
+expect_visible "Speak, and your words appear in the message box. This computer does the work: your voice isn't sent anywhere."
+shot build/ui-dictation_model.png
+key escape
+wait 5
+expect_not_visible "Speak, and your words appear in the message box. This computer does the work: your voice isn't sent anywhere."
+dictate start
+wait 5
+expect_visible "Listening…"
+# words show as they are said, and change
+dictate draft so I was
+wait 5
+expect_input "so I was"
+shot build/ui-dictation_draft.png
+dictate draft So I was thinking
+wait 5
+expect_input "So I was thinking"
+# typing goes on around them
+type , ok
+wait 5
+expect_input "So I was thinking, ok"
+dictate final So I was thinking about it
+wait 5
+expect_input "So I was thinking about it, ok"
+# the next sentence goes to the caret, with its space
+dictate final Let's go.
+wait 5
+expect_input "So I was thinking about it, ok Let's go."
+# words the user edits are theirs: what was still to come of them is dropped
+dictate draft Wrong
+wait 5
+key backspace
+wait 5
+dictate final Wrong words
+wait 5
+expect_input "So I was thinking about it, ok Let's go. Wron"
+# one undo step for each sentence
+key z cmd
+wait 5
+key z cmd
+wait 5
+expect_input "So I was thinking about it, ok Let's go."
+# in a call it says so, and the mute button is off
+in_voice 1564227670806364345
+wait 5
+expect_visible "The call can't hear you"
+shot build/ui-dictation_call.png
+key m shift cmd
+wait 5
+expect_flag mute off
+in_voice 0
+# Escape stops and keeps the text
+key escape
+wait 10
+expect_not_visible "Listening…"
+expect_input "So I was thinking about it, ok Let's go."
+key m shift cmd
+wait 5
+expect_flag mute on
+key m shift cmd
+# Enter finishes (offline the message stays)
+dictate start
+wait 5
+dictate final Bye.
+key enter
+wait 10
+expect_input "So I was thinking about it, ok Let's go. Bye."
+type !
+wait 5
+expect_input "So I was thinking about it, ok Let's go. Bye.!"

@@ -1016,7 +1016,10 @@ text_field :: (id: string, ed: *ui.Editor, placeholder: string, focused: bool, f
 	}
 	// styled from the text as this frame's events left it
 	if markdown && ui.editor_text(ed) != "" {
-		ui.set_spans(f, composer_spans(ui.editor_text(ed)));
+		spans := composer_spans(ui.editor_text(ed));
+		a, b := dictation_draft(ed);
+		if b > a spans = spans_tint(spans, ui.editor_text(ed), a, b, T("--text-muted"));
+		ui.set_spans(f, spans);
 		f.style.text_color = T("--text-default");
 	}
 	return result;
@@ -1091,7 +1094,7 @@ channel_escape :: (ch: *dc.Channel) {
 }
 
 modal_open :: () -> bool {
-	return sw.open || leaving.url != "" || attachments_modal_open() || ma.confirming != 0 || app.settings_open || viewer_url != "" || invite_modal_open() || invite_accept_open() || add_server_is_open() || events_modal_open() || guild_admin_modal_open() || server_settings_is_open() || fnick.user != 0 || modr.user != 0 || tsg.channel != 0 || cstatus.open || folder_modal_open() || shortcuts_open || view_reactions.msg != 0 || npoll.channel != 0 || md_full.id != 0 || voice_message_modal_open();
+	return sw.open || leaving.url != "" || attachments_modal_open() || ma.confirming != 0 || app.settings_open || viewer_url != "" || invite_modal_open() || invite_accept_open() || add_server_is_open() || events_modal_open() || guild_admin_modal_open() || server_settings_is_open() || fnick.user != 0 || modr.user != 0 || tsg.channel != 0 || cstatus.open || folder_modal_open() || shortcuts_open || view_reactions.msg != 0 || npoll.channel != 0 || md_full.id != 0 || voice_message_modal_open() || dictation.asking != 0;
 }
 
 // The hover toolbar drawn this pass, and the one from the pass before (rows test the
@@ -3125,6 +3128,7 @@ composer :: (ch: *dc.Channel, cs: *Chat_State) {
 			if ch.kind == .Guild_Voice || ch.kind == .Guild_Stage_Voice placeholder = tprint(L("Message %"), ch.name); // no "#", as in the client
 			if encrypting(ch) placeholder = tprint(L("Message @% (encrypted)"), dm_name(ch));
 			else if encrypted_dm(ch) && encrypted_channel(ch.id).has_session placeholder = tprint(L("Message @% (not encrypted)"), dm_name(ch));
+			if dictating(ch.id) placeholder = L("Listening…");
 			// An edit whose message left this channel (switched away, deleted) would hold the composer forever.
 			if ma.editing != 0 && find_message(ma.editing) == null ma.editing = 0;
 			// Up in an empty composer edits your last message, like the client
@@ -3172,6 +3176,9 @@ composer :: (ch: *dc.Channel, cs: *Chat_State) {
 					if y + tl.line_h > sc.view_off_target.y + h sc.view_off_target.y = y + tl.line_h - h + (COMPOSER_H - MSG_LINE_H) / 2;
 				}
 			}
+			if res == .Submit && dictation_holds_send(ch) res = .None;
+			if res == .Escape && dictation_escape(ch) res = .None;
+			if dictation.send_now == ch.id res = .Submit;
 			if res == .Changed emoji_autocomplete_close_colon(ch, *cs.editor);
 			// The length limit: 4000 with Nitro, else 2000; the count shows in the last 200 and an over-long send is held.
 			me := dc.user_get(s, s.me);
@@ -3203,7 +3210,7 @@ composer :: (ch: *dc.Channel, cs: *Chat_State) {
 				label(tprint("%##charcount", left), .Medium, 14, ifx left < 0 then T("--text-feedback-critical") else T("--text-muted"), 18);
 				spacer(.X, 4);
 			}
-			voice_message_button(ch);
+			dictation_button(ch);
 			clk := ui.box("clock", .Clickable);
 			clk.semantic_size = .[ui.px(40), ui.px(COMPOSER_H)];
 			clk.layout_axis = .Y;
@@ -3245,7 +3252,7 @@ markdown_text :: (m: *dc.Message, text: string) {
 	message_body(*plain, decrypted = true);
 }
 
-// The composer's "+" menu: Upload a File, Create Thread, Create Poll, each where it's allowed.
+// The composer's "+" menu: Upload a File, Record a Voice Message, Create Thread, Create Poll, each where it's allowed.
 plus_menu: struct { channel: dc.Snowflake; anchor: ui.Rect; };
 
 // Slowmode: seconds between a member's messages here, or 0 when it's off or they bypass it (Manage
@@ -3307,7 +3314,7 @@ composer_plus_menu :: () {
 	}
 	W :: 220.0;
 	thread := (ch.kind == .Guild_Text || ch.kind == .Guild_Announcement) && can_create_thread(ch.id);
-	n := cast(int) can_attach(ch) + cast(int) thread + cast(int) can_send_poll(ch);
+	n := cast(int) can_attach(ch) + cast(int) can_record(ch) + cast(int) thread + cast(int) can_send_poll(ch);
 	if !n {
 		plus_menu.channel = 0;
 		return;
@@ -3318,6 +3325,10 @@ composer_plus_menu :: () {
 	if can_attach(ch) && menu_item("upload", L("Upload a File"), lead = "file-up").clicked {
 		plus_menu.channel = 0;
 		stage_paths(ch.id, pick_files(), "file_picker");
+	}
+	if can_record(ch) && menu_item("voice", L("Record a Voice Message"), lead = "microphone").clicked {
+		plus_menu.channel = 0;
+		record_start(ch);
 	}
 	if thread && menu_item("thread", L("Create Thread"), lead = "thread").clicked {
 		plus_menu.channel = 0;

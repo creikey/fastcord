@@ -134,6 +134,7 @@ voice :: #import "voice";
 #load "view_voice_settings.jai";
 #load "transcribe.jai";
 #load "voice_message.jai";
+#load "dictation.jai";
 #load "youtube.jai";
 #load "views.jai";
 #load "watchdog.jai";

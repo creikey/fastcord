@@ -1,5 +1,5 @@
-// Recording a voice message from the composer (the official client only does this on mobile): the mic button
-// records, the composer becomes a bar with the live waveform and time, Stop ends it for a listen, Send then
+// Recording a voice message from the composer (the official client only does this on mobile): the "+" menu's
+// item records, the composer becomes a bar with the live waveform and time, Stop ends it for a listen, Send then
 // uploads it as voice-message.ogg and posts it with IS_VOICE_MESSAGE. One recording at a time; the mic,
 // the encoder and the file are the worker's, and the UI only polls.
 
@@ -13,8 +13,7 @@ Take_End :: enum u8 { None; Preview; Send; Discard; }
 
 Voice_Take :: struct {
 	channel: dc.Snowflake;
-	in_call: bool; // atomic: a call has the microphone, and hands its sound over (audio.tap_read)
-	holding: bool; // atomic: the worker has the microphone itself
+	mic: Mic_Source;
 	limit: int;   // seconds: VOICE_MESSAGE_MAX_SECONDS, or what fits the upload limit
 	thread: *Thread;
 	quit: bool;   // atomic: stop recording
@@ -26,8 +25,6 @@ Voice_Take :: struct {
 	count: s64;   // atomic: levels written
 	samples: s64; // atomic
 	max_bytes: s64;
-	gain: float32;
-	denoise, agc: bool;
 	fake: bool;   // headless: three seconds of a made-up tone
 	no_mic: bool;
 	ogg: []u8;
@@ -108,11 +105,11 @@ can_record :: (ch: *dc.Channel) -> bool {
 	return !g || !g.roles.count || on_hosted() || dc.has_permission(dc.channel_permissions(store(), ch.id), dc.PERM_SEND_VOICE_MESSAGES);
 }
 
-// The recorder has the microphone itself: a call or the settings page's meter waits for it to let go.
-recording_mic :: () -> bool { return take && take.thread && atomic_load(*take.holding); }
+// A recording or dictation has the microphone itself: a call waits for it to let go.
+recording_mic :: () -> bool { return (take && take.thread && atomic_load(*take.mic.holding)) || (dictation.thread && atomic_load(*dictation.mic.holding)); }
 
 // While this is true a call hears silence from us, whatever the mute button says.
-recording_voice :: () -> bool { return take && take.thread; }
+recording_voice :: () -> bool { return (take && take.thread) || dictation.thread; }
 
 // Back to the conversation the recording is for.
 voice_message_return :: () {
@@ -151,10 +148,10 @@ record_start :: (ch: *dc.Channel) {
 	ensure_audio();
 	take = New(Voice_Take);
 	take.channel = ch.id;
-	take.in_call = call_has_mic();
 	take.max_bytes = channel_upload_limit(ch.id) - 64 * 1024; // Ogg's framing, and encryption's, on top of the packets
 	take.limit = clamp(take.max_bytes / (BITRATE / 8) * 97 / 100, 1, VOICE_MESSAGE_MAX_SECONDS); // 3% for frames over the average
-	take.gain, take.denoise, take.agc = vs.input_volume / 100, vs.noise, vs.agc;
+	dictation_stop();
+	mic_open(*take.mic);
 	take.fake = platform.is_headless();
 	take.thread = dc.spawn(take, record_work);
 }
@@ -178,7 +175,7 @@ voice_message_frame :: () {
 	if !take return;
 	if take.thread {
 		// It goes on in other channels, in the settings, and across joining and leaving calls.
-		atomic_store(*take.in_call, call_has_mic());
+		atomic_store(*take.mic.in_call, call_has_mic());
 		if !thread_is_done(take.thread, ifx take.fake && take.ending then cast(s32) -1 else 0) { app.ui.animating = true; return; }
 		thread_deinit(take.thread);
 		free(take.thread);
@@ -251,12 +248,67 @@ voice_message_bar :: (ch: *dc.Channel, focused: bool) -> bool {
 	return true;
 }
 
-// The composer's microphone button.
-voice_message_button :: (ch: *dc.Channel) {
-	if can_record(ch) && bar_icon("vmic", "microphone", L("Record a Voice Message"), T("--interactive-icon-default")) record_start(ch);
+// The user's microphone, processed as a call's is: the call's copy of it while one has it, else our own.
+Mic_Source :: struct {
+	in_call: bool; // atomic: a call has the microphone, and hands its sound over (audio.tap_read)
+	holding: bool; // atomic: we have the microphone itself
+	tapping: bool; // the rest is the reading thread's
+	waited: int;   // ms without a first sound from the call, which may still be connecting; -1 once it came
+	gain: float32;
+	denoise, agc: bool;
+	proc: voice.Mic_Processing;
+	limiter: audio.Limiter;
 }
 
-#scope_file
+mic_reader: *Mic_Source; // atomic: one at a time
+
+mic_open :: (m: *Mic_Source) {
+	ensure_audio();
+	m.* = .{in_call = call_has_mic(), gain = vs.input_volume / 100, denoise = vs.noise, agc = vs.agc};
+}
+
+// mic_read: the next 20 ms; .None after a short sleep when there is none yet.
+mic_read :: (m: *Mic_Source, pcm: []float32) -> enum { None; Frame; Failed; } {
+	if atomic_load(*mic_reader) != m && !compare_and_swap(*mic_reader, null, m) { sleep_milliseconds(5); return .None; }
+	if atomic_load(*m.in_call) {
+		if m.holding { audio.capture_stop(); atomic_store(*m.holding, false); } // voice_frame waits for this to connect
+		if !m.tapping { audio.tap_start(); m.tapping = true; }
+		if audio.tap_available() < pcm.count {
+			if m.waited >= 10_000 return .Failed;
+			sleep_milliseconds(5);
+			if m.waited >= 0 m.waited += 5;
+			return .None;
+		}
+		m.waited = -1;
+		audio.tap_read(pcm);
+		return .Frame;
+	}
+	if m.tapping { audio.tap_stop(); m.tapping = false; }
+	if !m.holding {
+		if teardown_busy() { sleep_milliseconds(5); return .None; } // a call just left still has the microphone
+		// Claim it, then look again: a call that starts now sees the claim, or we see the call.
+		atomic_store(*m.holding, true);
+		if atomic_load(*m.in_call) { atomic_store(*m.holding, false); return .None; }
+		if !audio.capture_start(false) { atomic_store(*m.holding, false); return .Failed; }
+	}
+	if audio.capture_available() < pcm.count { sleep_milliseconds(5); return .None; }
+	m.waited = -1;
+	audio.capture_read(pcm);
+	voice.mic_process(*m.proc, pcm, false, m.denoise, m.agc);
+	for * pcm it.* *= m.gain;
+	audio.limit(*m.limiter, pcm, 1);
+	return .Frame;
+}
+
+// On the reading thread, at its end.
+mic_close :: (m: *Mic_Source) {
+	if m.holding audio.capture_stop();
+	if m.tapping audio.tap_stop();
+	m.tapping = false;
+	atomic_store(*m.holding, false);
+	voice.mic_processing_free(*m.proc);
+	compare_and_swap(*mic_reader, m, null);
+}
 
 // A dialog's wrapped paragraph.
 para :: (id: string, text: string, color: ui.Color) {
@@ -286,6 +338,8 @@ bar_icon :: (id: string, name: string, tip: string, color: ui.Color) -> bool {
 	icon("i", name, 24, ifx sig.hovering then T("--interactive-icon-hover") else color);
 	return sig.clicked;
 }
+
+#scope_file
 
 // take_send posts the recording; false when it can't go yet, which keeps it.
 take_send :: () -> bool {
@@ -324,19 +378,11 @@ take_free :: () {
 record_work :: (t: *Voice_Take) {
 	FRAME :: voice.SAMPLES_PER_FRAME;
 	defer { reset_temporary_storage(); platform.request_frame(); }
-	tapping := false; // reading the call's microphone; else `holding` our own
-	defer {
-		if t.holding audio.capture_stop();
-		if tapping audio.tap_stop();
-		atomic_store(*t.holding, false);
-	}
+	defer mic_close(*t.mic);
 	enc, err := opus.encoder_create(48000, 1, .VOIP);
 	if err != .None { t.no_mic = true; return; }
 	defer opus.encoder_destroy(enc);
 	opus.encoder_set_bitrate(enc, BITRATE);
-	proc: voice.Mic_Processing;
-	defer voice.mic_processing_free(*proc);
-	limiter: audio.Limiter;
 	packets: [..]u8;
 	sizes: [..]u16;
 	defer { array_free(packets); array_free(sizes); }
@@ -349,42 +395,15 @@ record_work :: (t: *Voice_Take) {
 	pcm: [FRAME]float32;
 	total := 0;
 	power: float32;
-	waited := 0; // ms without sound from the call, which may still be connecting
 	while total < t.limit * 48000 && packets.count < t.max_bytes {
 		if t.fake {
 			if total == 3 * 48000 { while !atomic_load(*t.quit) sleep_milliseconds(1); break; }
 			loud := 0.3 * sin(cast(float32) total / 48000 * PI / 3);
 			for * pcm it.* = loud * sin(cast(float32) (total + it_index) * 440 * TAU / 48000);
-		} else if atomic_load(*t.in_call) {
-			if t.holding { audio.capture_stop(); atomic_store(*t.holding, false); } // voice_frame waits for this to connect
-			if !tapping { audio.tap_start(); tapping = true; }
-			if audio.tap_available() < FRAME {
-				if atomic_load(*t.quit) break;
-				if !total && waited >= 10_000 { t.no_mic = true; break; }
-				sleep_milliseconds(5);
-				waited += 5;
-				continue;
-			}
-			audio.tap_read(pcm);
 		} else {
-			if tapping { audio.tap_stop(); tapping = false; }
-			if !t.holding {
-				if atomic_load(*t.quit) break;
-				if teardown_busy() { sleep_milliseconds(5); continue; } // a call just left still has the microphone
-				// Claim it, then look again: a call that starts now sees the claim, or we see the call.
-				atomic_store(*t.holding, true);
-				if atomic_load(*t.in_call) { atomic_store(*t.holding, false); continue; }
-				if !audio.capture_start(false) { atomic_store(*t.holding, false); t.no_mic = true; break; }
-			}
-			if audio.capture_available() < FRAME {
-				if atomic_load(*t.quit) break;
-				sleep_milliseconds(5);
-				continue;
-			}
-			audio.capture_read(pcm);
-			voice.mic_process(*proc, pcm, false, t.denoise, t.agc);
-			for * pcm it.* *= t.gain;
-			audio.limit(*limiter, pcm, 1);
+			got := mic_read(*t.mic, pcm);
+			if got == .None { if atomic_load(*t.quit) break; continue; }
+			if got == .Failed { t.no_mic = true; break; }
 		}
 		encode();
 		for pcm power += it * it;

@@ -89,6 +89,41 @@ main :: () {
         check(told == 1, "% not-recordable notes, want 1", told);
         for string.["my fellow americans", "ask not what your country can do for you", "what you can do for your country"]
             check(contains(got, it), "the transcript lacks \"%\"", it);
+
+        // Dictation: the same speech in real time, with drafts before each utterance's final words.
+        stt.dictate_start();
+        mono: [960]float32;
+        ids_done: s64;
+        drafts, finals, first_draft_ms: int;
+        reset(*text);
+        dictate_poll :: () #expand {
+            out: [..]stt.Dictated;
+            stt.dictate_take(*out);
+            for out {
+                check(it.id > ids_done, "words for utterance % after it was done", it.id);
+                if it.final { ids_done = it.id; finals += 1; append(*text, it.text); append(*text, " "); }
+                else { drafts += 1; if !first_draft_ms first_draft_ms = to_milliseconds(current_time_monotonic() - start); print("  draft: %\n", it.text); }
+            }
+        }
+        start = current_time_monotonic();
+        i = 0;
+        while i < pcm.count {
+            for f: 0..959 mono[f] = ifx i + f / 3 < pcm.count then pcm[i + f / 3] else 0;
+            stt.dictate_feed(mono);
+            i += 320;
+            due := start + milliseconds_to_apollo(i / 16);
+            while current_time_monotonic() < due sleep_milliseconds(1);
+            dictate_poll();
+        }
+        stt.dictate_stop();
+        stopped := current_time_monotonic();
+        while stt.dictate_busy() && to_float64_seconds(current_time_monotonic() - stopped) < 30 { dictate_poll(); sleep_milliseconds(5); }
+        dictate_poll();
+        got = to_lower_copy(builder_to_string(*text));
+        print("dictated: %\n% drafts, the first after % ms; % finals, the last % ms after the end\n", got, drafts, first_draft_ms, finals, to_milliseconds(current_time_monotonic() - stopped));
+        check(drafts >= 2, "% drafts", drafts);
+        for string.["fellow americans", "what your country can do for you", "what you can do for your country"]
+            check(contains(got, it), "the dictation lacks \"%\"", it);
     }
     if failed { print("% failed\n", failed); exit(1); }
     print("ok\n");

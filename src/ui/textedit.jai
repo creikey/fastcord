@@ -249,6 +249,80 @@ editor_mouse_drag :: (e: *Editor, tl: *Text_Layout, p: Vec2) {
 	}
 }
 
+// Text another source keeps rewriting (dictation's words, while they may still change) inside an editor the
+// user goes on typing in. live_begin opens it at the caret as one undo step, live_write rewrites it, and
+// live_follow, once a frame, moves it with the user's edits.
+Live_Range :: struct {
+	a, b: int;    // the live text is buf[a:b]
+	open: bool;
+	seen: string; // heap: the editor as live_write or live_follow last left it
+	seen_caret, seen_mark: int;
+}
+
+Live_Change :: enum u8 {
+	None;
+	Moved;  // the caret or the text around the range changed
+	Broken; // the live text itself was edited: it is the user's now, and the range is closed
+}
+
+live_begin :: (r: *Live_Range, e: *Editor) {
+	snapshot(e, .Other);
+	e.coalesce = .None;
+	a, b := editor_sel(e);
+	if a != b replace_range(e, a, b, "");
+	r.a, r.b, r.open = a, a, true;
+	live_see(r, e);
+}
+
+// s with a space put between it and a word it would touch.
+live_write :: (r: *Live_Range, e: *Editor, s: string) {
+	text := editor_text(e);
+	before := r.a > 0 && !is_space(text[r.a - 1]) && !contains("([{\"'*_~|`/", slice(text, r.a - 1, 1));
+	after := r.b < text.count && !is_space(text[r.b]) && !contains(".,;:!?)]}\"'*_~|`/", slice(text, r.b, 1));
+	t := ifx s then tprint("%1%2%3", ifx before then " " else "", s, ifx after then " " else "") else "";
+	end := r.a + t.count;
+	place :: (r: *Live_Range, end: int, at: int) -> int { return ifx at >= r.b then at - r.b + end else ifx at > r.a then end else at; }
+	caret, mark := place(r, end, e.caret), place(r, end, e.mark);
+	replace_range(e, r.a, r.b, t);
+	e.caret, e.mark = caret, mark;
+	r.b = end;
+	live_see(r, e);
+}
+
+live_follow :: (r: *Live_Range, e: *Editor) -> Live_Change {
+	new := editor_text(e);
+	if new == r.seen {
+		if e.caret == r.seen_caret && e.mark == r.seen_mark return .None;
+		live_see(r, e);
+		return .Moved;
+	}
+	// The edit replaced old[p:o] with new[p:n]. It can't start after either caret, which settles where a
+	// letter typed beside its like went.
+	old := r.seen;
+	p, o, n := 0, old.count, new.count;
+	most := min(old.count, new.count, min(r.seen_caret, r.seen_mark), min(e.caret, e.mark));
+	while p < most && old[p] == new[p] p += 1;
+	while o > p && n > p && old[o - 1] == new[n - 1] { o -= 1; n -= 1; }
+	result := Live_Change.Moved;
+	if r.open {
+		if o <= r.a && !(p == r.b && r.a == r.b) { r.a += n - o; r.b += n - o; }
+		else if p < r.b { r.open = false; result = .Broken; }
+	}
+	live_see(r, e);
+	return result;
+}
+
+live_end :: (r: *Live_Range) {
+	free(r.seen);
+	r.* = .{};
+}
+
+live_see :: (r: *Live_Range, e: *Editor) {
+	free(r.seen);
+	r.seen = copy_string(editor_text(e));
+	r.seen_caret, r.seen_mark = e.caret, e.mark;
+}
+
 #scope_module
 
 snapshot :: (e: *Editor, kind: Edit_Kind) {
