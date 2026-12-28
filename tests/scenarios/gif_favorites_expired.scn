@@ -1,0 +1,15 @@
+# Open the picker's Favorites when it holds an uploaded GIF whose link has expired
+# (gif_favorite_upload.scn, at least two days before), then send that GIF.
+include _open_test_channel.scn
+mark open_gif_picker
+click [aria-label="Open GIF picker"]
+wait_for input[placeholder="Search Klipy"]
+settle 1500
+mark open_favorites
+click [class*="categoryFadeBlurple"]
+wait 2500
+settle 2500
+mark send_gif
+click [class*="results__"] [class*="gif__"]
+wait_gw MESSAGE_CREATE 20000
+settle 2500

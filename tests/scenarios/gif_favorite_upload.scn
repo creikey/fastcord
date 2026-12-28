@@ -1,0 +1,17 @@
+# Upload a GIF and add it to the favourites with its star. Run gif_favorites_expired.scn at least two days
+# later: by then the signature in the favourite's link has expired.
+# The star's selectors are from memory: check them in the client on the first run.
+include _open_test_channel.scn
+mark upload_gif
+upload input.file-input[type="file"] | tests/scenarios/assets/dance.gif
+wait 1500
+click div[role="textbox"][aria-label^="Message "]
+key Enter
+wait_gw MESSAGE_CREATE 30000
+settle 3000
+mark favorite_gif
+hover li[id^="chat-messages-"]:last-of-type div[class*="imageWrapper"]
+wait_for [aria-label="Add to Favorites"]
+click [aria-label="Add to Favorites"]
+# FrecencyUserSettings are written after a delay.
+settle 15000
