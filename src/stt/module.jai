@@ -197,6 +197,13 @@ append_file :: (path: string, text: string) {
     locks.cond_signal(*S.cond);
 }
 
+// call_threads: how many threads a call's next utterance runs on, with waiting more queued behind it. Whisper
+// costs the same for a word as for 30 s, so max threads on each remark is a burst of half the CPU all through
+// a call. One thread keeps up with most calls and spends less CPU in all; a queue gets more.
+call_threads :: (waiting: int, max_threads: int) -> int {
+    return min(max_threads, ifx waiting < 3 then 1 else ifx waiting < 10 then 2 else max_threads);
+}
+
 // clean_text: the model's text as valid UTF-8 with control characters and runs of spaces dropped, trimmed;
 // "" when it is only a non-speech tag like "[BLANK_AUDIO]" or "(music)".
 clean_text :: (s: string, allocator := temp) -> string {
@@ -457,6 +464,7 @@ worker :: (th: *Thread) -> s64 {
         drafted = kind == .Draft;
         has_job := kind != .None;
         want_path, want_kind, threads := copy_string(S.want_path,, temp), S.want_kind, S.threads;
+        if kind == .Call && !S.dict.on threads = call_threads(S.queue.count, threads); // dictation waits for this run
         lang := ifx S.english_only then "en" else "auto";
         idle := !has_job && !writes.count;
         if idle && !S.active && !S.dict.on && now >= S.dict.warm_until_ms && ctx {

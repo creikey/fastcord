@@ -23,6 +23,10 @@ in a real call. Transcripts are still plain files; encryption at rest is designe
 
   Whisper pads every chunk to 30 s, so its cost per utterance is fixed: turbo can't keep up with one
   speaker, and was dropped. Parakeet's cost follows the audio's length.
+- **Threads:** a call's utterances run on 1 thread, 2 once 3 wait and 4 once 10 do (`call_threads`); 4 each
+  time was a burst of half an 8-core CPU after every remark. On an 8-core desktop base.en takes 4.3 s on 1
+  thread and 1.5-2 s on 4, for 4.3 and 6 s of CPU time. Shrinking Whisper's window (`audio_ctx`) to the
+  utterance is cheaper still, but garbled clips under 3 s and sent one into a repeat loop, so it isn't done.
 - **Segmenter:** each speaker's 48 kHz frames go through a 48-tap low-pass to 16 kHz mono, and are cut
   into utterances at 700 ms of quiet, a 400 ms gap in frames, or 28 s. Under 300 ms of speech is
   dropped. Past 10 minutes of queued audio, new utterances are dropped and the pane says how much.

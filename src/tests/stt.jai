@@ -44,6 +44,13 @@ main :: () {
         check(got == it.out, "clean_text(\"%\") = \"%\", want \"%\"", it.in, got, it.out);
     }
 
+    for int.[0, 2, 3, 9, 10, 500] {
+        want := int.[1, 1, 2, 2, 4, 4][it_index];
+        got := stt.call_threads(it, 4);
+        check(got == want, "call_threads(%, 4) = %, want %", it, got, want);
+    }
+    check(stt.call_threads(500, 1) == 1, "call_threads went over its maximum");
+
     path := "build/stt_models/ggml-base.en-q5_1.bin";
     env := getenv("FASTCORD_STT_MODEL");
     if env path = to_string(env);
