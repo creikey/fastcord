@@ -290,9 +290,9 @@ voice_settings_page :: () {
 							spacer(.Y, 20);
 							section_title(ifx input then L("INPUT VOLUME") else L("OUTPUT VOLUME"));
 							if input {
-								slider("invol", *vs.input_volume, 0, 400, voice_half(), percent(vs.input_volume));
+								gain_slider("invol", *vs.input_volume, voice_half());
 							} else {
-								slider("outvol", *vs.output_volume, 0, 400, voice_half(), percent(vs.output_volume));
+								gain_slider("outvol", *vs.output_volume, voice_half());
 							}
 						}
 						if input spacer(ifx voice_stacked() then .Y else .X, 20);
@@ -480,7 +480,15 @@ menu_volume :: (title: string, t: *Table(dc.Snowflake, float32), uid: dc.Snowfla
 	spacer(.X, 16);
 	vp := table_find_pointer(t, uid);
 	vol := ifx vp then vp.* else 100.0;
-	if slider("uvol", *vol, 0, 400, w - 32, percent(vol)) table_set(t, uid, vol);
+	if gain_slider("uvol", *vol, w - 32) table_set(t, uid, vol);
+}
+
+// gain_slider: a 0-400 % gain on the media volume_slider's cubic curve (100 % at 63 % of the track).
+gain_slider :: (id: string, value: *float32, w: float32) -> bool {
+	pos := pow(value.* / 400, 1.0 / 3);
+	if !slider(id, *pos, 0, 1, w, percent(value.*)) return false;
+	value.* = pos * pos * pos * 400;
+	return true;
 }
 
 // Headless runs (UI scripts, the control sweep) list fixed devices instead of

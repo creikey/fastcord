@@ -714,9 +714,7 @@ video_player :: (key: dc.Snowflake, url: string, poster: string, w: float32, h: 
 		{ ui.parent(vg); defer ui.pop_parent();
 			if video_button("mute", ifx video_muted || video_volume == 0 then "speaker-slash" else "voice-normal", ifx video_muted then L("Unmute") else L("Mute"), bs) video_volume_set(ifx video_volume == 0 then 1 else video_volume, !video_muted);
 			if (w >= 400 || ui.contains(vg.rect, app.ui.mouse)) && w - fixed - (ifx show_time then 94 else 0) >= 72 {
-				// 0-400% (the client stops at 100%); the mixer's limiter keeps the boost from clipping
-				v := slider("vs", ifx video_muted then 0 else video_volume / 4, ui.px(64));
-				if v >= 0 video_volume_set(v * 4, v == 0);
+				volume_slider();
 				spacer(.X, 8);
 			}
 		}
@@ -793,6 +791,14 @@ slider :: (id: string, frac: float32, size: ui.Size) -> float32 {
 	fill.style.radius = all4(3);
 	if !(sig.pressed || sig.dragging) || tw <= 0 return -1;
 	return clamp((app.ui.mouse.x - track.rect.x0) / tw, 0, 1);
+}
+
+// The shared media volume's slider: 0-400% (the client stops at 100%); the mixer's limiter keeps the
+// boost from clipping. Loudness is heard roughly logarithmically, so the gain is the position cubed:
+// 100% is at 63% of the track, 10% at 29%.
+volume_slider :: () {
+	v := slider("vs", ifx video_muted then 0 else pow(video_volume / 4, 1.0 / 3), ui.px(64));
+	if v >= 0 video_volume_set(v * v * v * 4, v == 0);
 }
 
 // One volume for every video, like the client's single media volume.
@@ -935,8 +941,7 @@ audio_attachment :: (a: *dc.Attachment, w: float32) {
 			if seek >= 0 && playing && ip.player && dur > 0 media.player_seek(ip.player, cast(float64) seek * dur);
 			spacer(.X, 8);
 			if ui.contains(tr.rect, app.ui.mouse) {
-				v := slider("vs", ifx video_muted then 0 else video_volume / 4, ui.px(64));
-				if v >= 0 video_volume_set(v * 4, v == 0);
+				volume_slider();
 				spacer(.X, 4);
 			}
 			mb := ui.box("mute", .Clickable);

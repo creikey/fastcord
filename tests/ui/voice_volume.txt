@@ -1,0 +1,17 @@
+# Settings > Voice & Video: the volume sliders follow a cubic curve, so the middle of the 0-400% track is
+# 50% (a linear one read 200%), and the last pixel but one is 396%.
+wait 5
+click 338 683
+wait 20
+click_text "Voice & Video"
+wait 20
+click 493 241
+wait 5
+expect_visible "50%"
+click 833 241
+wait 5
+expect_visible "50%"
+shot build/ui-voice_volume_half.png
+click 992 241
+wait 5
+expect_visible "396%"
