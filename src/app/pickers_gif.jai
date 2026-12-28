@@ -67,6 +67,7 @@ gv: Gif_View;
 
 gif_picker_on_show :: () {
 	gif_related_update();
+	gif_favorites_load();
 	if gv.requested return;
 	gv.requested = true;
 	if expr_client() dc.gifs_trending(expr_client());
@@ -419,26 +420,8 @@ gif_results :: (list: *ui.Box, view: ui.Rect, cols: int, col_w: float32) {
 			} else if it.src {
 				gifv_paint(cell, it.preview, gif_https(it.src), col_w, p.h);
 			}
-			// the favourite star, top right on hover (always on a favourite): toggles it
-			fav := gif_favorite_index(it.url) >= 0 && !array_find(gv.unstarred, it.url);
-			star_clicked := false;
-			if sig.hovering || ui.mouse_over(cell) {
-				ui.parent(cell); defer ui.pop_parent();
-				st := ui.box("star", .Clickable | .Floating_X | .Floating_Y | .Draw_Background | .Hot_Animation);
-				st.semantic_size = .[ui.px(28), ui.px(28)];
-				st.fixed_pos = .{col_w - 32, 4};
-				st.style.radius = all4(6);
-				st.style.bg = .{0, 0, 0, 0.5};
-				st.style.bg_hot = .{0, 0, 0, 0.7};
-				ssig := ui.signal(st);
-				star_clicked = ssig.clicked;
-				if ssig.hovering tooltip_below(ifx fav then L("Remove from Favorites") else L("Add to Favorites"), st.rect);
-				ui.parent(st); defer ui.pop_parent();
-				ic := icon("i", "star", 18, ifx fav then ui.Color.{0xf0 / 255.0, 0xb2 / 255.0, 0x32 / 255.0, 1} else .{1, 1, 1, 0.9}, .Floating_X | .Floating_Y);
-				ic.fixed_pos = .{5, 5};
-			}
-			if star_clicked gif_favorite_toggle(it, fav);
-			else if sig.clicked gif_select(it, (app.ui_mods & .Shift) != 0);
+			if sig.clicked gif_select(it, (app.ui_mods & .Shift) != 0);
+			gif_star(cell, .{col_w - 32, 4}, it); // last: a toggle can edit the list it points into
 		}
 		if footer && items.count > 0 {
 			f := ui.box("footer", .Floating_X | .Floating_Y);
@@ -574,26 +557,110 @@ gif_words :: (out: *[..]string, s: string) {
 
 #scope_export
 
+// The favourite star over a GIF: at pos in cell while the mouse is over it, or always. A click toggles it.
+// Not on a GIF Discord's client couldn't load (an encrypted DM's file, a hosted server's upload).
+gif_star :: (cell: *ui.Box, pos: Vector2, g: Gif_Item, always := false) {
+	if !always && !ui.mouse_over(cell) return;
+	c := expr_client();
+	host, _, ok := dc.split_url(gif_https(g.src));
+	if !ok || !begins_with(g.url, "https://") || (on_hosted() && !c) || (c && !dc.media_host_ok(c, host)) return;
+	if !gif_favorites_ready() && frecency.gifs_asked != c.store.me {
+		frecency.gifs_asked = c.store.me;
+		gif_favorites_load();
+	}
+	fav := gif_waiting_index(g.url) >= 0 || (gif_favorites_ready() && gif_favorite_index(g.url) >= 0 && !array_find(gv.unstarred, g.url));
+	ui.parent(cell); defer ui.pop_parent();
+	ui.id_scope(cell.key); defer ui.pop_seed();
+	st := ui.box("star", .Clickable | .Floating_X | .Floating_Y | .Draw_Background | .Hot_Animation);
+	st.semantic_size = .[ui.px(28), ui.px(28)];
+	st.fixed_pos = pos;
+	st.style.radius = all4(6);
+	st.style.bg = .{0, 0, 0, 0.5};
+	st.style.bg_hot = .{0, 0, 0, 0.7};
+	sig := ui.signal(st);
+	if sig.hovering tooltip_below(ifx fav then L("Remove from Favorites") else L("Add to Favorites"), st.rect);
+	{ ui.parent(st); defer ui.pop_parent();
+		ic := icon("i", "star", 18, ifx fav then ui.Color.{0xf0 / 255.0, 0xb2 / 255.0, 0x32 / 255.0, 1} else .{1, 1, 1, 0.9}, .Floating_X | .Floating_Y);
+		ic.fixed_pos = .{5, 5};
+	}
+	if sig.clicked gif_favorite_toggle(g, fav);
+}
+
+// Whether favorite_gifs is the current account's loaded list. A write sends the whole list, so one made
+// before this would erase the favourites it lacks. Offline runs have only the local list.
+gif_favorites_ready :: () -> bool {
+	c := expr_client();
+	return !c || (c.store.frecency.loaded && frecency.gifs_owner == c.store.me);
+}
+
+gif_favorites_load :: () {
+	c := expr_client();
+	if !gif_favorites_ready() dc.frecency_settings_fetch(c);
+}
+
+gif_favorites_save :: () {
+	c := expr_client();
+	if c && gif_favorites_ready() dc.gif_favorites_write(c, frecency.favorite_gifs);
+}
+
+// An upload's link is signed anew each day, so its query is no part of which GIF it is.
+gif_same :: (a: string, b: string) -> bool {
+	if a == b return true;
+	qa, qb := find_index_from_left(a, #char "?"), find_index_from_left(b, #char "?");
+	if qa < 0 && qb < 0 return false;
+	pa, pb := a, b;
+	if qa >= 0 pa.count = qa;
+	if qb >= 0 pb.count = qb;
+	return pa == pb && is_discord_media(a);
+}
+
 gif_favorite_index :: (url: string) -> int {
-	for frecency.favorite_gifs if it.url == url return it_index;
+	for frecency.favorite_gifs if gif_same(it.url, url) return it_index;
+	return -1;
+}
+
+gif_waiting_index :: (url: string) -> int {
+	for frecency.gifs_waiting if gif_same(it.url, url) return it_index;
 	return -1;
 }
 
 // A star click: add to the front, or remove; in the Favorites view an emptied star keeps the GIF in
 // place until the view is left, so a second click undoes it with nothing written.
 gif_favorite_toggle :: (g: Gif_Item, fav: bool) {
-	if gv.kind == .Favorites && fav { array_add(*gv.unstarred, copy_string(g.url)); return; }
+	new := dc.Favorite_Gif.{url = g.url, src = g.src, format = ifx gif_is_video(g.src) then 2 else 1, width = g.width, height = g.height};
+	if !gif_favorites_ready() {
+		if fav {
+			i := gif_waiting_index(g.url);
+			free(frecency.gifs_waiting[i].url);
+			free(frecency.gifs_waiting[i].src);
+			array_ordered_remove_by_index(*frecency.gifs_waiting, i);
+			return;
+		}
+		new.url, new.src = copy_string(g.url), copy_string(g.src);
+		array_add(*frecency.gifs_waiting, new);
+		gif_favorites_load();
+		return;
+	}
+	if gv.kind == .Favorites && picker_is_open() && pk.tab == .Gif && fav { array_add(*gv.unstarred, copy_string(g.url)); return; }
 	for gv.unstarred if it == g.url { free(it); remove it; return; } // starred back before leaving
 	if fav {
 		i := gif_favorite_index(g.url);
 		if i >= 0 array_ordered_remove_by_index(*frecency.favorite_gifs, i);
-	} else {
-		order := 0;
-		for frecency.favorite_gifs order = max(order, it.order);
-		video := ends_with(g.src, ".mp4") || ends_with(g.src, ".webm") || contains(g.src, ".mp4?") || contains(g.src, ".webm?");
-		array_insert_at(*frecency.favorite_gifs, .{url = copy_string(g.url), src = copy_string(g.src), format = ifx video then 2 else 1, width = g.width, height = g.height, order = order + 1}, 0);
+	} else gif_favorite_add(new);
+	gif_favorites_save();
+}
+
+// The list has loaded: the GIFs starred before then join it.
+gif_waiting_flush :: () {
+	if !frecency.gifs_waiting return;
+	added := false;
+	for frecency.gifs_waiting {
+		if gif_favorite_index(it.url) < 0 { gif_favorite_add(it); added = true; }
+		free(it.url);
+		free(it.src);
 	}
-	if app.client dc.gif_favorites_write(app.client, frecency.favorite_gifs);
+	array_reset(*frecency.gifs_waiting);
+	if added gif_favorites_save();
 }
 
 // Leaving the Favorites view (or closing the picker): the emptied stars' GIFs go, in one write.
@@ -605,8 +672,20 @@ gif_unstar_flush :: () {
 		free(u);
 	}
 	array_reset(*gv.unstarred);
-	if app.client dc.gif_favorites_write(app.client, frecency.favorite_gifs);
+	gif_favorites_save();
 }
+
+#scope_file
+
+gif_favorite_add :: (g: dc.Favorite_Gif) {
+	new := g;
+	new.url, new.src = copy_string(g.url), copy_string(g.src);
+	for frecency.favorite_gifs new.order = max(new.order, it.order);
+	new.order += 1;
+	array_insert_at(*frecency.favorite_gifs, new, 0);
+}
+
+#scope_export
 
 // The client's onSelectGIF (chunk "n_"): shift-click inserts the url into the
 // composer, otherwise the url is sent as its own message; then POST /gifs/select,

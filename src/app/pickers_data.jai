@@ -134,6 +134,9 @@ Frecency :: struct {
 	skin_tone: int; // 0 = default yellow, 1..5
 	loaded_server: bool;
 	remote_seen: int; // the store's frecency.remote this was last merged with
+	gifs_owner: dc.Snowflake; // the account favorite_gifs were loaded from
+	gifs_asked: dc.Snowflake; // the account they were last asked for by a hover
+	gifs_waiting: [..]dc.Favorite_Gif; // starred before the list loaded (owned url and src); added when it does
 }
 
 frecency: Frecency;
@@ -295,16 +298,18 @@ frecency_snapshot :: () -> Persisted_Expressions { // in temp
 }
 
 // Merge GET /users/@me/settings-proto/2 into the local tables (max of counts, union of uses). Another
-// device's update (remote) replaces the favourites, so removals there show here.
-frecency_merge_server :: (fs: dc.Frecency_Settings, remote := false) {
+// device's update (remote) replaces the favourites, so removals there show here. The GIFs are always
+// replaced: a write sends the whole list, so it must hold only this account's (me).
+frecency_merge_server :: (fs: dc.Frecency_Settings, me: dc.Snowflake, remote := false) {
 	frecency.loaded_server = true;
 	if remote {
 		for frecency.favorite_emojis free(it);
-		for frecency.favorite_gifs { free(it.url); free(it.src); }
 		array_reset_keeping_memory(*frecency.favorite_emojis);
 		array_reset_keeping_memory(*frecency.favorite_stickers);
-		array_reset_keeping_memory(*frecency.favorite_gifs);
 	}
+	for frecency.favorite_gifs { free(it.url); free(it.src); }
+	array_reset_keeping_memory(*frecency.favorite_gifs);
+	frecency.gifs_owner = me;
 	merge :: (m: *Table(string, Frec_Entry), items: []dc.Frecency_Item) {
 		for items {
 			e := table_find_pointer(m, it.key);
@@ -327,6 +332,7 @@ frecency_merge_server :: (fs: dc.Frecency_Settings, remote := false) {
 		array_add(*frecency.favorite_gifs, g);
 	}
 	quick_sort(frecency.favorite_gifs, (a: dc.Favorite_Gif, b: dc.Favorite_Gif) -> int { return b.order - a.order; });
+	gif_waiting_flush();
 }
 
 #scope_file

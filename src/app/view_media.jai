@@ -198,6 +198,7 @@ attachments_view :: (m: *dc.Message, max_w: float32 = 400) {
 			dragged := drag_out_gesture(sig, a.url, a.filename);
 			if sig.clicked && !dragged open_viewer(ifx a.proxy_url then a.proxy_url else a.url, .{a.width, a.height}, link = a.url, msg = m.id, preview = shown);
 			if sig.right_clicked && !begins_with(a.url, E2E_URL) media_menu_open(a.url, a.url);
+			attachment_star(img, a);
 			if a.description {
 				ui.parent(img);
 				alt := row("alt", .Draw_Background | .Floating_X | .Floating_Y);
@@ -552,6 +553,7 @@ attachment_mosaic :: (m: *dc.Message, idx: []int, gw: float32) {
 		dragged := drag_out_gesture(sig, a.url, a.filename);
 		if sig.clicked && !dragged open_viewer(ifx a.proxy_url then a.proxy_url else a.url, .{a.width, a.height}, link = a.url, msg = m.id, preview = shown);
 		if sig.right_clicked media_menu_open(a.url, a.url);
+		attachment_star(img, a);
 	}
 	n := min(idx.count, 10);
 	box := ui.box("mosaic");
@@ -591,6 +593,11 @@ attachment_mosaic :: (m: *dc.Message, idx: []int, gw: float32) {
 		}
 	}
 }
+// A chat GIF's star goes top left: the message's hover toolbar covers the top right.
+attachment_star :: (img: *ui.Box, a: *dc.Attachment) {
+	if a.content_type == "image/gif" || url_ext(a.url) == "gif" gif_star(img, .{4, 4}, .{url = a.url, src = ifx a.proxy_url then a.proxy_url else a.url, width = a.width, height = a.height});
+}
+
 is_spoiler :: (a: *dc.Attachment) -> bool { return begins_with(a.filename, "SPOILER_") || (a.flags & 8) != 0; }
 
 // A spoilered attachment: the image blurred (url "" for a file: a plain box) under a "SPOILER" pill until
@@ -1003,6 +1010,7 @@ embeds_view :: (m: *dc.Message, max_w: float32 = 400) {
 			if sig.clicked open_viewer(url, .{cast(int) w, cast(int) h}, video, e.url, m.id);
 			// the client's image items need an <img>: a GIFV video gets the link items only
 			if sig.right_clicked media_menu_open(e.url, ifx video then "" else url);
+			if video || url_ext(url) == "gif" gif_star(img, .{4, 4}, .{url = e.url, src = ifx video then video else url, width = cast(int) w, height = cast(int) h});
 			spacer(.Y, 4);
 			continue;
 		}
@@ -1525,6 +1533,9 @@ image_viewer :: () {
 		ob.style.text_color = ifx obs.hovering then ui.Color.{1, 1, 1, 1} else .{1, 1, 1, 0.7};
 		ob.hover_cursor = .Pointer;
 		if obs.clicked open_url(viewer_link);
+		// at the unzoomed image's corner, so zooming leaves it on screen
+		if viewer_msg && (viewer_video || url_ext(viewer_url) == "gif") gif_star(scrim, .{(app.ui.window.x + w * sc) / 2 - 36, (app.ui.window.y - h * sc) / 2 + 8},
+			.{url = viewer_link, src = ifx viewer_video then viewer_video else viewer_url, width = viewer_size.x, height = viewer_size.y}, always = true);
 		if cur >= 0 && items.count > 1 {
 			for dir: int.[-1, 1] {
 				b := ui.box(ifx dir < 0 then "prev" else "next", .Clickable | .Draw_Background | .Floating_X | .Floating_Y | .Hot_Animation);
@@ -1810,10 +1821,12 @@ url_ext :: (u: string) -> string {
 	return to_lower_copy(slice(p, dot + 1, p.count - dot - 1),, temp);
 }
 
+#scope_export
 is_discord_media :: (u: string) -> bool {
 	h := url_host(u);
 	return h == "cdn.discordapp.com" || h == "media.discordapp.net" || (begins_with(h, "images-ext-") && ends_with(h, ".discordapp.net"));
 }
+#scope_file
 
 close_viewer :: () {
 	free(viewer_url);

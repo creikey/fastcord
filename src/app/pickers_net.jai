@@ -31,13 +31,13 @@ pickers_poll :: () {
 	if app.discord != null && app.discord.store.frecency.remote != frecency.remote_seen {
 		frecency.remote_seen = app.discord.store.frecency.remote;
 		fs, ok := dc.frecency_settings_decode(app.discord.store.frecency.proto, temp);
-		if ok frecency_merge_server(fs, remote = true);
+		if ok frecency_merge_server(fs, app.discord.store.me, remote = true);
 	}
 	for c: (*dc.Client).[app.client, app.discord] {
 		if c == null || (it_index == 1 && c == app.client) continue;
 		for * r: dc.expr_take(c) {
 			defer dc.expr_result_free(c, r);
-			pickers_result(r);
+			pickers_result(r, c.store.me);
 		}
 	}
 }
@@ -48,23 +48,29 @@ pickers_offline :: (op: dc.Expr_Op, name: string) {
 	if !ok return;
 	body, err := etf.from_json(cast(string) data,, temp);
 	r := dc.Expr_Result.{op = op, ok = err == .None, status = 200, body = body};
-	pickers_result(*r);
+	pickers_result(*r, 0);
 }
 
 #scope_file
 
-pickers_result :: (r: *dc.Expr_Result) {
+pickers_result :: (r: *dc.Expr_Result, me: dc.Snowflake) {
 	if r.op == {
 	case .Frecency;
-		sp := ifx r.ok then dc.fstr(dc.vmap(r.body), "settings") else "";
-		if sp != "" {
-			fs, ok := dc.frecency_settings_decode(sp, temp);
+		if !r.ok && frecency.gifs_waiting {
+			for frecency.gifs_waiting { free(it.url); free(it.src); }
+			array_reset(*frecency.gifs_waiting);
+			toast_show(L("Something went wrong. Try again."), false);
+		}
+		if r.ok {
+			sp := dc.fstr(dc.vmap(r.body), "settings");
+			fs: dc.Frecency_Settings;
+			ok := true; // "" is an account with none saved yet
+			if sp fs, ok = dc.frecency_settings_decode(sp, temp);
 			if ok {
-				frecency_merge_server(fs);
+				frecency_merge_server(fs, me);
 				if pickers_debug() print("[pickers] frecency: % emoji, % reaction, % sticker, % fav emoji, % fav gifs\n", fs.emoji.count, fs.emoji_reaction.count, fs.sticker.count, fs.favorite_emojis.count, fs.favorite_gifs.count, to_standard_error = true);
 			}
 		}
-		frecency.loaded_server = true;
 	case .Gif_Trending; #through;
 	case .Gif_Trending_Gifs; #through;
 	case .Gif_Search; #through;

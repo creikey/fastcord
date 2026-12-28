@@ -1,0 +1,38 @@
+# A GIF attachment and a GIFV embed in chat show a star on hover, and so does the viewer: it adds the GIF
+# to Favorites (the picker's front-page tile), and a second click takes it out.
+wait 20
+move 520 340
+wait 5
+click 465 326
+wait 5
+expect_not_visible "Open in Browser"
+shot build/ui-media_gif_star.png
+key g cmd
+wait 20
+expect_visible "Favorites"
+key g cmd
+wait 30
+# the viewer's star, on the same GIF, is lit: a click removes it
+click 520 340
+wait 40
+expect_visible "Open in Browser"
+shot build/ui-media_gif_star_viewer.png
+click 1010 90
+wait 5
+expect_visible "Open in Browser"
+key escape
+wait 20
+key g cmd
+wait 20
+expect_not_visible "Favorites"
+key g cmd
+wait 30
+# the GIFV embed's
+move 600 520
+wait 5
+click 465 454
+wait 5
+shot build/ui-media_gif_star_embed.png
+key g cmd
+wait 20
+expect_visible "Favorites"

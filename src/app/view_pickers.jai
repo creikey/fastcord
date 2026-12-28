@@ -139,6 +139,7 @@ picker_open :: (mode: Picker_Mode, tab: Picker_Tab, channel_id: dc.Snowflake, me
 	pk.search_focus = true;
 	picker_set_tab(tab);
 	for * pk.search ui.editor_set_text(it, "");
+	gif_picker_query_changed(); // the last search's results go with its text
 	emoji_picker_reset();
 	if !pk.opened_once {
 		pk.opened_once = true;

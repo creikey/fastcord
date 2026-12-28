@@ -1,0 +1,15 @@
+# The GIF picker always opens with an empty box; after a search, on its front page too.
+wait 20
+key g cmd
+wait 20
+expect_visible "Trending GIFs"
+type wave
+wait 30
+expect_input "wave"
+expect_not_visible "Trending GIFs"
+key g cmd
+wait 30
+key g cmd
+wait 20
+expect_input ""
+expect_visible "Trending GIFs"
