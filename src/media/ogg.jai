@@ -34,7 +34,8 @@ ogg_opus_write :: (packets: []u8, sizes: []u16, samples: s64, serial: u32) -> []
 	head := u8.[#char "O", #char "p", #char "u", #char "s", #char "H", #char "e", #char "a", #char "d", 1, 1,
 		OPUS_PRE_SKIP & 0xff, OPUS_PRE_SKIP >> 8, 0x80, 0xbb, 0, 0, 0, 0, 0]; // version, channels, pre-skip, rate, gain, mapping
 	ogg_page(*out, 2, 0, serial, 0, .[cast(u8) head.count], head);
-	tags := "OpusTags\x08\0\0\0fastcord\0\0\0\0";
+	// The official desktop client's: anyone who downloads the file can read them.
+	tags := "OpusTags\x17\0\0\0Opus provided by WebRTC\x01\0\0\0\x16\0\0\0ENCODER=Discord Client";
 	ogg_page(*out, 0, 0, serial, 1, .[cast(u8) tags.count], cast([]u8) tags);
 	seq: u32 = 2;
 	granule, at, start: s64;

@@ -1,0 +1,24 @@
+# Record two voice messages with the official client and send them, one straight from recording and one after a listen.
+# It records the real microphone: play something steady near it. Alt+R (Windows, Linux) does nothing unless
+# the account is in the experiment 2026-09-desktop-voice-message-recording.
+# Never run yet: the Send and Stop labels are guesses.
+include _open_test_channel.scn
+mark record_voice_message
+key r alt
+wait_for div[role="group"] [aria-label^="Send"] 15000
+wait 4000
+mark send_voice_message
+click_last div[role="group"] [aria-label^="Send"]
+wait_gw MESSAGE_CREATE 30000
+settle 3000
+mark record_voice_message_long
+key r alt
+wait_for div[role="group"] [aria-label^="Send"] 15000
+wait 40000
+mark stop_voice_message
+click_last div[role="group"] [aria-label^="Stop"]
+wait 3000
+mark send_stopped_voice_message
+click_last div[role="group"] [aria-label^="Send"]
+wait_gw MESSAGE_CREATE 30000
+settle 3000

@@ -1,10 +1,11 @@
-// Recording a voice message from the composer (the official client only does this on mobile): the "+" menu's
+// Recording a voice message from the composer (the official desktop client is rolling it out): the "+" menu's
 // item records, the composer becomes a bar with the live waveform and time, Stop ends it for a listen, Send then
-// uploads it as voice-message.ogg and posts it with IS_VOICE_MESSAGE. One recording at a time; the mic,
+// uploads it as recording.ogg and posts it with IS_VOICE_MESSAGE. One recording at a time; the mic,
 // the encoder and the file are the worker's, and the UI only polls.
 
-VOICE_MESSAGE_NAME :: "voice-message.ogg";
-VOICE_MESSAGE_MAX_SECONDS :: 1200;
+VOICE_MESSAGE_NAME :: "recording.ogg"; // the official desktop client's
+VOICE_MESSAGE_MAX_SECONDS :: 1199; // the official client stops at 1199.5
+MIN_SAMPLES :: 24000; // and drops one under half a second
 BITRATE :: 64000;
 LEVELS_PER_SECOND :: 10; // Discord's waveform takes at most one point per 100 ms
 WAVEFORM_POINTS :: 256;  // and 256 in all
@@ -34,8 +35,8 @@ Voice_Take :: struct {
 
 take: *Voice_Take;
 
-// The official desktop client, which fastcord says it is, can't send voice messages, so one sent to Discord can
-// mark the account. Each run asks once, before the first, for a typed phrase: a button alone is clicked unread.
+// The official desktop client, which fastcord says it is, sends voice messages only on accounts in its rollout, and
+// ours aren't checked against a capture, so one sent to Discord can mark the account. Each run asks once, before the first, for a typed phrase: a button alone is clicked unread.
 RISK_PHRASE :: "i may get banned"; // the same in every language
 risk: struct { accepted: bool; channel: dc.Snowflake; ed: ui.Editor; }; // channel: the open dialog's, 0 closed
 
@@ -54,7 +55,7 @@ voice_message_risk_modal :: () {
 		close = true;
 	} else {
 		spacer(.Y, 12);
-		para("why", L("Discord's desktop app can't send voice messages. Sending one can show Discord that you use an unofficial client, and they may ban your account. We don't know whether they check."), T("--text-default"));
+		para("why", L("Discord's desktop app sends voice messages only on some accounts so far, and we haven't compared ours with a recording of its traffic. Sending one can show Discord that you use an unofficial client, and they may ban your account."), T("--text-default"));
 		spacer(.Y, 16);
 		para("how", tprint(L("To record anyway, type: %"), RISK_PHRASE), T("--text-strong"));
 		spacer(.Y, 8);
@@ -353,12 +354,14 @@ take_send :: () -> bool {
 		return true;
 	}
 	if risk_ask(ch) return false; // recorded while the conversation was encrypted
+	if take.samples < MIN_SAMPLES { take_free(); return true; }
 	file := dc.Draft_Attachment.{
-		handle = dc.upload_draft(app.client, ch.id, VOICE_MESSAGE_NAME, "audio/ogg", take.ogg),
+		handle = dc.upload_draft(app.client, ch.id, VOICE_MESSAGE_NAME, "audio/ogg", take.ogg, origin = ""),
 		filename = VOICE_MESSAGE_NAME, waveform = take.waveform, duration_secs = cast(float64) take.samples / 48000
 	};
 	opts := reply_options(ch);
 	opts.attachments = .[file];
+	opts.location = "voice_message";
 	jump_to_present(ch.id);
 	nonce := dc.send_message(app.client, ch.id, "", opts);
 	if slowmode_secs(ch) table_set(*slow_until, ch.id, wall_ms() + slowmode_secs(ch) * 1000);
@@ -424,16 +427,21 @@ record_work :: (t: *Voice_Take) {
 	t.waveform = waveform_base64(array_view(t.levels, 0, t.count));
 }
 
-// waveform_base64: the levels as bytes, the loudest 255, each point the loudest of those it covers.
+// waveform_base64: as the official client's: each level as a byte, -100 dB to 0 dB, and each point the mean of those
+// it covers.
 waveform_base64 :: (levels: []float32) -> string {
 	n := clamp(levels.count, 1, WAVEFORM_POINTS);
 	points: [WAVEFORM_POINTS]u8;
-	top: float32 = 0.0001;
-	for levels top = max(top, it);
+	start := 0;
 	if levels.count for i: 0..n - 1 {
-		peak: float32;
-		for i * levels.count / n..(i + 1) * levels.count / n - 1 peak = max(peak, levels[it]);
-		points[i] = cast(u8) (peak / top * 255);
+		end := ((i + 1) * levels.count * 2 + n) / (2 * n); // rounded
+		sum := 0;
+		for start..end - 1 {
+			db := clamp(20 / log(10.0) * log(max(levels[it], 0.00001)), -100, 0);
+			sum += cast(int) ((db + 100) * 2.55 + 0.5);
+		}
+		points[i] = cast(u8) ((sum * 2 + end - start) / (2 * (end - start)));
+		start = end;
 	}
 	return base64_encode(cast(string) array_view(points, 0, n));
 }

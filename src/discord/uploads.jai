@@ -21,7 +21,7 @@ Draft_Upload :: struct {
 	channel_id: Snowflake;
 	filename: string; // the name the file was staged with (upload_filename keeps it)
 	mime: string;
-	origin: string; // science origin: "file_picker", "clipboard", ...
+	origin: string; // science origin: "file_picker", "clipboard", ...; "" leaves it out (a voice message)
 	size: s64; // bytes uploaded (the WebP when converted)
 	pre_size: s64; // the staged file's size
 	conv: Webp_Conversion; // data dropped once uploaded
@@ -199,7 +199,7 @@ attachments_json :: (atts: []Draft_Attachment, uploaded: []string, mimes: []stri
 		if a.spoiler json_kbool(*w, "is_spoiler", true);
 		if a.waveform {
 			json_key(*w, "duration_secs");
-			json_raw(*w, tprint("%", formatFloat(a.duration_secs, trailing_width = 3, zero_removal = .NO)));
+			json_raw(*w, js_number(cast(float64) cast(s64) (a.duration_secs * 1000 + 0.5) / 1000));
 			json_kstr(*w, "waveform", a.waveform);
 		}
 		if mimes[i] json_kstr(*w, "original_content_type", mimes[i]);
@@ -400,7 +400,7 @@ analytics_upload_finished :: (c: *Client, u: *Draft_Upload, final_state: string,
 		json_key(*w, "hash_time_ms");
 		json_raw(*w, js_ms(u.conv.hash_ms));
 	}
-	json_kstr(*w, "origin", u.origin);
+	if u.origin json_kstr(*w, "origin", u.origin);
 	json_kint(*w, "upload_resumption_count", 0);
 	json_kint(*w, "upload_resumption_position", 0);
 	if u.conv.failure json_kstr(*w, "conversion_failure_reason", u.conv.failure);
